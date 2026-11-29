@@ -55,7 +55,7 @@ _LEGACY_TRAINING_PREPARATION_PHASES = {
     "feature_validation", "device_selection", "model_initialization", "gpu_cache_loading",
 }
 _TRAINING_PREPARATION_PHASES = _LEGACY_TRAINING_PREPARATION_PHASES | {
-    "feature_cache_verification", "training_finalizing",
+    "feature_cache_verification", "host_cache_loading", "training_finalizing",
 }
 
 _REFERENCE_PREVIEW_TRAIT_LABELS = {
@@ -534,6 +534,12 @@ _COMPUTE_DISPATCH_COMPATIBLE_DIGESTS = {
         "5c8a8026fc1af36caa468c888cf0c02354761b4a6b8d5f6d2977aabf7ab1834d":
             "c1ac1c6aa4b6cc37041c1bf800b2fa766a0d950f740b19dd85601976a1e26939",
         "f5579368a9f5de4b3913832a736c97196873057765f561e8857c0e9bb0eddee4":
+            "df61837471a4768378f96cf0c5fcab825292515e10c3aca678ec7510ec2a87da",
+        # Cache placement and CPU-first recovery preserve values, sample order,
+        # and updates, including Adam's host-side scalar counters.
+        "93ed0089854518a4f35a983e5e11f69b47e114d548b409cf1ff3345531961754":
+            "c1ac1c6aa4b6cc37041c1bf800b2fa766a0d950f740b19dd85601976a1e26939",
+        "85db8ff119c2cf0d3acfdc6520206d74cfa7ae17393892f28cd0281351bec862":
             "df61837471a4768378f96cf0c5fcab825292515e10c3aca678ec7510ec2a87da",
     },
     "tts.py": {

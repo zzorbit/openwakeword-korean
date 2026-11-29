@@ -39,13 +39,12 @@ def _fake_torch(monkeypatch, free_bytes):
         def __init__(self, data):
             self.data = data
 
-        def to(self, device):
-            assert device == "cuda:0"
-            return self
-
-        def __setitem__(self, index, value):
+        def __getitem__(self, index):
             writes.append((self.data.shape, index.start, index.stop))
-            self.data[index] = value.data
+            return Tensor(self.data[index])
+
+        def copy_(self, value):
+            self.data[:] = value.data
 
     def empty(shape, *, dtype, device):
         assert device == "cuda:0"
@@ -88,6 +87,67 @@ def test_uncached_delivery_does_not_claim_gpu_copy_progress(monkeypatch, device,
     with module.training_progress(records.append):
         delivery = module.InputDelivery(pools, device, mode=mode, batch={"positive": 1})
     assert not allocations and not writes and not records and not delivery.cached
+
+
+@pytest.mark.parametrize("host_budget", [0, 100_000])
+def test_file_pool_placement_drops_gpu_mappings_and_keeps_samples(host_budget, tmp_path, monkeypatch):
+    samples = {"positive": np.arange(8200 * 2, dtype=np.float32).reshape(8200, 2),
+               "korean_negative": np.arange(5000 * 2, dtype=np.float32).reshape(5000, 2)}
+    pools = {}
+    for role, array in samples.items():
+        path = tmp_path / f"{role}.npy"
+        np.save(path, array)
+        pools[role] = module._FeaturePoolFile(path)
+    opened = []
+    def map_file(self):
+        opened.append(self.path.stem)
+        return np.load(self.path, mmap_mode="r")
+    monkeypatch.setattr(module._FeaturePoolFile, "map", map_file)
+    monkeypatch.setattr(module, "_host_cache_budget_bytes", lambda: host_budget)
+    _fake_torch(monkeypatch, 2 * 1024**3 + samples["positive"].nbytes)
+    records = []
+    with module.training_progress(records.append):
+        delivery = module.InputDelivery(pools, "cuda:0", batch={role: 3 for role in pools})
+    assert set(delivery.cached) == {"positive"}
+    assert set(delivery.cpu_pools) == {"korean_negative"}
+    assert np.array_equal(delivery.cached["positive"].data, samples["positive"])
+    picks = np.array([4567, 0, 4567])
+    assert np.array_equal(delivery.read_uncached({"korean_negative": picks})["korean_negative"],
+                          samples["korean_negative"][picks])
+    if host_budget:
+        assert opened == []
+        assert delivery.report["korean_negative"]["mode"] == "CPU_RAM_pool_cache"
+        host = delivery.cpu_pools["korean_negative"]
+        assert host.flags.owndata and not host.flags.writeable
+        progress = [row["done"] for row in records if row["phase"] == "host_cache_loading"]
+        assert progress == [0, 32768, samples["korean_negative"].nbytes]
+    else:
+        assert opened == ["korean_negative"]
+        assert isinstance(delivery.cpu_pools["korean_negative"], np.memmap)
+        assert delivery.report["korean_negative"]["mode"] == "CPU_mmap_gather"
+
+
+def test_ram_preload_preserves_fortran_order_values_and_obeys_pause(tmp_path, monkeypatch):
+    data = np.asfortranarray(np.arange(20, dtype=np.float32).reshape(5, 4))
+    path = tmp_path / "features.npy"
+    np.save(path, data)
+    pool = module._FeaturePoolFile(path)
+    assert not pool.contiguous
+    monkeypatch.setattr(module, "_POOL_COPY_ROWS", 2)
+    assert np.array_equal(pool.load_in_ram(None), data)
+    checks = iter((False, True))
+    with pytest.raises(module.TrainingPaused):
+        pool.load_in_ram(lambda: next(checks))
+    assert np.array_equal(np.load(path), data)
+
+
+def test_cached_pool_rejects_a_replaced_feature_file(tmp_path):
+    path = tmp_path / "features.npy"
+    np.save(path, np.ones((3, 4), dtype=np.float32))
+    pool = module._FeaturePoolFile(path)
+    np.save(path, np.ones((4, 4), dtype=np.float32))
+    with pytest.raises(ValueError, match="changed after validation"):
+        pool.load_in_ram(None)
 
 
 def test_preparation_callbacks_preserve_every_checkpoint_and_exported_model(tiny_inputs):

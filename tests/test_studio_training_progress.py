@@ -44,7 +44,7 @@ def test_old_or_finished_preparation_cannot_replace_current_learning_progress(tm
     assert view["progress"]["done"] == 8 and view["progress"]["total"] == 30
 
 
-@pytest.mark.parametrize("phase", ["feature_cache_verification", "gpu_cache_loading", "training_finalizing"])
+@pytest.mark.parametrize("phase", ["feature_cache_verification", "gpu_cache_loading", "host_cache_loading", "training_finalizing"])
 def test_current_worker_training_telemetry_replaces_updates_only_during_preparation_or_finalizing(tmp_path, monkeypatch, phase):
     manager, state, _ = _fixture(tmp_path, task="training-worker")
     state["index"] = 0

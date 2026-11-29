@@ -4249,6 +4249,8 @@ async function main() {
     }
     project.training_preparation={kind:'training_preparation_v1',phase:'gpu_cache_loading',label:'학습 자료 적재',done:1024,total:4096,unit:'bytes'};p.ui.render();
     assert.equal(row.children[1].textContent,'1 KiB / 4 KiB');assert.equal(bar.value,1024);assert.equal(bar.max,4096);
+    project.training_preparation={kind:'studio_task_progress_v1',phase:'host_cache_loading',label:'학습 자료를 RAM에 준비',done:2048,total:4096,unit:'bytes'};p.ui.render();
+    assert.equal(row.querySelector('strong').dataset.label,'학습 자료를 RAM에 준비');assert.equal(bar.value,2048);assert.equal(bar.max,4096);
     project.training_preparation={kind:'studio_task_progress_v1',phase:'feature_cache_verification',label:'기존 특징 배열 무결성·형식 검사',done:0,total:17179869184,unit:'bytes'};p.ui.render();
     assert.equal(row.querySelector('strong').dataset.label,'기존 특징 배열 무결성·형식 검사');
     assert.equal(row.children[1].textContent,'0 B / 16 GiB');assert.equal(bar.value,0);

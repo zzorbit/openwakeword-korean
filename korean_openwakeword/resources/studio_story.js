@@ -1800,7 +1800,7 @@
       const preparation = project.training_preparation;
       if (current === "training" && ["training", "train"].includes(stage) && !completed
           && ["training_preparation_v1", "studio_task_progress_v1"].includes(preparation?.kind)
-          && ["feature_validation", "feature_cache_verification", "device_selection", "model_initialization", "gpu_cache_loading",
+          && ["feature_validation", "feature_cache_verification", "device_selection", "model_initialization", "gpu_cache_loading", "host_cache_loading",
             "training_finalizing"].includes(preparation.phase)) {
         const preparationLabel = preparation.label || "학습 자료 및 모델 준비";
         if (preparation.unit === "bytes" && Number.isFinite(preparation.done) && preparation.done >= 0

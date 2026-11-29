@@ -175,7 +175,7 @@ def estimate_progress_eta(state, job, progress, rates_by_project):
     phase = progress.get("rate_phase", progress.get("phase") or progress.get("label"))
     call_synthesis = phase == "call_synthesis"
     excluded = {"retry", "download_many", "feature_validation", "device_selection",
-                "model_initialization", "gpu_cache_loading", "preparation_validation",
+                "model_initialization", "gpu_cache_loading", "host_cache_loading", "preparation_validation",
                 "preparation_finalizing", "validation", "finalizing"}
     if (state.get("status") != "running" or progress.get("eta_eligible") is False
             or phase in excluded or progress.get("unit") == "완료 단계"

@@ -24,6 +24,7 @@ from .storage import project_storage
 _TRAINING_PROGRESS = ContextVar("training_progress_callback", default=None)
 _RECOVERY_INTERVAL_S = 60.0
 _RECOVERY_INTERVAL_UPDATES = 1000
+_POOL_COPY_ROWS = 4096
 
 
 class TrainingPaused(RuntimeError):
@@ -155,52 +156,160 @@ def lr_at(step, settings):
     return settings["learning_rate"] * factor
 
 
+class _FeaturePoolFile:
+    """Keep the verified NPY layout without holding its mapped pages open."""
+
+    def __init__(self, path):
+        self.path = path
+        self.stamp = self._stamp(path.stat())
+        array = self.map()
+        self.shape = array.shape
+        self.dtype = array.dtype
+        self.nbytes = array.nbytes
+        self.offset = array.offset
+        self.contiguous = array.flags.c_contiguous
+
+    def __len__(self):
+        return self.shape[0]
+
+    @staticmethod
+    def _stamp(stat):
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def _check(self, stat):
+        if self._stamp(stat) != self.stamp:
+            raise ValueError("Training feature file changed after validation")
+
+    def map(self):
+        self._check(self.path.stat())
+        array = np.load(self.path, mmap_mode="r", allow_pickle=False)
+        self._check(self.path.stat())
+        return array
+
+    def blocks(self):
+        if not self.contiguous:
+            array = self.map()
+            for start in range(0, len(self), _POOL_COPY_ROWS):
+                yield start, np.array(array[start:start + _POOL_COPY_ROWS], copy=True, order="C")
+            self._check(self.path.stat())
+            return
+        items_per_row = math.prod(self.shape[1:])
+        self._check(self.path.stat())
+        with self.path.open("rb") as stream:
+            # Windows reports different timestamp precision for a path and a
+            # file descriptor. Compare each identity using the same API.
+            opened = self._stamp(os.fstat(stream.fileno()))
+            stream.seek(self.offset)
+            for start in range(0, len(self), _POOL_COPY_ROWS):
+                rows = min(_POOL_COPY_ROWS, len(self) - start)
+                block = np.fromfile(stream, dtype=self.dtype, count=rows * items_per_row)
+                if block.size != rows * items_per_row:
+                    raise ValueError("Training feature file ended before all verified rows were read")
+                yield start, block.reshape((rows, *self.shape[1:]))
+            if self._stamp(os.fstat(stream.fileno())) != opened:
+                raise ValueError("Training feature file changed while reading")
+        self._check(self.path.stat())
+
+    def load_in_ram(self, pause_requested):
+        try:
+            host = np.empty(self.shape, dtype=self.dtype)
+        except MemoryError:
+            return None
+        label = "학습 자료를 RAM에 준비"
+        _report_training_progress("host_cache_loading", label, 0, self.nbytes, "bytes")
+        copied = 0
+        with closing(self.blocks()) as blocks:
+            for start, block in blocks:
+                if pause_requested is not None and pause_requested():
+                    raise TrainingPaused("모델 학습을 일시정지했습니다.")
+                host[start:start + len(block)] = block
+                copied += block.nbytes
+                _report_training_progress("host_cache_loading", label, copied, self.nbytes, "bytes")
+        host.flags.writeable = False
+        return host
+
+
+def _host_cache_budget_bytes():
+    # Windows reports reclaimable file cache as available physical RAM. Keep a
+    # reserve for the desktop, CUDA driver and later ensemble members.
+    if os.name != "nt":
+        return 0
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+            (field, ctypes.c_uint64) for field in
+            ("total", "available", "page_total", "page_available", "virtual_total", "virtual_available", "extended_available")]
+
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return 0
+    return max(0, status.available - 4 * 1024**3)
+
+
 class InputDelivery:
     """Preserve stored dtype on GPU, convert sampled rows to float32 exactly.
 
-    Large pools are copied in bounded sequential chunks only if they fit the
-    measured budget. For mixed CUDA runs, CPU read-ahead prepares the next
-    sampled rows from uncached mmap pools.
+    Verified files are streamed to GPU without keeping their host mappings.
+    A mixed CUDA run can keep the remaining pools in RAM. The same read-ahead
+    path handles both RAM and file-backed rows.
     """
     def __init__(self, pools, device, budget_mb=0, mode="auto", batch=None, *, pause_requested=None):
         import torch
         self.batch_counts = dict(batch if batch is not None else LEGACY_BATCH if set(pools) == set(LEGACY_BATCH) else BATCH)
-        self.pools, self.device, self.cached = pools, device, {}
+        self.pools, self.device, self.cached, self.cpu_pools = pools, device, {}, {}
         budget = 0
         if device.startswith("cuda") and mode != "mmap":
             free, _ = torch.cuda.mem_get_info(device)
             safe = max(0, free - 2 * 1024**3)
             budget = min(safe, budget_mb * 1024**2) if budget_mb else safe
         ordered = sorted(pools, key=lambda r: pools[r].nbytes, reverse=True)
-        remaining, cache_bytes = budget, 0
+        selected = []
         for role in ordered:
-            if pools[role].nbytes <= remaining:
-                cache_bytes += pools[role].nbytes
-                remaining -= pools[role].nbytes
+            if pools[role].nbytes <= budget:
+                selected.append(role)
+                budget -= pools[role].nbytes
+        cache_bytes = sum(pools[role].nbytes for role in selected)
         copied_bytes = 0
         if cache_bytes:
             _report_training_progress("gpu_cache_loading", "학습 자료를 GPU에 준비", 0, cache_bytes, "bytes")
-        for role in ordered:
+        for role in selected:
             array = pools[role]
-            if array.nbytes <= budget:
-                cached = torch.empty(array.shape, dtype=torch.float16 if array.dtype == np.float16 else torch.float32, device=device)
-                for i in range(0, len(array), 4096):
+            cached = torch.empty(array.shape, dtype=torch.float16 if array.dtype == np.float16 else torch.float32, device=device)
+            blocks = array.blocks() if isinstance(array, _FeaturePoolFile) else (
+                (i, np.array(array[i:i + _POOL_COPY_ROWS], copy=True)) for i in range(0, len(array), _POOL_COPY_ROWS))
+            with closing(blocks):
+                for start, block in blocks:
                     if pause_requested is not None and pause_requested():
                         raise TrainingPaused("모델 학습을 일시정지했습니다.")
-                    cached[i:i+4096] = torch.from_numpy(np.array(array[i:i+4096], copy=True)).to(device)
-                    copied_bytes += array[i:i+4096].nbytes
+                    cached[start:start + len(block)].copy_(torch.from_numpy(block))
+                    copied_bytes += block.nbytes
                     _report_training_progress("gpu_cache_loading", "학습 자료를 GPU에 준비", copied_bytes, cache_bytes, "bytes")
-                self.cached[role] = cached
-                budget -= array.nbytes
-        self.report = {r: {"mode": "GPU_pool_cache" if r in self.cached else "CPU_mmap_gather",
-                          "rows": len(a), "storage_bytes": a.nbytes} for r, a in pools.items()}
+            self.cached[role] = cached
+        placement = dict.fromkeys(self.cached, "GPU_pool_cache")
+        for role in ordered:
+            if role in self.cached:
+                continue
+            source = pools[role]
+            host = None
+            if (isinstance(source, _FeaturePoolFile) and device.startswith("cuda") and mode != "mmap"
+                    and source.nbytes <= _host_cache_budget_bytes()):
+                host = source.load_in_ram(pause_requested)
+            if host is not None:
+                self.cpu_pools[role] = host
+                placement[role] = "CPU_RAM_pool_cache"
+            else:
+                self.cpu_pools[role] = source.map() if isinstance(source, _FeaturePoolFile) else source
+                placement[role] = "CPU_mmap_gather"
+        self.report = {r: {"mode": placement[r], "rows": len(a), "storage_bytes": a.nbytes} for r, a in pools.items()}
 
     @property
     def uses_read_ahead(self):
         return self.device.startswith("cuda") and len(self.cached) < len(self.pools)
 
     def read_uncached(self, indices):
-        return {role: np.asarray(self.pools[role][indices[role]], dtype=np.float32)
+        return {role: np.asarray(self.cpu_pools[role][indices[role]], dtype=np.float32)
                 for role in self.batch_counts if role not in self.cached}
 
     def batch(self, indices, prepared=None):
@@ -211,7 +320,7 @@ class InputDelivery:
                 x = self.cached[role][torch.as_tensor(indices[role], device=self.device)].float()
             else:
                 data = (prepared[role] if prepared is not None else
-                        np.asarray(self.pools[role][indices[role]], dtype=np.float32))
+                        np.asarray(self.cpu_pools[role][indices[role]], dtype=np.float32))
                 x = torch.from_numpy(data).to(self.device)
             xs, ys = groups.setdefault(x.shape[1:], ([], []))
             xs.append(x)
@@ -247,6 +356,8 @@ class _SharedInputDelivery:
                 self.settings.get("gpu_cache_budget_mb", 0), self.settings.get("delivery", "auto"), batch,
                 pause_requested=self.pause_requested)
             self.creations += 1
+            print("Training input placement: " + ", ".join(
+                f"{role}={record['mode']}" for role, record in self.value.report.items()), flush=True)
         self.value.validate_member(self.pools, device, batch)
         self.member_uses += 1
         self.value._member_reuse_receipt = {
@@ -285,7 +396,7 @@ def _training_batches(delivery, sampler, count):
             pending.cancel()
 
 
-def _resume_training_checkpoint(output, contract_id, device, updates):
+def _resume_training_checkpoint(output, contract_id, updates):
     import torch
 
     candidates = []
@@ -303,7 +414,9 @@ def _resume_training_checkpoint(output, contract_id, device, updates):
         if not path.is_file() or digest(path) != record["sha256"]:
             continue
         # Load only this run's own hash-bound trusted file, never an arbitrary pickle.
-        state = torch.load(path, map_location=device, weights_only=False)
+        # Let the model and optimizer place their own tensors. Mapping the
+        # whole file to CUDA also moves Adam's host-side step counters there.
+        state = torch.load(path, map_location="cpu", weights_only=False)
         if state["contract_id"] != contract_id or state["step"] != step:
             raise ValueError("Checkpoint belongs to a different experiment or update")
         return state
@@ -399,7 +512,7 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
             "sampler_and_random_states_shared": False,
         }))
         step = 0
-        state = _resume_training_checkpoint(output, contract_id, device, settings["updates"]) if resume else None
+        state = _resume_training_checkpoint(output, contract_id, settings["updates"]) if resume else None
         if state is not None:
             model.load_state_dict(state["model"]); optimizer.load_state_dict(state["optimizer"])
             sampler.restore(state["sampler"]); step = state["step"]
@@ -516,7 +629,7 @@ def train(project, output=None, smoke=False, resume=False, *, pause_requested=No
         if not smoke and (meta.get("smoke_test_only") or meta.get("quality_review") != "accepted"):
             raise ValueError("Formal training refuses smoke or unapproved feature inputs")
         metadata[role] = meta
-        pools[role] = np.load(resolved(cache, meta.get("feature_path", "features.npy")), mmap_mode="r", allow_pickle=False)
+        pools[role] = _FeaturePoolFile(resolved(cache, meta.get("feature_path", "features.npy")))
         expected_frames = 16 if role == "generic_negative" and meta.get("legacy_generic_bridge") else frames
         if pools[role].shape[1:] != (expected_frames, 96):
             raise ValueError("Training input does not match the declared model context")
