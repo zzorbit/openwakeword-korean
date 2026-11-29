@@ -329,7 +329,7 @@ def test_invalid_policy_does_not_materialize_audio(project):
         prepare_evaluation(project, project.parent / "reports/invalid", originals=1, noise_selection="invented")
 
 
-def test_preparation_progress_counts_only_finished_wavs_and_preserves_audio(project, monkeypatch):
+def test_preparation_progress_measures_source_audit_and_finished_wavs_without_changing_audio(project, monkeypatch):
     baseline = prepare_evaluation(project, project.parent / "reports/progress_off", originals=1,
                                   noise_sections=1, snrs=(10,))
     output, signals = project.parent / "reports/progress_on", []
@@ -340,6 +340,21 @@ def test_preparation_progress_counts_only_finished_wavs_and_preserves_audio(proj
     actual = prepare_evaluation(project, output, originals=1, noise_sections=1, snrs=(10,), progress=progress)
     assert [row["sha256"] for row in read_rows(actual["manifest"])] == [
         row["sha256"] for row in read_rows(baseline["manifest"])]
+    manifest_sizes = [
+        (project.parent / name).stat().st_size for name in read_json(project)["manifests"].values()
+        if (project.parent / name).is_file()
+    ]
+    audit_signals = [r for r in signals if r["phase"].startswith("preparation_audit_")]
+    assert list(dict.fromkeys(r["phase"] for r in audit_signals)) == [
+        "preparation_audit_manifests", "preparation_audit_coverage", "preparation_audit_overlap"]
+    for phase, unit, expected_total in [
+        ("manifests", "bytes", sum(manifest_sizes)), ("coverage", "sources", None), ("overlap", "회", 1),
+    ]:
+        events = [r for r in audit_signals if r["phase"] == f"preparation_audit_{phase}"]
+        total = events[0]["total"] if expected_total is None else expected_total
+        done = [r["done"] for r in events]
+        assert total > 0 and done == sorted(done) and done[0] == 0 and done[-1] == total
+        assert all(r["total"] == total and r["unit"] == unit and not r["eta_eligible"] for r in events)
     generating = [r for r in signals if r["phase"] == "preparation_generation"]
     assert generating[0]["done"] == 0 and generating[-1]["done"] == generating[-1]["total"] == 4
     assert signals[-1]["phase"] == "preparation_finalizing"

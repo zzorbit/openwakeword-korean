@@ -517,6 +517,11 @@ _COMPUTE_DISPATCH_COMPATIBLE_DIGESTS = {
             "cb22209e6d760d8b09f1113adbbb033f31bdbc54e88ea716c27c04852ecb4b5a",
         "e51759e097977b3ac8bb7f612c6139aeb0128ae419dc8fe0a3637f75607e4fcb":
             "88a449f823f5d1e8cb9be5a83466b245990265bcd00aca731dcbd5c72c224906",
+        # Evaluation source-audit progress preserves the preparation contract.
+        "377cd65ea668bc781a860e4d3b8bbe3081be4854306707936aeb93ab89063de5":
+            "cb22209e6d760d8b09f1113adbbb033f31bdbc54e88ea716c27c04852ecb4b5a",
+        "8e443970771fddb51e94bce3e1243938d9bf9dd22a07f277d6805ad209a8aec5":
+            "88a449f823f5d1e8cb9be5a83466b245990265bcd00aca731dcbd5c72c224906",
     },
     "selection.py": {
         "15daea09f33aa60ca42d0b8bf39b8964ce5a3a1b55001bc0167bd5118f348845":

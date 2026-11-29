@@ -4177,6 +4177,16 @@ async function main() {
   await test('evaluation phases update the same work row through real scoring and result finalization',()=>{
     const project={id:'evaluation-phases',status:'running',process_alive:true,stage_id:'development',progress:{done:17,total:20,unit:'완료 단계'}};
     const p=page(project),counts=p.shell.querySelector('.story-voice-counts'),row=counts.children[0],bar=row.querySelector('progress');
+    for(const [phase,label,done,total,unit,amount] of [
+      ['preparation_audit_manifests','평가 자료 원본 검증 · 목록 처리량',1048576,4194304,'bytes','1 MiB / 4 MiB'],
+      ['preparation_audit_coverage','평가 자료 원본 구간 합산',3,6,'sources','3 / 6개 원본'],
+      ['preparation_audit_overlap','학습·평가 자료 중복 확인',0,1,'회','0 / 1회'],
+    ]){
+      project.progress={phase,label,done,total,unit};p.ui.render();
+      assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,label);
+      assert.equal(bar.hidden,false);assert.equal(bar.value,done);assert.equal(bar.max,total);
+      assert.equal(row.children[1].textContent,amount);
+    }
     project.stage_id='evaluation';project.progress={done:null,total:null,unit:'개 음원',phase:'validation'};p.ui.render();
     assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,'평가 음원 검증');
     project.progress={done:0,total:48,unit:'개 음원',phase:'scoring',label:'성능 평가 · GPU'};p.ui.render();

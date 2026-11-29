@@ -491,9 +491,9 @@ def _prepare_evaluation(project, output, split, originals, noise_sections, snrs,
     from .task_progress import emit
     if progress is not None and not callable(progress):
         raise ValueError("Evaluation preparation progress must be callable or None")
-    def report(phase, label, done=None, total=None):
+    def report(phase, label, done=None, total=None, unit="개 음원"):
         record = {"phase": phase, "label": label, "done": done, "total": total,
-                  "unit": "개 음원", "eta_eligible": phase == "preparation_generation"}
+                  "unit": unit, "eta_eligible": phase == "preparation_generation"}
         if progress is not None:
             progress(record)
         else:
@@ -515,7 +515,15 @@ def _prepare_evaluation(project, output, split, originals, noise_sections, snrs,
         raise ValueError("Held-out positive originals and source-separated evaluation noise are required")
     if any(n["split"] != split for n in noises):
         raise ValueError("Evaluation noise has the wrong split")
-    audit = audit_project(project, include_final_files=split == "final")
+    def report_audit(check, done, total):
+        phase, label, unit = {
+            "manifests": ("preparation_audit_manifests", "평가 자료 원본 검증 · 목록 처리량", "bytes"),
+            "coverage": ("preparation_audit_coverage", "평가 자료 원본 구간 합산", "sources"),
+            "overlap": ("preparation_audit_overlap", "학습·평가 자료 중복 확인", "회"),
+        }[check]
+        report(phase, label, done, total, unit)
+
+    audit = audit_project(project, include_final_files=split == "final", progress=report_audit)
     if not audit["passed"]:
         raise ValueError("Cross-split audit failed")
     final_audit = None
