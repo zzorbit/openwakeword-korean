@@ -150,6 +150,16 @@ def test_evaluation_gpu_probe_shows_startup_before_audio_validation(tmp_path, mo
     view = manager.describe(state)
     assert view["progress"]["phase"] == "validation"
 
+    record.update(label="평가 음원 검증", done=256, total=1000, unit="개 음원", eta_eligible=False)
+    studio.write_json(path, record)
+    view = manager.describe(state)
+    assert view["progress"] == record and view["eta_seconds"] is None
+    assert view["progress_note"] == "" and view["status"] == "running"
+
+    Path(state["job"]["log"]).write_text("Evaluate development: 0/1000 (CUDA batch=128)\n")
+    view = manager.describe(state)
+    assert view["progress"]["phase"] == "scoring" and view["progress"]["done"] == 0
+
 
 @pytest.mark.parametrize("committed", [0, 48000])
 def test_long_audio_activity_works_before_first_or_resumed_completion_without_inflating_counts(tmp_path, monkeypatch, committed):

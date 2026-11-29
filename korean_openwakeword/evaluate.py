@@ -21,6 +21,7 @@ from .runtime import WakeWordDetector, verify_bundle, bundle_candidates, deploym
 from .storage import project_storage
 from .evaluation_workers import EvaluationJournal, score_sessions, worker_plan
 from .streaming import VerifiedAudioFiles
+from .task_progress import emit as report_task_progress
 
 
 def reverb_condition(row):
@@ -501,9 +502,30 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
             raise ValueError("Final cannot be a smoke run")
     # Reuse this operation's full hash/header checks from the split audit in
     # the format/offset pass below. No evidence is reused across evaluations.
+    total_sources = len(sources)
+
+    def report_validation(label, done, total, unit):
+        report_task_progress("evaluation_input_validation", label, done, total, unit, eta_eligible=False)
+
+    def report_audit(check, done, total):
+        label, unit = {
+            "manifests": ("평가 음원 검증 · 원본 목록", "bytes"),
+            "coverage": ("평가 자료 원본 구간 합산", "개 원본"),
+            "overlap": ("학습·평가 자료 중복 확인", "회"),
+        }[check]
+        report_validation(label, done, total, unit)
+
+    def evaluation_audio_rows():
+        report_validation("평가 음원 검증", 0, total_sources, "개 음원")
+        for checked, row in enumerate(sources, 1):
+            yield row
+            if checked % 256 == 0 or checked == total_sources:
+                report_validation("평가 음원 검증", checked, total_sources, "개 음원")
+
     verified_files = VerifiedAudioFiles()
-    audit = audit_project(project, include_final_files=stage == "final", extra_rows=sources,
-                          verified_files=verified_files)
+    audit = audit_project(project, include_final_files=stage == "final",
+                          extra_rows=evaluation_audio_rows() if sources else None,
+                          verified_files=verified_files, progress=report_audit)
     if not audit["passed"]:
         raise ValueError("Source/family split audit failed: " + str(audit["errors"][:3]))
     if not sources:
@@ -522,7 +544,8 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
         raise ValueError("Actual human call recordings are Final-only; do not select models/runtime with them")
     negative_sources, negative_hashes = set(), set()
     paths, offsets = [], [0]
-    for row in sources:
+    report_validation("평가 음원 형식 확인", 0, total_sources, "개 음원")
+    for checked, row in enumerate(sources, 1):
         if row["split"] != ("validation" if stage == "development" else "final"):
             raise ValueError("Evaluation stage/split mismatch")
         if row.get("kind") not in ("positive", "negative"):
@@ -541,6 +564,8 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
             raise ValueError("Scored WAV must already be mono16kHz PCM16; no playback-only gain")
         paths.append(path)
         offsets.append(offsets[-1] + info.frames // 1280)
+        if checked % 256 == 0 or checked == total_sources:
+            report_validation("평가 음원 형식 확인", checked, total_sources, "개 음원")
     verified_files.clear()
     runtime = package["runtime"]
     model_ids = [row["id"] for row in candidates]

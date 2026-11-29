@@ -494,6 +494,13 @@ _COMPUTE_DISPATCH_COMPATIBLE_DIGESTS = {
         "46e292eca09ad4d8d2d5daf9aa96b4376f7f0ed40d5df8a2f54d961480affd81":
             "c26c086ecc6bf0fc72b0d721fe984d867a21ee730a21ee19543c00c97b8c822e",
     },
+    "evaluate.py": {
+        # Input validation telemetry preserves the score and resume contracts.
+        "e533d9d9f154c837cc1bc39e672b96958c1bd18e548abe794d0b3fe5aeffbc98":
+            "476e20a2ba8d4614b2edcf394cf61c1c58c2e8ea9373dc756df8906345ce4635",
+        "e7ebf0dbf0685feb31b6106ec1f1a1e0c13efbe180d39c4c33f02d82d974fe8d":
+            "b4176227479c0841805e03ca3a05fab220779b9d11385520a1cadaad731b73ad",
+    },
     "evaluation_coverage.py": {
         "64df851ae7502f33fd1e9feb16f6ef4f9a674b97d87a4db501a8d1e539be1702":
             "6d9e4c9fa69c90ba8faf3f9b4a5a905be9a0b51213c658fdbcc244243773d038",
@@ -5977,6 +5984,11 @@ class StudioManager:
             view["progress_note"] = ""
             view["next_action"] = "GPU에서 평가 모델을 시험 실행하고 있습니다."
         elif phase == "validation":
+            done, total = owned_progress.get("done"), owned_progress.get("total")
+            if (owned_progress.get("phase") == "evaluation_input_validation"
+                    and type(done) is int and type(total) is int and total > 0 and 0 <= done <= total):
+                view["progress"] = owned_progress
+                view["progress_note"] = ""
             view["next_action"] = "평가 음원의 무결성과 형식을 확인하고 있습니다."
         elif phase == "finalizing":
             view["next_action"] = "채점을 마쳤으며 결과를 정리하고 있습니다."

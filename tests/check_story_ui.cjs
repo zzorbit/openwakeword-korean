@@ -4189,6 +4189,15 @@ async function main() {
     }
     project.stage_id='evaluation';project.progress={done:null,total:null,unit:'개 음원',phase:'validation'};p.ui.render();
     assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,'평가 음원 검증');
+    for(const [label,done,total,unit,amount] of [
+      ['평가 음원 검증 · 원본 목록',1048576,4194304,'bytes','1 MiB / 4 MiB'],
+      ['평가 음원 검증',256,1000,'개 음원','256 / 1,000개 음원'],
+      ['평가 음원 형식 확인',512,1000,'개 음원','512 / 1,000개 음원'],
+    ]){
+      project.progress={phase:'evaluation_input_validation',label,done,total,unit};p.ui.render();
+      assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,label);
+      assert.equal(bar.value,done);assert.equal(bar.max,total);assert.equal(row.children[1].textContent,amount);
+    }
     project.progress={done:0,total:48,unit:'개 음원',phase:'scoring',label:'성능 평가 · GPU'};p.ui.render();
     assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,'성능 평가 · GPU');
     assert.equal(bar.value,0);assert.equal(bar.max,48);assert.equal(row.children[1].textContent,'0 / 48개 음원');
