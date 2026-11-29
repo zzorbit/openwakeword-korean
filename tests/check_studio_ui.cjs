@@ -14,7 +14,7 @@ async function test(name, action) {
   await action(); tests.push(name);
 }
 
-function browser({ noBoot = false, withStory = true, storyOwnsDownloadRows = false, storyError, onStoryRender, onStoryPrepare, storyPrepareMissing = false, retainReviewFrame, reportAwaitingNext, initialState, stateError, stateResponse, recipeResponse, recipeError = false, recipeOverrides = {}, recipeList, recipeDirectory = "F:\\test\\models", locationResponse, createdDirectory, logResponse = "ready", logError = false, bootClock } = {}) {
+function browser({ noBoot = false, withStory = true, storyOwnsDownloadRows = false, storyError, onStoryRender, onStoryPrepare, storyPrepareMissing = false, retainReviewFrame, reportAwaitingNext, initialState, stateError, stateResponse, actionResponse, recipeResponse, recipeError = false, recipeOverrides = {}, recipeList, recipeDirectory = "F:\\test\\models", locationResponse, createdDirectory, logResponse = "ready", logError = false, bootClock } = {}) {
   const elements = new Map(), windowEvents = new Map(), calls = [], intervals = [], clearedIntervals = [];
   class Element {
     constructor(tag = "div") { this.tagName = tag; this.value = ""; this.textContent = ""; this.children = []; this.handlers = {}; this.attributes = {}; this.style = {}; this.hidden = false; this.disabled = false; this.open = false; this.srcWrites = 0; }
@@ -55,7 +55,8 @@ function browser({ noBoot = false, withStory = true, storyOwnsDownloadRows = fal
       state.value.projects.push(project); state.value.active_project_id = project.id;
       return json(project);
     }
-    if (/\/api\/projects\/bora\/(start|resume|pause|input|migrate)$/.test(url)) return json({ ok: true });
+    if (/\/api\/projects\/bora\/(start|resume|pause|input|migrate)$/.test(url))
+      return actionResponse ? actionResponse(url.split("/").at(-1), JSON.parse(options.body)) : json({ ok: true });
     if (url.endsWith("/log")) {
       if (logError) throw new Error("optional log unavailable");
       return json({ log: typeof logResponse === "function" ? await logResponse(url) : logResponse });
@@ -2062,6 +2063,49 @@ function pendingHardStorageRecipe() {
     const b=browser({withStory:true,initialState:{projects:[{id:'bora',wakeword:'보라야',status:'paused',stage:'pilot_review'}],active_project_id:'bora'}});await flush();
     assert.equal(await b.storyBridge.action('resume'),true);assert.equal(await b.storyBridge.action('unknown-review-action'),false);
     assert.equal(b.calls.filter(call=>call.url.startsWith('/api/state?')).length,3);
+  });
+  await test("training uses the accepted start result when a pre-start poll and the follow-up read are delayed", async () => {
+    const ready = { id: "bora", status: "ready", stage_id: "training", process_alive: false,
+      navigation_checkpoint: { policy: "explicit_story_v1", step: "training", state: "awaiting_start" } };
+    const running = { ...ready, status: "running", process_alive: true,
+      navigation_checkpoint: { ...ready.navigation_checkpoint, state: "running" },
+      progress: { done: 0, total: 30000, unit: "학습 업데이트" } };
+    const reply = value => ({ ok: true, status: 200, text: async () => JSON.stringify(value) });
+    let holdRead = false, finishRead, finishStart;
+    const renders = [];
+    const b = browser({ initialState: { projects: [ready], active_project_id: "bora" },
+      stateResponse: value => holdRead ? new Promise(resolve => { finishRead = () => resolve(reply(value)); }) : reply(value),
+      actionResponse: (action, payload) => {
+        assert.equal(action, "start");
+        assert.deepEqual(payload, { expected_start_step: "training" });
+        return new Promise(resolve => { finishStart = () => resolve(reply(running)); });
+      },
+      onStoryRender: bridge => renders.push(bridge.state().project?.status),
+    });
+    await flush();
+    holdRead = true;
+    const oldPoll = b.tick();
+    const starting = b.storyBridge.action("start", { expected_start_step: "training" });
+    assert.equal(await b.storyBridge.action("start", { expected_start_step: "training" }), false);
+    const beforeAcceptance = renders.length;
+    finishStart();
+    await flush();
+    const acceptedStatus = b.storyBridge.state().project.status;
+
+    b.state.httpError = { status: 503, body: { code: "progress_read_pending", error: "read pending" } };
+    finishRead();
+    assert.equal(await starting, true);
+    await oldPoll;
+    assert.equal(acceptedStatus, "running", "use the POST before the old poll returns");
+    assert.ok(renders.slice(beforeAcceptance).every(status => status === "running"), "an old poll must never restore the start button");
+    assert.equal(b.storyBridge.state().busy, false);
+    assert.equal(b.elements.get("connection").hidden, true);
+    b.state.httpError = null;
+    holdRead = false;
+    b.state.value.projects = [{ ...running, progress: { ...running.progress, done: 12 } }];
+    await b.tick();
+    assert.equal(b.storyBridge.state().project.progress.done, 12);
+    assert.equal(b.calls.filter(call => call.options.method === "POST").length, 1);
   });
   await test("a timed-out state poll quietly keeps the last project and iframe while polling recovers", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "waiting_review", stage: "pilot", error: null,

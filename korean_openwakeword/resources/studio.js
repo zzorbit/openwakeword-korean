@@ -259,7 +259,7 @@
   let snapshot = { projects: [] }, recipes = [], selectedId = "", selectedPreset = "check";
   let newProject = false, busy = false, refreshTask = null, pollTimer = null, recipeReady = false;
   let dependencySetup = null;
-  let selectionRevision = 0, recipeTask = null;
+  let selectionRevision = 0, recipeTask = null, jobAction = "";
   let pageSuspended = false, logRequest = null;
   let locationTimer = null, locationRevision = 0, modelLocation = { key: "", directory: "", error: "" };
   let reviewIdentity = "", referencePreviewIdentity = "", hardPreviewIdentity = "", inputIdentity = "", resultIdentity = "", resultMode = "results", logProject = "";
@@ -1434,10 +1434,24 @@
   }
   async function runAction(action, payload = {}, projectId = selectedId) {
     if (busy || !selectedId || newProject || selectedId !== projectId) return false;
-    const id = selectedId; busy = true; message(""); render();
-    try { await api(`/api/projects/${encodeURIComponent(id)}/${action}`, "POST", payload); await refresh({ fresh: true }); return true; }
+    const revision = selectionRevision;
+    const startsJob = action === "start" || action === "resume";
+    busy = true; jobAction = startsJob ? action : ""; message(""); render();
+    try {
+      const project = await api(`/api/projects/${encodeURIComponent(projectId)}/${action}`, "POST", payload);
+      jobAction = "";
+      if (startsJob && project?.id === projectId && typeof project.status === "string"
+        && revision === selectionRevision && selectedId === projectId && !newProject) {
+        // The action returns the same project detail as a poll. Ignore reads begun before this result.
+        selectionRevision++;
+        snapshot.projects = snapshot.projects.map(row => row.id === projectId ? project : row);
+        render();
+      }
+      await refresh({ fresh: true });
+      return true;
+    }
     catch (error) { message(error.message, true); await refresh(); return false; }
-    finally { busy = false; render(); }
+    finally { busy = false; jobAction = ""; render(); }
   }
   async function create(event, { downloadCheckpoint = false, navigationCheckpoints = false, dependencyBackend } = {}) {
     event.preventDefault(); if (busy) return;
@@ -1559,7 +1573,7 @@
   }
   async function initializeStudio() {
     if (window.KowwStory) story = window.KowwStory.create({
-      state: () => ({ project: newProject ? null : selectedProject(), recipes, selectedPreset, busy, recipeReady,
+      state: () => ({ project: newProject ? null : selectedProject(), recipes, selectedPreset, busy, jobAction, recipeReady,
         dependencySetup, locationError: modelLocation.error }),
       wakewordError,
       retryLocation: previewLocation,

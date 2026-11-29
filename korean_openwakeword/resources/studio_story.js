@@ -1729,7 +1729,7 @@
       const statusText = qualityHold ? `${progressAmount(done, total, "개")} 통과` : "";
       return { label, detail, done, total, active, completed, statusText };
     }
-    function workRows(project, historical, active, completed) {
+    function workRows(project, historical, active, completed, jobAction) {
       if (connectingHard(project)) return [{ label: "유사어 학습 자료 연결", statusText: "확인 중", indeterminate: true, active: true }];
       const stage = stageId(project);
       if (current === "evaluation" && (completed || done(project.status))) {
@@ -1793,8 +1793,10 @@
       }
       if (synthesisSteps.has(current) || current === "hard-review" && stage === "hard_pilot")
         return [synthesisProgress(project, label, active, completed)];
-      // Only an explicit, task-scoped backend preparation record identifies
-      // startup. A genuine 0-update training snapshot remains numeric.
+      if (current === "training" && jobAction && jobAction === operationAction(project))
+        return [preparationRow(project, label, true, jobAction === "start" ? "시작 요청 중" : "재개 요청 중")];
+      // Prefer the worker's task-scoped preparation record. A genuine
+      // 0-update training snapshot remains numeric.
       const preparation = project.training_preparation;
       if (current === "training" && ["training", "train"].includes(stage) && !completed
           && ["training_preparation_v1", "studio_task_progress_v1"].includes(preparation?.kind)
@@ -1828,8 +1830,11 @@
             preparation_finalizing: "등록·검증 중" }[progress?.phase] || "준비 중";
           return [preparationRow(project, evaluationPhaseLabel || progressLabel || (stage === "development" ? "평가 자료 준비" : "성능 평가 준비"), active, statusText)];
         }
-        if (current === "training" && stage === "package" && !completed)
-          return [preparationRow(project, "학습 모델 정리", active, "정리 중")];
+        if (current === "training" && !completed) {
+          if (stage === "package") return [preparationRow(project, "학습 모델 정리", active, "정리 중")];
+          if (active && ["training", "train"].includes(stage))
+            return [preparationRow(project, "학습 자료 및 모델 준비", active)];
+        }
         if (!completed && stageScreen(project, stage) === current && generation)
           return [{ ...preparationRow(project, sampleLabel || label, active), detail }];
         return [];
@@ -2921,7 +2926,7 @@
         $("progress").dataset.active = String(chapterActive);
         $("progress-label").dataset.status = progressStatus(chapterActive, chapterComplete);
         $("progress").setAttribute("aria-label", chapterComplete ? "현재 작업 진행률 · 완료" : "현재 작업 진행률");
-        const rows = workRows(project, historical, chapterActive, chapterComplete);
+        const rows = workRows(project, historical, chapterActive, chapterComplete, state.jobAction);
         voiceCounts.hidden = rows.length === 0;
         shell.dataset.workRows = String(!voiceCounts.hidden);
         historic.hidden = !(historical || hasDownloadRows) || frameStep || !voiceCounts.hidden || ["tools", "voices", "entry", "scale", "materials"].includes(current);

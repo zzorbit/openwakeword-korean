@@ -4258,6 +4258,56 @@ async function main() {
     assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,'모델 학습');assert.equal(bar.value,1);assert.equal(bar.max,30000);
     assert.equal(p.calls.some(call=>['start','resume','pause','input'].includes(call)),false);
   });
+  await test("training shows the start request, then preparation, then measured work without reloading", async () => {
+    const project = { id: "training-start", status: "ready", stage_id: "training", process_alive: false,
+      navigation_checkpoint: { policy: "explicit_story_v1", step: "training", state: "awaiting_start" } };
+    let finishStart;
+    const p = page(project, { action: (action, state, payload) => {
+      assert.equal(action, "start");
+      assert.deepEqual(payload, { expected_start_step: "training" });
+      state.jobAction = action;
+      p.ui.render();
+      return new Promise(resolve => {
+        finishStart = accepted => {
+          if (accepted) {
+            Object.assign(project, { status: "running", process_alive: true, progress: { done: 14, total: 20, unit: "완료 단계" } });
+            project.navigation_checkpoint.state = "running";
+          }
+          state.busy = false;
+          state.jobAction = "";
+          p.ui.render();
+          resolve(accepted);
+        };
+      });
+    } });
+    const rows = p.shell.querySelector(".story-voice-counts");
+    const firstStart = p.operation.fire("click");
+    assert.equal(rows.hidden, false);
+    assert.equal(p.operation.disabled, true);
+    assert.equal(rows.children[0].children[1].textContent, "시작 요청 중");
+    finishStart(false);
+    await firstStart;
+    assert.equal(p.operation.disabled, false);
+    assert.equal(rows.hidden, true);
+
+    const retry = p.operation.fire("click");
+    const row = rows.children[0], bar = row.querySelector("progress");
+    assert.equal(bar.hidden, false);
+    assert.equal(bar.getAttribute("value"), null);
+    finishStart(true);
+    await retry;
+    assert.equal(rows.hidden, false);
+    assert.equal(rows.children[0], row);
+    assert.equal(row.children[1].textContent, "준비 중");
+    assert.equal(bar.getAttribute("value"), null);
+    assert.equal(p.operation.textContent, "일시정지");
+    project.progress = { done: 0, total: 30000, unit: "학습 업데이트" };
+    p.ui.render();
+    assert.equal(rows.children[0], row);
+    assert.equal(row.children[1].textContent, "0 / 30,000회");
+    assert.equal(bar.value, 0);
+    assert.equal(bar.max, 30000);
+  });
   await test('generation shows owned preparation and finalization inline with the actual file counter',()=>{
     for(const stage of ['pilot','positives','hard_generation']){
       const project={id:'phase-word',status:'running',process_alive:true,stage_id:stage,settings:{pilot_review_policy:'one_per_voice_before_and_after_generation_v4'},
