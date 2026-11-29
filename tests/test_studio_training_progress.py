@@ -84,3 +84,32 @@ def test_worker_throttles_chunk_progress_but_publishes_phase_and_completion(monk
     assert [row["done"] for _, row in written] == [0, 90, 100, 0]
     assert all(path == tmp_path / "progress.json" for path, _ in written)
     assert all(row["kind"] == "studio_task_progress_v1" and row["task_id"] == "current" for _, row in written)
+
+
+@pytest.mark.parametrize("saved_updates", [0, 8])
+def test_paused_training_shows_saved_updates_after_reloading(tmp_path, saved_updates):
+    manager, state, _ = _fixture(tmp_path)
+    state.update(index=0, status="paused", last_job={**state["job"], "stage": "training"}, job=None)
+    state["settings"]["updates"] = 10
+    root = Path(state["project"]).parent / "runs/studio_run"
+    if saved_updates:
+        studio.write_json(root / "member1_seed1/progress.json", {"state": "completed", "completed_updates": 10})
+        studio.write_json(root / "member2_seed2/progress.json", {"state": "paused", "completed_updates": saved_updates})
+    before = deepcopy(state)
+    view = manager.describe(state)
+    assert view["status"] == "paused"
+    assert view["progress"] == {"done": 10 + saved_updates if saved_updates else 0, "total": 30,
+                                "unit": "학습 업데이트", "label": "모델 3개 누적 학습량"}
+    assert "training_preparation" not in view
+    assert state == before
+
+
+def test_paused_training_uses_recovery_point_instead_of_live_sample(tmp_path):
+    manager, state, _ = _fixture(tmp_path)
+    state.update(index=0, status="paused", last_job={**state["job"], "stage": "training"}, job=None)
+    state["settings"]["updates"] = 10
+    member = Path(state["project"]).parent / "runs/studio_run/member1_seed1"
+    studio.write_json(member / "progress.json", {"state": "running", "update": 9})
+    studio.write_json(member / "recovery_checkpoint.json", {"update": 7, "path": "recovery_checkpoint_0.pt"})
+    (member / "recovery_checkpoint_0.pt").touch()
+    assert manager.describe(state)["progress"]["done"] == 7

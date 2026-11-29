@@ -5845,6 +5845,31 @@ class StudioManager:
     def _progress_eta(self, state, job, progress):
         return estimate_progress_eta(state, job, progress, self._rates)
 
+    @staticmethod
+    def _training_update_progress(state, read_progress, *, saved_only=False):
+        members = Path(state["project"]).parent / "runs" / "studio_run"
+        updates = state["settings"]["updates"]
+        done = 0
+        for member in members.glob("member*"):
+            record = read_progress(member / "progress.json")
+            count = record.get("completed_updates", record.get("update", 0))
+            if saved_only and record.get("state") not in ("paused", "completed"):
+                # A live sample can be newer than the last recoverable step.
+                count = 0
+                for name in ("last_checkpoint.json", "recovery_checkpoint.json"):
+                    pointer = read_progress(member / name)
+                    step = pointer.get("update")
+                    if type(step) is not int or not 1 <= step <= updates:
+                        continue
+                    paths = {f"checkpoint_{step:06d}.pt"} if name == "last_checkpoint.json" else {
+                        "recovery_checkpoint_0.pt", "recovery_checkpoint_1.pt"}
+                    path = pointer.get("path")
+                    if isinstance(path, str) and path in paths and (member / path).is_file():
+                        count = max(count, step)
+            if type(count) is int and 0 <= count <= updates:
+                done += count
+        return {"done": done, "total": updates * 3, "unit": "학습 업데이트", "label": "모델 3개 누적 학습량"}
+
     def _describe_training_progress(self, state, job, view, owned_progress, progress_scope, read_progress):
         preparation = {}
         if owned_progress.get("phase") in _TRAINING_PREPARATION_PHASES:
@@ -5860,16 +5885,7 @@ class StudioManager:
         if preparation:
             view["training_preparation"] = view["progress"] = preparation
         else:
-            members = Path(state["project"]).parent / "runs" / "studio_run"
-            updates = state["settings"]["updates"]
-            done = 0
-            for path in members.glob("member*/progress.json"):
-                record = read_progress(path)
-                count = record.get("completed_updates", record.get("update", 0))
-                if type(count) is int and 0 <= count <= updates:
-                    done += count
-            view["progress"] = {"done": done, "total": updates * 3, "unit": "학습 업데이트",
-                                "label": "모델 3개 누적 학습량"}
+            view["progress"] = self._training_update_progress(state, read_progress)
             if owned_progress.get("phase") == "training" and "worker_rate" in owned_progress:
                 view["progress"].update(phase="training", worker_rate=owned_progress["worker_rate"])
 
@@ -6042,6 +6058,9 @@ class StudioManager:
                 if view["eta_seconds"] is None:
                     view["eta_seconds"] = estimate
         stage_result = state.get("results", {}).get(stage["id"], {})
+        if (not job and stage["id"] == "training" and state["status"] == "paused"
+                and (state.get("last_job") or {}).get("stage") == "training"):
+            view["progress"] = self._training_update_progress(state, read_progress, saved_only=True)
         generation_held = state["status"] == "waiting_input" and stage_result.get("input_kind") == "generation_policy"
         if not job and (state["status"] == "paused" or generation_held) and stage["id"] in ("hard_pilot", "hard_generation"):
             journal, total = self._hard_generation_progress(state, Path(state["project"]).parent / "data", stage["id"])

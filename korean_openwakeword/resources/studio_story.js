@@ -1810,7 +1810,8 @@
       }
       const progress = project.progress;
       const generation = generationSteps.has(current) || Boolean(sampleLabel);
-      const detail = generation && active && !completed && stageScreen(project, stage) === current ? generationActivity(progress) : "";
+      const detail = current === "training" && project.status === "paused" ? "일시정지"
+        : generation && active && !completed && stageScreen(project, stage) === current ? generationActivity(progress) : "";
       const processed = progress?.done ?? progress?.completed ?? progress?.current;
       if (evaluationRetryMessage(project))
         return [{ ...preparationRow(project, "성능 평가 준비", false), statusText: "재개 대기" }];

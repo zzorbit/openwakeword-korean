@@ -4308,6 +4308,27 @@ async function main() {
     assert.equal(bar.value, 0);
     assert.equal(bar.max, 30000);
   });
+  await test("training keeps the saved count on the gauge when pausing and after a reload", () => {
+    const project = { id: "training-pause", status: "running", stage_id: "training", process_alive: true,
+      progress: { done: 1400, total: 150000, unit: "학습 업데이트", label: "모델 3개 누적 학습량" } };
+    const p = page(project), counts = p.shell.querySelector(".story-voice-counts");
+    const row = counts.children[0], bar = row.querySelector("progress");
+    project.status = "pausing";
+    p.ui.render();
+    assert.equal(row.children[1].textContent, "1,400 / 150,000회");
+    project.status = "paused";
+    delete project.process_alive;
+    project.progress.done = 1436;
+    p.ui.render();
+    assert.equal(counts.children[0], row);
+    assert.equal(bar.value, 1436);
+    assert.equal(bar.dataset.active, "false");
+    assert.equal(row.children[1].textContent, "1,436 / 150,000회");
+    assert.equal(row.querySelector(".story-generation-summary").textContent, "일시정지");
+    const reopened = page(project);
+    assert.equal(reopened.shell.querySelector(".story-voice-counts").querySelector("progress").value, 1436);
+    assert.equal(reopened.operation.textContent, "재개");
+  });
   await test('generation shows owned preparation and finalization inline with the actual file counter',()=>{
     for(const stage of ['pilot','positives','hard_generation']){
       const project={id:'phase-word',status:'running',process_alive:true,stage_id:stage,settings:{pilot_review_policy:'one_per_voice_before_and_after_generation_v4'},
