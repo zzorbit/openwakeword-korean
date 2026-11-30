@@ -1959,45 +1959,35 @@ function pendingHardStorageRecipe() {
     assert.equal(groups.length, 9);
     assert.equal(groups.filter(group => /\bcurrent\b|\bdone\b/.test(group.className)).length, 0);
   });
-  await test("dependency setup radio cards preserve the choice and save CPU or GPU without starting installation", async () => {
+  await test("dependency setup always confirms GPU without starting installation", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "waiting_input", stage: "frontend", error: null,
-      input: { kind: "dependency_setup", recommended_backend: "cu128", hint: "현재 가상 환경에만 설치합니다. NVIDIA GPU가 없다면 CPU용을 선택하세요." } };
+      input: { kind: "dependency_setup", recommended_backend: "cpu" } };
     const b = browser({ initialState: { projects: [project] } }); await flush();
-    const cpu = b.elements.get("dependency-cpu"), gpu = b.elements.get("dependency-cu128");
     const radios = [...html.matchAll(/<input\b(?=[^>]*\bname="dependency_backend")[^>]*>/g)].map(([input]) => input);
-    assert.equal(radios.length, 2);
-    for (const [id, value] of [["dependency-cpu", "cpu"], ["dependency-cu128", "cu128"]]) {
-      const radio = radios.find(input => input.includes(`id="${id}"`));
-      assert.ok(radio?.includes('type="radio"') && radio.includes(`value="${value}"`));
-    }
+    assert.equal(radios.length, 0);
     assert.equal(b.elements.get("connection").hidden, true);
     assert.equal(b.elements.get("project-error").hidden, true);
     assert.equal(b.elements.get("input-section").hidden, false);
     assert.equal(b.elements.get("input-form").hidden, false);
     assert.equal(b.elements.get("input-value").hidden, true); assert.equal(b.elements.get("input-value").required, false);
-    assert.equal(b.elements.get("dependency-backend").hidden, false);
     assert.equal(b.elements.get("input-hint").hidden, true);
     assert.equal(b.elements.get("input-hint").textContent, "");
-    assert.equal(cpu.checked, false); assert.equal(gpu.checked, true);
+    assert.match(b.elements.get("input-description").textContent, /NVIDIA GPU/);
     await b.submit("input-form");
 
-    cpu.checked = true; gpu.checked = false; await b.tick();
-    assert.equal(cpu.checked, true); assert.equal(gpu.checked, false, "polling keeps the user's choice");
+    await b.tick();
     assert.equal(await b.storyBridge.input(), true);
     const payloads = b.calls.filter(call => call.url.endsWith("/input")).map(call => JSON.parse(call.options.body));
     assert.deepEqual(payloads, [{ dependency_backend: "cu128", defer_dependency_install: true },
-      { dependency_backend: "cpu", defer_dependency_install: true }]);
+      { dependency_backend: "cu128", defer_dependency_install: true }]);
     assert.equal(b.calls.some(call => /\/(start|resume)$/.test(call.url)), false);
 
-    cpu.checked = false; gpu.checked = true;
-    project.input = { ...project.input, id: "new-dependency-prompt", recommended_backend: "cpu" }; await b.tick();
-    assert.equal(cpu.checked, true); assert.equal(gpu.checked, false, "a new prompt uses its own recommendation");
   });
   await test("compute input and launch remain scoped to the selected project and preserve payloads", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "ready", stage_id: "frontend", dependency_backend: "cu128" };
     const b = browser({ initialState: { projects: [project] } }); await flush();
-    const tools = { dependency_backend: "cpu", defer_dependency_install: true };
-    const launch = { expected_dependency_backend: "cpu" };
+    const tools = { dependency_backend: "cu128", defer_dependency_install: true };
+    const launch = { expected_dependency_backend: "cu128" };
     assert.equal(await b.storyBridge.input(tools, "different"), false);
     assert.equal(await b.storyBridge.action("start", launch, "different"), false);
     assert.equal(await b.storyBridge.input(tools, "bora"), true);
@@ -2023,7 +2013,7 @@ function pendingHardStorageRecipe() {
       assert.equal(b.elements.get("project-error").hidden, !entry.visible);
       assert.equal(b.elements.get("project-error").textContent, entry.text);
       assert.equal(b.elements.get("input-section").hidden, false);
-      assert.equal(b.elements.get("dependency-cu128").checked, true);
+      assert.match(b.elements.get("input-description").textContent, /NVIDIA GPU/);
     }
   });
   await test("a null current stage does not prevent rendering dependency input", async () => {
@@ -2033,7 +2023,7 @@ function pendingHardStorageRecipe() {
     assert.equal(b.elements.get("project-title").textContent, "‘보라야’");
     assert.ok(b.elements.get("stages").children.length > 0);
     assert.equal(b.elements.get("input-section").hidden, false);
-    assert.equal(b.elements.get("dependency-cu128").checked, true);
+    assert.match(b.elements.get("input-description").textContent, /NVIDIA GPU/);
   });
   await test("fetch failures are connection errors and recover on the next successful poll", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "ready", stage: "data", error: null };

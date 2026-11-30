@@ -18,7 +18,7 @@
   }
   const definitions = [
     ["entry", "호출어 입력", "‘보라야’와 같은 한국어 호출어를 입력해 주세요."],
-    ["tools", "학습 도구 준비", "CPU 또는 NVIDIA GPU에서 학습에 사용할 실행 환경을 준비합니다."],
+    ["tools", "학습 도구 준비", "NVIDIA GPU(CUDA 12.8)에서 음성 생성·모델 학습·성능 평가를 실행할 도구를 준비합니다."],
     ["scale", "학습 규모 선택", "사용 목적과 환경에 맞는 학습 규모를 선택하세요."],
     ["materials", "준비 자료", "학습과 평가에 사용할 자료의 종류와 용량을 확인하세요."],
     ["downloads", "자료 다운로드", "학습과 평가에 필요한 자료를 내려받고 검사합니다."],
@@ -171,7 +171,8 @@
     return [shortDescriptions[preset], korean, noise].filter(Boolean).join(" · ");
   }
   const materialPurposeLabels = { training: "학습용 자료", evaluation: "성능 평가용 자료" };
-  const toolBackends = { cpu: ["CPU", "NVIDIA GPU 없이 실행"], cu128: ["NVIDIA GPU", "CUDA 12.8 사용"] };
+  const gpuBackend = "cu128";
+  const toolDeviceNames = { cpu: "CPU", [gpuBackend]: "NVIDIA GPU" };
   const count = value => Number.isFinite(value) ? value.toLocaleString("ko-KR") : "—";
   function pageCapacity(items, available, rowHeight, columns = 1, gap = 12, pagerSpace = 44) {
     if (!items) return 1;
@@ -193,25 +194,6 @@
     if (action) result.addEventListener("click", action);
     return result;
   };
-  function computePicker(id, legend, backends, onSelect) {
-    const element = node("fieldset", undefined, "story-tool-options"), radios = new Map();
-    element.id = id; element.append(node("legend", legend, "sr-only"));
-    for (const [backend, [label, description]] of Object.entries(backends)) {
-      const card = node("label", undefined, "dependency-option story-choice-card"), radio = node("input");
-      radio.id = `${id.replace(/-picker$/, "")}-${backend}`; radio.type = "radio"; radio.name = id; radio.value = backend;
-      radio.addEventListener("change", () => { if (radio.checked) onSelect(backend); });
-      card.append(radio, node("strong", label), node("span", description));
-      radios.set(backend, radio); element.append(card);
-    }
-    return { element, radios };
-  }
-  function updateComputePicker({ element, radios }, backend, disabled) {
-    if (element.disabled !== disabled) element.disabled = disabled;
-    for (const [value, radio] of radios) {
-      const checked = value === backend;
-      if (radio.checked !== checked) radio.checked = checked;
-    }
-  }
   function create(bridge) {
     if (!document.querySelector || !document.body || !$('wakeword')) return null;
     const sourcePanels = document.querySelector("main.dashboard-shell");
@@ -281,12 +263,6 @@
     const savedWord = node("input"); savedWord.id = "story-saved-wakeword";
     savedWord.type = "text"; savedWord.readOnly = true;
     savedWord.setAttribute("aria-label", "호출어"); savedEntry.append(savedWord);
-    const tools = computePicker("story-tool-picker", "연산 장치", toolBackends, backend => {
-      if (bridge.state().project) projectToolBackend = backend;
-      else setupBackend = backend;
-      render();
-    });
-    const toolPicker = tools.element;
     const scale = node("div", undefined, "story-scale"); scale.append($("presets"));
     const callDurationSetting = $("call-duration-setting");
     if (callDurationSetting) scale.append(callDurationSetting);
@@ -407,7 +383,7 @@
     live.append(migrationNote, voiceCounts, liveSummary, downloadActivity, downloads, review, input, results, historic, evaluationPlan, listenActions);
     // Core forms and event bindings retain their IDs when moved into chapters.
     // Inactive controls stay connected so their drafts survive navigation.
-    content.append(entry, savedEntry, toolPicker, scale, savedScale, materials, live, voiceListening);
+    content.append(entry, savedEntry, scale, savedScale, materials, live, voiceListening);
     const footer = node("div", undefined, "story-actions");
     const back = button("이전", "story-button", () => {
       const project = bridge.state().project;
@@ -448,7 +424,6 @@
       render();
     });
     let current = "entry", projectKey = "", maximum = frontier(null), setupReached = 0, following = true, transitioning = false, transitionSession = null, creationPending = false;
-    let setupBackend = null, projectToolBackend = null;
     let hardConnectionIntent = null;
     const connectingHard = project => current === "hard-review" && stageId(project) === "hard_connect"
       && running(project?.status) && !project.review && !project.input;
@@ -1304,42 +1279,21 @@
         return true;
       }
       following = automatic || (state.project && (target === stageStep(state.project) || position === frontier(state.project)));
-      const editingTools = !automatic && !backwards && position > screens.indexOf("tools") && editableToolChoice(state.project);
-      const backend = editingTools && (projectToolBackend || (current === "tools" && !state.project.dependency_backend ? draftBackend(state) : null));
-      const prepare = backend && backend !== state.project.dependency_backend ? async () => {
-        if (!await saveToolChoice(state.project, backend)) return false;
-        projectToolBackend = null;
-      } : undefined;
-      void runTransition(session, prepare, () => showChapter(target));
+      void runTransition(session, undefined, () => showChapter(target));
       return true;
     }
     function humanGate(project) { return Boolean(project?.review || project?.input || (project?.migration && !project.process_alive)); }
-    function draftBackend(state) {
-      return setupBackend || (state.dependencySetup?.recommended_backend === "cu128" ? "cu128" : "cpu");
-    }
     function waitingToolChoice(project) {
       return project?.status === "waiting_input" && stageStep(project) === "tools"
         && project.input?.kind === "dependency_setup" && typeof bridge.input === "function";
     }
-    function editableToolChoice(project) {
-      return project?.dependency_backend_editable === true && !waitingToolChoice(project) && typeof bridge.input === "function";
-    }
-    async function saveToolChoice(project, backend) {
-      if (!await bridge.input({ dependency_backend: backend, defer_dependency_install: true }, project.id)) return false;
-      const latest = bridge.state().project;
-      if (latest?.id === project.id && latest.dependency_backend === backend) return true;
-      bridge.message?.("변경한 연산 장치를 확인하지 못했습니다. 화면을 새로고침한 뒤 다시 진행해 주세요.", true);
-      return false;
-    }
-    function startWithSelectedCompute(action, project) {
+    function startWithGpu(action, project) {
       const stage = stageId(project), payload = {};
       const checkpoint = navigationCheckpoint(project);
       if (action === "start" && checkpoint?.state === "awaiting_start" && checkpoint.step !== "downloads")
         payload.expected_start_step = checkpoint.step;
-      if (stage === "frontend" && Object.hasOwn(toolBackends, project.dependency_backend))
-        payload.expected_dependency_backend = project.dependency_backend;
-      if (stage === "evaluation" && ["cpu", "cuda"].includes(project.evaluation_backend))
-        payload.expected_evaluation_backend = project.evaluation_backend;
+      if (stage === "frontend") payload.expected_dependency_backend = gpuBackend;
+      if (stage === "evaluation") payload.expected_evaluation_backend = "cuda";
       return bridge.action(action, payload, project.id);
     }
     function editingPhrases(project) {
@@ -1389,7 +1343,7 @@
         const before = bridge.state();
         if (before.project?.id !== project.id || !releaseStep(before.project))
           throw Error("다음 단계가 시작되지 않았습니다. 상태를 확인한 뒤 다시 진행하세요.");
-        if (await startWithSelectedCompute("resume", before.project) === false)
+        if (await startWithGpu("resume", before.project) === false)
           throw Error("다음 단계가 시작되지 않았습니다. 상태를 확인한 뒤 다시 진행하세요.");
         if (!activeTransition(session)) return;
         const responseReady = next => failed(next) || advanced(next);
@@ -1496,7 +1450,7 @@
       hardConnectionIntent = null;
       if (action === "load_hard_review") { revealHardReview(true); return; }
       if (action === "load_review") { revealRepairReview(state.project, true); return; }
-      if (["start", "resume"].includes(action)) await startWithSelectedCompute(action, state.project);
+      if (["start", "resume"].includes(action)) await startWithGpu(action, state.project);
       else await bridge.action(action);
     }
     async function advance() {
@@ -1511,7 +1465,7 @@
           // it early or allow another creation request.
           const session = beginTransition(false); creationPending = true;
           await runTransition(session, () => bridge.create({
-            navigationCheckpoints: true, dependencyBackend: draftBackend(state),
+            navigationCheckpoints: true, dependencyBackend: gpuBackend,
           }));
           return;
         }
@@ -1528,7 +1482,7 @@
           const saved = await bridge.input();
           const latest = bridge.state().project;
           if (saved !== true || latest?.id !== project.id || latest.dependency_install_pending !== true)
-            throw new Error("학습 도구 선택을 저장하지 못했습니다. 다시 진행해 주세요.");
+            throw new Error("GPU 학습 도구 준비를 확인하지 못했습니다. 다시 진행해 주세요.");
         }, () => { current = "downloads"; historyPage = 0; historyKey = ""; });
         return;
       }
@@ -1620,7 +1574,7 @@
     }
     function setView(view, mode) { if (!listening) bridge.view(view, mode); }
     function renderToolMaterials(backend, packages, downloadBytes) {
-      toolMaterials.hidden = !Object.hasOwn(toolBackends, backend) || !Array.isArray(packages) || !packages.length;
+      toolMaterials.hidden = !Object.hasOwn(toolDeviceNames, backend) || !Array.isArray(packages) || !packages.length;
       if (toolMaterials.hidden) return;
       const specs = new Map(packages.map(spec => spec.split(/==|>=/, 2)));
       const [torchVersion, torchBuild] = specs.get("torch")?.split("+") ?? [];
@@ -1632,7 +1586,7 @@
 
       const header = node("div", undefined, "story-material-heading");
       const heading = node("h2", "연산 도구"); heading.id = "story-tool-materials-title";
-      const device = toolBackends[backend][0];
+      const device = toolDeviceNames[backend];
       header.append(heading, node("span", cuda ? `${device} · CUDA ${cuda[1]}.${cuda[2]}` : device));
       const capacity = Number.isSafeInteger(downloadBytes) && downloadBytes > 0
         ? `다운로드 약 ${bridge.formatBytes(downloadBytes)}` : "다운로드 용량 미확정";
@@ -2696,8 +2650,6 @@
         voiceListening.classList.remove("candidate-review");
         shell.classList.remove("candidate-reference-review");
         maximum = frontier(project); current = project ? stageStep(project) : "entry"; lastFrontier = project ? stageStep(project) : "entry";
-        if (!project) setupBackend = null;
-        projectToolBackend = null;
         historyPage = 0; historyKey = ""; setupReached = 0;
       }
       syncReferenceFrame(); syncPreflightFrame();
@@ -2779,13 +2731,10 @@
       const regeneratingCallSamples = current === "call-pilot-generation" && project?.call_pilot_regeneration === true;
       const title = regeneratingCallSamples ? "호출어 샘플 부적합 재생성" : defaultTitle;
       const needsToolChoice = waitingToolChoice(project);
-      const toolChoiceEditable = editableToolChoice(project);
-      if (!toolChoiceEditable) projectToolBackend = null;
       heading.textContent = title;
       const savedReviewDescription = historical && pronunciationSteps.has(current);
       subtitle.textContent = savedReviewDescription ? "대표 음원과 저장된 판정을 확인합니다." : description;
       if (regeneratingCallSamples) subtitle.textContent = "사전 검수에서 부적합으로 판정한 호출어 샘플을 다시 만듭니다.";
-      if (current === "tools" && (needsToolChoice || toolChoiceEditable || !project)) subtitle.textContent = "음성 생성, 모델 학습, 성능 평가에 사용할 연산 장치를 선택하세요.";
       if (current === "voices" && separateReferencePreparation(project)) subtitle.textContent = "성별·연령별로 검수할 기준 목소리 후보를 미리 생성합니다.";
       if (current === "voice-listening" && !project?.reference_preview?.review_required) {
         subtitle.textContent = "생성 설정이 비슷한 목소리를 묶음별로 들어보세요.";
@@ -2860,13 +2809,9 @@
       migrationNote.hidden = !project?.migration || project.process_alive === true;
       // Hidden panels stay connected; polling never rebuilds their inputs or
       // embedded documents, and never resets a review's listening position.
-      const pickerBackend = needsToolChoice ? ($("dependency-cu128").checked ? "cu128" : "cpu")
-        : project ? (projectToolBackend || project.dependency_backend || (toolChoiceEditable ? draftBackend(state) : null)) : draftBackend(state);
-      const showToolPicker = current === "tools" && (!liveTools || toolChoiceEditable) && tools.radios.has(pickerBackend);
-      const wanted = showToolPicker ? toolPicker : current === "entry" ? (project ? savedEntry : entry) : current === "scale" ? (project ? savedScale : scale)
+      const wanted = current === "entry" ? (project ? savedEntry : entry) : current === "scale" ? (project ? savedScale : scale)
         : current === "materials" ? materials : current === "voice-listening" ? voiceListening : live;
-      for (const unit of [entry, savedEntry, toolPicker, scale, savedScale, materials, live, voiceListening]) unit.hidden = unit !== wanted;
-      if (showToolPicker) updateComputePicker(tools, pickerBackend, Boolean(state.busy || project && !toolChoiceEditable));
+      for (const unit of [entry, savedEntry, scale, savedScale, materials, live, voiceListening]) unit.hidden = unit !== wanted;
       if (project && savedWord.value !== (project.wakeword || "")) savedWord.value = project.wakeword || "";
       const presetDescription = preset => {
         const recipe = state.recipes.find(recipe => recipe.id === preset);
@@ -2961,11 +2906,12 @@
         const recipe = state.recipes.find(recipe => recipe.id === (project?.preset || state.selectedPreset));
         const values = project ? { ...recipe, ...project.settings, evaluation_policy: project.evaluation_policy || recipe?.evaluation_policy } : recipe;
         const toolPlan = project?.dependency_setup ?? state.dependencySetup;
-        const toolPackages = needsToolChoice || projectToolBackend ? toolPlan?.packages?.[pickerBackend]
-          : project?.dependency_packages ?? toolPlan?.packages?.[pickerBackend];
-        const toolDownloadBytes = needsToolChoice || projectToolBackend ? toolPlan?.download_bytes?.[pickerBackend]
-          : project?.dependency_download_bytes ?? toolPlan?.download_bytes?.[pickerBackend];
-        const fingerprint = JSON.stringify([values, pickerBackend, toolPackages, toolDownloadBytes,
+        const toolBackend = needsToolChoice ? gpuBackend : project?.dependency_backend || gpuBackend;
+        const toolPackages = needsToolChoice ? toolPlan?.packages?.[gpuBackend]
+          : project?.dependency_packages ?? toolPlan?.packages?.[toolBackend];
+        const toolDownloadBytes = needsToolChoice ? toolPlan?.download_bytes?.[gpuBackend]
+          : project?.dependency_download_bytes ?? toolPlan?.download_bytes?.[toolBackend];
+        const fingerprint = JSON.stringify([values, toolBackend, toolPackages, toolDownloadBytes,
           !project ? [$("adv-originals").value, $("adv-generic").value, $("adv-korean").value] : null]);
         if (fingerprint !== materialKey) {
           materialKey = fingerprint;
@@ -2979,7 +2925,7 @@
             update("hard", Number.isFinite(s.hard_samples_per_phrase) ? `문구당 ${count(s.hard_samples_per_phrase)}개` : undefined);
           }
           renderMaterials();
-          renderToolMaterials(pickerBackend, toolPackages, toolDownloadBytes);
+          renderToolMaterials(toolBackend, toolPackages, toolDownloadBytes);
         }
       }
       if (listening) {

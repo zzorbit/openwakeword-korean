@@ -389,8 +389,8 @@ async function main() {
     } });
     p.state.recipes = [{ id: "check" }];
     await advanceSetup(p, "tools");
-    assert.equal(p.get("story-tool-picker").hidden, false);
-    assert.equal(p.get("story-tool-cu128").checked, true);
+    assert.equal(p.get("story-tool-picker"), null);
+    assert.match(p.get("story-subtitle").textContent, /NVIDIA GPU\(CUDA 12\.8\)/);
     await advanceSetup(p, "scale", "materials");
     assertToolPreview(p.get("story-tool-materials"), /NVIDIA GPU\s*·\s*CUDA 12\.8/, "다운로드 약 3123456789B");
     const columns = p.shell.querySelector(".story-material-columns"), training = () => columns.children[0];
@@ -456,13 +456,12 @@ async function main() {
     await p.next.fire("click");
     assert.equal(p.timers.length, 1, "transition blocks a second click");
     await p.settle(); assert.equal(p.shell.dataset.step, "tools");
-    const cpu = p.get("story-tool-cpu"), gpu = p.get("story-tool-cu128");
-    assert.equal(cpu.checked, true);
-    cpu.checked = false; gpu.checked = true;
-    await gpu.fire("change", { target: gpu });
+    assert.equal(p.get("story-tool-cpu"), null);
+    assert.equal(p.get("story-tool-cu128"), null);
     await advanceSetup(p, "scale");
     await p.back.fire("click"); await p.settle();
-    assert.equal(p.shell.dataset.step, "tools"); assert.equal(gpu.checked, true);
+    assert.equal(p.shell.dataset.step, "tools");
+    assert.match(p.get("story-subtitle").textContent, /NVIDIA GPU/);
     await advanceSetup(p, "scale", "materials");
     const creation = p.next.fire("click"); await p.next.fire("click");
     assert.equal(p.calls.filter(call => call === "create").length, 1);
@@ -470,7 +469,7 @@ async function main() {
     assert.equal(p.calls.includes("start"), false, "model creation does not start downloads");
     assert.equal(p.timers.at(-1).delay, 800); await p.settle(); await creation;
   });
-  await test("downloads omit the device summary and saved CPU/GPU choices stay editable through the tools chapter", async () => {
+  await test("reviewing GPU tools leaves the saved setup untouched until download start", async () => {
     const project = { id: "reselect-tools", status: "ready", stage_id: "frontend", preset: "check", dependency_backend: "cu128",
       dependency_backend_editable: true, navigation_checkpoint: { policy: "explicit_story_v1", step: "downloads", state: "awaiting_start" } };
     const sent = [], p = page(project, { dependencySetup: toolSetup, input: (_state, choice, id) => {
@@ -485,53 +484,32 @@ async function main() {
       assert.deepEqual(payload, { expected_dependency_backend: "cu128" });
     } });
     p.state.recipes = [{ id: "check" }];
-    const picker = p.get("story-tool-picker"), live = p.shell.querySelector(".story-live");
-    const cpu = p.get("story-tool-cpu"), gpu = p.get("story-tool-cu128");
-    async function choose(radio) { cpu.checked = radio === cpu; gpu.checked = radio === gpu; await radio.fire("change"); }
-    async function assertDownloads(backend) {
-      p.ui.render(); await p.settle();
-      assert.equal(p.shell.dataset.step, "downloads");
-      assert.equal(project.dependency_backend, backend);
-      assert.equal(picker.hidden, true);
-      assert.equal(live.querySelector(".story-compute-summary"), null);
-      assert.doesNotMatch(textOf(live), /학습 연산 장치|연산 장치 변경/);
+    const live = p.shell.querySelector(".story-live");
+    assert.equal(p.shell.dataset.step, "downloads");
+    assert.equal(live.querySelector(".story-compute-summary"), null);
+    for (const step of ["materials", "scale", "tools"]) {
+      assert.equal(p.back.disabled, false);
+      await p.back.fire("click"); await p.settle();
+      assert.equal(p.shell.dataset.step, step);
     }
-    async function returnToTools(selected) {
-      for (const step of ["materials", "scale", "tools"]) {
-        assert.equal(p.back.disabled, false);
-        await p.back.fire("click"); await p.settle();
-        assert.equal(p.shell.dataset.step, step);
-      }
-      assert.equal(picker.hidden, false);
-      assert.equal(picker.disabled, false);
-      assert.equal(selected.checked, true);
-    }
-    await assertDownloads("cu128");
-    await returnToTools(gpu);
-    for (const radio of [cpu, gpu, cpu]) { await choose(radio); p.ui.render(); assert.equal(radio.checked, true); }
-    assert.deepEqual(sent, [], "changing radio choices does not write every intermediate choice");
+    assert.equal(p.get("story-tool-picker"), null);
+    assert.match(p.get("story-subtitle").textContent, /NVIDIA GPU/);
     await advanceSetup(p, "scale", "materials", "downloads");
-    await assertDownloads("cpu");
-    await returnToTools(cpu);
-    for (const radio of [gpu, cpu, gpu]) { await choose(radio); p.ui.render(); assert.equal(radio.checked, true); }
-    await p.ticks.find(tick => tick.dataset.step === "downloads").fire("click"); await p.settle();
-    await assertDownloads("cu128");
-    assert.deepEqual(sent, [{ dependency_backend: "cpu", defer_dependency_install: true },
-      { dependency_backend: "cu128", defer_dependency_install: true }]);
+    assert.deepEqual(sent, []);
     assert.equal(p.calls.some(call => ["start", "resume"].includes(call)), false);
     await p.operation.fire("click");
     assert.equal(p.calls.filter(call => call === "start").length, 1);
   });
-  await test("evaluation resumes directly with the saved tool device and has no device picker", async () => {
+  await test("evaluation resumes on GPU even with historical CPU metadata", async () => {
     for (const [tool, backend] of [["cpu", "cpu"], ["cu128", "cuda"]]) {
       const project = { id: "resume-evaluation", status: "error", stage_id: "evaluation", error: "평가 오류",
         dependency_backend: tool, evaluation_backend: backend };
       const p = page(project, { action: (action, _state, payload, id) => {
         assert.equal(action, "resume"); assert.equal(id, project.id);
-        assert.deepEqual(payload, { expected_evaluation_backend: backend });
+        assert.deepEqual(payload, { expected_evaluation_backend: "cuda" });
       } });
       assert.equal(p.get("story-evaluation-picker"), null);
-      assert.equal(p.get("story-tool-picker").hidden, true);
+      assert.equal(p.get("story-tool-picker"), null);
       assert.equal(p.operation.textContent, "재개");
       await p.operation.fire("click");
       await p.operation.fire("click");
@@ -1658,20 +1636,17 @@ async function main() {
     assert.equal(downloads.disabled, true);
     assert.equal(input.hidden, false);
     assert.equal(activity.hidden, true);
-    assert.equal(history.hidden, true, "planned rows cannot overlap the CPU/GPU form");
+    assert.equal(history.hidden, true, "planned rows stay hidden in the GPU setup chapter");
     assert.equal(p.next.textContent, "다음");
     assert.equal(p.next.disabled, false);
     assert.equal(p.operation.hidden, true);
 
-    p.get("dependency-cpu").checked = true;
-    p.get("dependency-cu128").checked = false;
     await advanceSetup(p, "scale", "materials");
     assert.equal(input.hidden, true);
     assert.equal(p.operation.hidden, true);
     assert.equal(p.calls.some(call => ["input", "start", "resume"].includes(call)), false);
     const installs = p.get("story-tool-materials");
-    assertToolPreview(installs, /\bCPU\b/, "다운로드 용량 미확정");
-    assert.doesNotMatch(textOf(installs), /NVIDIA GPU|CUDA 12\.8/);
+    assertToolPreview(installs, /NVIDIA GPU\s*·\s*CUDA 12\.8/, "다운로드 약 3123456789B");
 
     const confirmation = p.next.fire("click"); await p.flush();
     assert.equal(p.get("story-panel").inert, true);
@@ -1681,7 +1656,7 @@ async function main() {
 
     project.status = "paused";
     delete project.input;
-    project.dependency_backend = "cpu";
+    project.dependency_backend = "cu128";
     project.dependency_setup_selected = true;
     project.dependency_install_pending = true;
     finishSave(true); await p.settle(); await confirmation; await p.settle();
@@ -1724,9 +1699,8 @@ async function main() {
     assert.equal(p.shell.dataset.step, "tools");
     assert.equal(input.hidden, true);
     assert.equal(history.hidden, true);
-    assert.equal(p.get("story-tool-picker").hidden, false);
-    assert.equal(p.get("story-tool-cpu").checked, true);
-    assert.equal(p.get("story-tool-picker").disabled, true);
+    assert.equal(p.get("story-tool-picker"), null);
+    assert.match(p.get("story-subtitle").textContent, /NVIDIA GPU/);
     await downloads.fire("click"); await p.settle();
     assert.equal(p.shell.dataset.step, "downloads");
     assert.match(textOf(history), /35%/);

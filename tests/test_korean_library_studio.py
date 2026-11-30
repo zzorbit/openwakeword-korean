@@ -262,10 +262,8 @@ def test_recipe_and_saved_project_share_dependency_requirements(manager, monkeyp
     setup = manager.recipes()["dependency_setup"]
     assert setup["recommended_backend"] == "cu128"
     common = ["qwen-tts==0.1.1", "onnx>=1.16", "openwakeword==0.6.0"]
-    cpu_torch = "2.8.0" if sys.platform == "darwin" else "2.8.0+cpu"
     runtime = [f"{name}=={version}" for name, version in PINS.items()]
     assert setup["packages"] == {
-        "cpu": [f"torch=={cpu_torch}", f"torchaudio=={cpu_torch}", *common],
         "cu128": ["torch==2.8.0+cu128", "torchaudio==2.8.0+cu128", *common, *runtime],
     }
     assert setup["evaluation_runtime_packages"] == runtime
@@ -274,8 +272,9 @@ def test_recipe_and_saved_project_share_dependency_requirements(manager, monkeyp
         raise AssertionError("Project polling must not probe NVIDIA hardware")
 
     monkeypatch.setattr(studio_steps, "_recommended_dependency_backend", unexpected_probe)
-    for word, backend in (("보라야", "cpu"), ("가영아", "cu128")):
-        view = create(manager, wakeword=word, navigation_checkpoints=True, dependency_backend=backend)
+    backend = "cu128"
+    for word, options in (("보라야", {}), ("가영아", {"dependency_backend": backend})):
+        view = create(manager, wakeword=word, navigation_checkpoints=True, **options)
         assert view["dependency_backend"] == backend
         assert view["dependency_setup_selected"] is True
         assert view["dependency_packages"] == setup["packages"][backend]
@@ -341,15 +340,15 @@ def test_download_setup_rows_follow_the_current_worker_and_survive_completion(ma
     assert all(row["state"] == "complete" for row in manager.describe(state)["download_setup_items"])
 
 
-@pytest.mark.parametrize("first_backend", [None, "cpu"])
-def test_dependency_choice_does_not_rewrite_a_matched_model(manager, first_backend):
-    original = create(manager, **({"dependency_backend": first_backend} if first_backend is not None else {}))
+@pytest.mark.parametrize("first_backend", [None, "cpu", "cu128"])
+def test_gpu_default_does_not_rewrite_a_matched_project_before_setup(manager, first_backend):
+    original = create(manager)
+    put_state(manager, original["id"], inputs={"dependency_backend": first_backend} if first_backend else {})
     path = manager._path(original["id"])
     contents = path.read_bytes()
     matched = create(manager, dependency_backend="cu128")
     assert matched["id"] == original["id"]
-    assert matched["dependency_backend"] == first_backend
-    assert matched["dependency_setup_selected"] is (first_backend is not None)
+    assert matched["dependency_backend"] == "cu128"
     assert path.read_bytes() == contents
 
 
@@ -360,34 +359,42 @@ def test_existing_dependency_prompt_still_submits_and_resumes_frontend(manager):
     manager.tick()
     waiting = manager.describe(manager._load(original["id"]))
     assert waiting["input"]["kind"] == "dependency_setup"
-    assert waiting["dependency_backend"] is None
-    assert waiting["dependency_setup_selected"] is False
+    assert waiting["dependency_backend"] == "cu128"
 
-    resumed = manager.submit_input(original["id"], {"dependency_backend": "cpu"})
-    assert resumed["dependency_backend"] == "cpu"
-    assert resumed["dependency_setup_selected"] is False
+    resumed = manager.submit_input(original["id"], {"dependency_backend": "cu128"})
+    assert resumed["dependency_backend"] == "cu128"
+    assert resumed["dependency_setup_selected"] is True
     request = read_json(manager.workers.items[-1].request_path)
     assert request["stage"] == "frontend"
-    assert request["context"]["inputs"] == {"dependency_backend": "cpu"}
+    assert request["context"]["inputs"] == {"dependency_backend": "cu128"}
 
 
-def test_dependency_choice_can_be_revised_before_installation_and_after_failure(manager):
+def test_gpu_setup_creates_a_new_run_for_a_matching_historical_cpu_model(manager):
+    original = create(manager)
+    put_state(manager, original["id"], index=1, status="paused", inputs={"dependency_backend": "cpu"})
+    workflow = manager._path(original["id"])
+    prior = workflow.read_bytes()
+    current = create(manager)
+    assert current["id"] != original["id"] and current["dependency_backend"] == "cu128"
+    assert workflow.read_bytes() == prior
+
+
+def test_gpu_installation_can_retry_and_cpu_requests_never_launch(manager):
     project = create(manager, navigation_checkpoints=True, dependency_backend="cu128")
     project_id = project["id"]
-    for backend in ("cpu", "cu128", "cpu"):
-        project = manager.submit_input(project_id, {"dependency_backend": backend, "defer_dependency_install": True})
-        assert project["dependency_backend"] == backend and project["dependency_backend_editable"]
-        assert project["dependency_install_pending"] and not manager.workers.items
-    assert "evaluation_runtime_packages" not in project
-    assert not any(row["id"] == "onnxruntime-gpu" for row in project["download_setup_items"])
+    with pytest.raises(ValueError, match="NVIDIA GPU"):
+        manager.submit_input(project_id, {"dependency_backend": "cpu", "defer_dependency_install": True})
+    project = manager.submit_input(project_id, {"dependency_backend": "cu128", "defer_dependency_install": True})
+    assert project["dependency_install_pending"] and not manager.workers.items
+    assert any(row["id"] == "onnxruntime-gpu" for row in project["download_setup_items"])
 
-    with pytest.raises(ValueError, match="선택이나 현재 단계가 바뀌었습니다"):
-        manager.start(project_id, expected_dependency_backend="cu128")
+    with pytest.raises(ValueError, match="GPU 실행 설정"):
+        manager.start(project_id, expected_dependency_backend="cpu")
     assert not manager.workers.items
-    launched = manager.start(project_id, expected_dependency_backend="cpu")
-    assert not launched["dependency_backend_editable"]
+    launched = manager.start(project_id, expected_dependency_backend="cu128")
+    assert "dependency_backend_editable" not in launched
     first = manager.workers.items[0]
-    assert read_json(first.request_path)["context"]["inputs"]["dependency_backend"] == "cpu"
+    assert read_json(first.request_path)["context"]["inputs"]["dependency_backend"] == "cu128"
     with pytest.raises(ValueError, match="학습 도구"):
         manager.submit_input(project_id, {"dependency_backend": "cu128", "defer_dependency_install": True})
 
@@ -397,20 +404,20 @@ def test_dependency_choice_can_be_revised_before_installation_and_after_failure(
     assert retry["status"] == "paused" and not retry["error"] and retry["dependency_install_pending"]
     manager.tick()
     assert len(manager.workers.items) == 1
-    with pytest.raises(ValueError, match="선택이나 현재 단계가 바뀌었습니다"):
+    with pytest.raises(ValueError, match="GPU 실행 설정"):
         manager.start(project_id, expected_evaluation_backend="cpu")
     manager.start(project_id, expected_dependency_backend="cu128")
     second = read_json(manager.workers.items[1].request_path)
     assert second["context"]["inputs"]["dependency_backend"] == "cu128"
 
 
-@pytest.mark.parametrize("selection,archived,expected", [("cpu", "cuda", "cpu"), ("cu128", "cpu", "cuda")])
-def test_evaluation_uses_saved_tools_choice_and_rejects_override(manager, http_server, selection, archived, expected):
-    project = create(manager, dependency_backend=selection)
+@pytest.mark.parametrize("selection,archived", [("cpu", "cuda"), ("cu128", "cpu")])
+def test_evaluation_always_uses_gpu_and_rejects_override(manager, http_server, selection, archived):
+    project = create(manager)
     project_id = project["id"]
     original = manager._load(project_id)
     stage_index = next(index for index, step in enumerate(original["plan"]) if step["id"] == "evaluation")
-    inputs = {**original["inputs"], "evaluation_backend": archived}
+    inputs = {"dependency_backend": selection, "evaluation_backend": archived}
     put_state(manager, project_id, index=stage_index, status="error", inputs=inputs, error={"message": "평가 검사 실패"})
     directory = Path(original["project"]).parent / "reports/studio_evaluation/_evaluation_work"
     directory.mkdir(parents=True)
@@ -419,20 +426,20 @@ def test_evaluation_uses_saved_tools_choice_and_rejects_override(manager, http_s
 
     state = manager._load(project_id)
     view = manager.describe(state)
-    assert view["evaluation_backend"] == expected and "evaluation_backend_editable" not in view
+    assert view["evaluation_backend"] == "cuda" and "evaluation_backend_editable" not in view
     headers = {"X-Koww-Token": manager.token}
     route = f"/api/projects/{project_id}"
     before = manager._path(project_id).read_bytes()
     status, body, _ = http_server(route + "/input", "POST", {"evaluation_backend": archived}, headers=headers)
-    assert status == 400 and "학습 도구 준비" in json.loads(body)["error"]
-    status, body, _ = http_server(route + "/resume", "POST", {"expected_evaluation_backend": archived}, headers=headers)
-    assert status == 400 and "선택이나 현재 단계가 바뀌었습니다" in json.loads(body)["error"]
+    assert status == 400 and "NVIDIA GPU" in json.loads(body)["error"]
+    status, body, _ = http_server(route + "/resume", "POST", {"expected_evaluation_backend": "cpu"}, headers=headers)
+    assert status == 400 and "GPU 실행 설정" in json.loads(body)["error"]
     assert manager._path(project_id).read_bytes() == before
     assert not manager.workers.items
-    status, body, _ = http_server(route + "/resume", "POST", {"expected_evaluation_backend": expected}, headers=headers)
-    assert status == 200 and json.loads(body)["evaluation_backend"] == expected
+    status, body, _ = http_server(route + "/resume", "POST", {"expected_evaluation_backend": "cuda"}, headers=headers)
+    assert status == 200 and json.loads(body)["evaluation_backend"] == "cuda"
     request = read_json(manager.workers.items[0].request_path)
-    assert request["context"]["inputs"] == inputs
+    assert request["context"]["inputs"] == {**inputs, "dependency_backend": "cu128"}
     assert request["settings"] == original["settings"]
     assert checkpoint.read_bytes() == b"existing GPU checkpoint bytes"
 
@@ -442,7 +449,8 @@ def test_deferred_dependency_choice_waits_for_download_start_even_after_retry(ma
     original = create(manager, **{checkpoint: True})
     project_id = original["id"]
     manager.start(project_id)
-    for backend, worker_count in (("cpu", 1), ("cu128", 2)):
+    backend = "cu128"
+    for worker_count in (1, 2):
         manager.workers.items[-1].finish({"state": "waiting_input", "input_kind": "dependency_setup",
                                          "recommended_backend": "cu128"})
         manager.tick()
@@ -485,15 +493,15 @@ def test_invalid_deferred_dependency_input_leaves_project_unchanged(manager, inp
     manager.tick()
     path = manager._path(project_id)
     before = path.read_bytes()
-    with pytest.raises(ValueError, match="학습 도구"):
+    with pytest.raises(ValueError, match="NVIDIA GPU|학습 도구"):
         manager.submit_input(project_id, {"dependency_backend": backend, "defer_dependency_install": flag})
     assert path.read_bytes() == before
     assert len(manager.workers.items) == 1
 
 
-@pytest.mark.parametrize("backend", [None, True, 5, [], "cuda", "CPU", ""])
+@pytest.mark.parametrize("backend", [None, True, 5, [], "cuda", "CPU", "cpu", ""])
 def test_invalid_dependency_backend_does_not_create_project(manager, backend):
-    with pytest.raises(ValueError, match="CPU 또는 NVIDIA GPU"):
+    with pytest.raises(ValueError, match="NVIDIA GPU"):
         create(manager, dependency_backend=backend)
     assert not manager.registry["projects"]
     assert not (manager.workspace / "models").exists()
@@ -1539,18 +1547,14 @@ def worker_request(tmp_path, stage="frontend"):
     return path, request
 
 
-@pytest.mark.parametrize("stage,settings,inputs,expected,prepare_gpu", [
-    ("frontend", {"evaluation_backend": "auto"}, {"dependency_backend": "cpu"}, "cpu", False),
-    ("frontend", {"evaluation_backend": "auto"}, {"dependency_backend": "cu128"}, "auto", False),
-    ("evaluation", {"evaluation_backend": "auto"}, {"dependency_backend": "cpu"}, "cpu", False),
-    ("evaluation", {"evaluation_backend": "cpu"}, {"dependency_backend": "cu128"}, "auto", True),
-    ("evaluation", {"evaluation_backend": "auto"}, {"dependency_backend": "cu128", "evaluation_backend": "cpu"}, "auto", True),
-    ("evaluation", {"evaluation_backend": "auto"}, {"dependency_backend": "cpu", "evaluation_backend": "cuda"}, "cpu", False),
-    ("evaluation", {"evaluation_backend": "cuda"}, {"evaluation_backend": "cpu"}, "cuda", True),
-    ("evaluation", {}, {}, "cpu", False),
+@pytest.mark.parametrize("stage,settings,inputs", [
+    ("frontend", {"evaluation_backend": "cpu"}, {"dependency_backend": "cpu"}),
+    ("frontend", {"evaluation_backend": "auto"}, {"dependency_backend": "cu128"}),
+    ("evaluation", {"evaluation_backend": "auto"}, {"dependency_backend": "cpu"}),
+    ("evaluation", {"evaluation_backend": "cpu"}, {"dependency_backend": "cu128"}),
+    ("evaluation", {}, {}),
 ])
-def test_worker_applies_last_compute_choice_without_mutating_frozen_request(
-        tmp_path, monkeypatch, stage, settings, inputs, expected, prepare_gpu):
+def test_worker_applies_cuda_without_mutating_frozen_request(tmp_path, monkeypatch, stage, settings, inputs):
     from korean_openwakeword import gpu_runtime_install, studio_steps, studio_worker
 
     path, request = worker_request(tmp_path, stage)
@@ -1571,9 +1575,19 @@ def test_worker_applies_last_compute_choice_without_mutating_frozen_request(
 
     monkeypatch.setattr(studio_steps, "run_stage", run)
     assert studio_worker.execute(path) == 0 and path.read_bytes() == frozen
-    assert len(chosen) == 1 and chosen[0]["evaluation_backend"] == expected
-    assert ("gpu_cpu_prefix_import" in chosen[0]) is (expected != "cpu")
-    assert provisioned == ([Path(request["project"]).parent] if prepare_gpu else [])
+    assert len(chosen) == 1 and chosen[0]["evaluation_backend"] == "auto"
+    assert provisioned == ([Path(request["project"]).parent] if stage == "evaluation" else [])
+
+
+def test_studio_gpu_cannot_resume_a_cpu_training_checkpoint(tmp_path):
+    from korean_openwakeword.studio_worker import _training_torch_backend
+
+    path = tmp_path / "runs/studio_run/member1_seed7/contract.json"
+    write_json(path, {"device": "cpu", "versions": {"torch": "2.8.0+cpu"}})
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="GPU로 새 학습"):
+        _training_torch_backend(tmp_path, {"training": {"seeds": [7]}}, "cu128")
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("stage", ["hard_pilot", "hard_generation"])

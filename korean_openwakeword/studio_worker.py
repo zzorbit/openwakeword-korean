@@ -43,7 +43,7 @@ def _verify_selected_torch(backend):
             raise ValueError("설치된 PyTorch와 TorchAudio가 선택한 장치의 버전과 다릅니다.")
         if backend == "cu128":
             if not torch.cuda.is_available():
-                raise ValueError("선택한 NVIDIA GPU를 사용할 수 없습니다. 드라이버를 확인하거나 CPU를 선택하세요.")
+                raise ValueError("NVIDIA GPU를 사용할 수 없습니다. GPU와 드라이버를 확인한 뒤 다시 진행하세요.")
             torch.ones(1, device="cuda:0").add_(1).item()
     except (ImportError, OSError, RuntimeError) as error:
         raise ValueError("선택한 PyTorch 실행 도구로 연산할 수 없습니다. 설치 로그를 확인하세요.") from error
@@ -75,7 +75,10 @@ def _training_torch_backend(root, config, backend):
     seed = config["training"]["seeds"][0]
     prior = root / "runs/studio_run" / f"member1_seed{seed}" / "contract.json"
     if prior.is_file():
-        version = read_json(prior).get("versions", {}).get("torch", "")
+        contract = read_json(prior)
+        version = contract.get("versions", {}).get("torch", "")
+        if backend == "cu128" and (not str(contract.get("device", "")).startswith("cuda") or version.endswith("+cpu")):
+            raise ValueError("이 학습 기록은 CPU에서 생성되었습니다. 기록을 보존하려면 GPU로 새 학습을 시작하세요.")
         if version == "2.8.0+cu128":
             return "cu128"
         if version == ("2.8.0" if sys.platform == "darwin" else "2.8.0+cpu"):
@@ -427,8 +430,7 @@ def _execute(request_path):
             context = request.get("context", {})
             settings = request["settings"]
             if stage in ("frontend", "evaluation"):
-                settings = _stage_evaluation_settings(stage, settings, context.get("inputs", {}),
-                                                      Path(request["project"]).parent)
+                settings = _stage_evaluation_settings(stage, settings, Path(request["project"]).parent)
             if stage in STAGE_PAUSE_MESSAGES:
                 result["result"] = _run_pausable_stage(dict(request, settings=settings), request_path, run_stage)
             else:
@@ -472,14 +474,9 @@ def _execute(request_path):
     return 1 if result.get("error") else 0
 
 
-def _stage_evaluation_settings(stage, settings, inputs, root):
-    from .studio import _studio_evaluation_backend
-
-    backend = _studio_evaluation_backend(settings, inputs)
-    effective = {**settings, "evaluation_backend": backend}
-    if backend == "cpu":
-        effective.pop("gpu_cpu_prefix_import", None)
-    elif stage == "evaluation" and not os.environ.get("KOWW_GPU_RUNTIME_PATH"):
+def _stage_evaluation_settings(stage, settings, root):
+    effective = {**settings, "evaluation_backend": "auto"}
+    if stage == "evaluation" and not os.environ.get("KOWW_GPU_RUNTIME_PATH"):
         from .gpu_runtime_install import _managed_reason, gpu_runtime_environment
         from .studio_steps import _prepare_evaluation_runtime
         from .task_progress import emit

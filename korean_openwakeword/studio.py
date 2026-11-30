@@ -111,13 +111,7 @@ def _dependency_specs(arguments):
     return [argument for argument in arguments if re.match(r"^[\w.-]+(?:==|>=)", argument)]
 
 
-def _studio_evaluation_backend(settings, inputs):
-    backend = inputs.get("dependency_backend")
-    if backend == "cpu":
-        return "cpu"
-    if backend == "cu128":
-        return "auto"
-    return settings.get("evaluation_backend", "cpu")
+_STUDIO_GPU_BACKEND = "cu128"
 
 
 def _download_setup_rows(backend, evaluation_runtime, phase, *, complete=False, log=""):
@@ -209,19 +203,16 @@ def _dependency_download_bytes(packages):
     return sum(_WINDOWS_CP312_TORCH_WHEEL_BYTES[spec] for spec in specs)
 
 
-def _dependency_setup_options(recommended_backend):
+def _dependency_setup_options():
     packages, evaluation_runtime = _dependency_package_requirements()
-    return {"recommended_backend": "cu128" if recommended_backend == "cu128" else "cpu",
-            "packages": packages, "evaluation_runtime_packages": evaluation_runtime,
-            "download_bytes": {backend: _dependency_download_bytes(specs) for backend, specs in packages.items()}}
+    gpu_packages = packages[_STUDIO_GPU_BACKEND]
+    return {"recommended_backend": _STUDIO_GPU_BACKEND,
+            "packages": {_STUDIO_GPU_BACKEND: gpu_packages}, "evaluation_runtime_packages": evaluation_runtime,
+            "download_bytes": {_STUDIO_GPU_BACKEND: _dependency_download_bytes(gpu_packages)}}
 
 
-def _set_torch_worker_backend(environment, state):
-    selected = state.get("inputs", {}).get("dependency_backend")
-    if selected in ("cpu", "cu128"):
-        environment["KOWW_STUDIO_TORCH_BACKEND"] = selected
-    else:
-        environment.pop("KOWW_STUDIO_TORCH_BACKEND", None)
+def _set_torch_worker_backend(environment):
+    environment["KOWW_STUDIO_TORCH_BACKEND"] = _STUDIO_GPU_BACKEND
 
 
 def _elapsed(start):
@@ -1970,7 +1961,7 @@ class StudioManager:
 
     def recipes(self):
         from .studio_data import material_recipe
-        from .studio_steps import _recommended_dependency_backend, preset_settings
+        from .studio_steps import preset_settings
         from .project import voice_candidates
         presets = []
         for key, label in (("check", "동작 확인용"), ("trial", "시험 모델용"), ("production", "상용 모델용")):
@@ -1995,7 +1986,7 @@ class StudioManager:
             presets.append({**settings, **recipe, "id": key, "label": label,
                             "reference_design": self._voice_design(bank, settings)})
         return {"presets": presets, "default_directory": str(self.workspace / "models"),
-                "dependency_setup": _dependency_setup_options(_recommended_dependency_backend()),
+                "dependency_setup": _dependency_setup_options(),
                 "storage_note": "호출어별 학습 자료와 결과를 models 폴더에 자동으로 저장합니다. 공통 자료와 캐시는 작업 폴더 안에서 공유합니다."}
 
     def _model_request(self, payload):
@@ -2045,6 +2036,8 @@ class StudioManager:
         # including the Hangul folders made by 0.17.1 and projects/... paths.
         for known_id in self.registry["projects"]:
             saved = self._load(known_id)
+            if saved["index"] > 0 and saved.get("inputs", {}).get("dependency_backend") == "cpu":
+                continue  # Match new requests to GPU projects. Historical runs remain available by ID.
             if _model_choice(saved["wakeword"], saved["preset"], saved["settings"]) == choice:
                 target = Path(saved["project"]).parent
                 if (target / "final_lock.json").exists() and saved["status"] != "completed":
@@ -2077,9 +2070,8 @@ class StudioManager:
                 if payload.get("reference_voice_review") and not payload.get("navigation_checkpoints"):
                     raise ValueError("기준 목소리 검수에는 전체 단계 확인이 필요합니다.")
             word, preset, settings, plan = self._model_request(payload)
-            dependency_backend = payload.get("dependency_backend")
-            if "dependency_backend" in payload and dependency_backend not in ("cpu", "cu128"):
-                raise ValueError("학습 도구는 CPU 또는 NVIDIA GPU를 선택하세요.")
+            if payload.get("dependency_backend", _STUDIO_GPU_BACKEND) != _STUDIO_GPU_BACKEND:
+                raise ValueError("Studio에서는 NVIDIA GPU(CUDA 12.8)가 필요합니다.")
             target, saved = self._model_location(word, preset, settings)
             if saved:
                 self.registry["active_project_id"] = saved["id"]
@@ -2110,7 +2102,7 @@ class StudioManager:
                      "config_sha256": digest(project), "implementation_id": self._implementation_id,
                      "created_at": now(), "status": "ready", "index": 0,
                      "plan": plan, "results": {}, "inputs": {}, "job": None,
-                     "error": None, "next_action": "시작하면 자료 준비부터 자동으로 진행합니다."}
+                     "error": None, "next_action": "NVIDIA GPU 학습 도구 준비를 시작하세요."}
             if payload.get("download_checkpoint") is True:
                 # Web navigation is orchestration only: preserve the canonical
                 # settings, computational plan and every worker request.
@@ -2120,10 +2112,8 @@ class StudioManager:
                 self._navigation_bounds(state)
                 state["navigation_checkpoint"] = {"policy": "explicit_story_v1", "step": "downloads", "state": "awaiting_start"}
                 state["next_action"] = "자료 다운로드 시작을 누르세요."
-            if dependency_backend is not None:
-                state["inputs"]["dependency_backend"] = dependency_backend
-                state["dependency_setup_selected"] = True
-                state["next_action"] = "선택한 학습 도구 준비를 시작하세요."
+            state["inputs"]["dependency_backend"] = _STUDIO_GPU_BACKEND
+            state["dependency_setup_selected"] = True
             if payload.get("reference_voice_review") is True:
                 state["reference_voice_review_policy"] = "candidate_pool_v2"
             state["execution_contract"] = {**self._execution_contract,
@@ -2166,7 +2156,8 @@ class StudioManager:
             jobs = root / ".studio" / "jobs"
             unstarted = (state.get("status") == "ready" and type(state.get("index")) is int
                          and state["index"] == 0 and state.get("results", {}) == {}
-                         and state.get("inputs", {}) == {} and state.get("history", []) == []
+                         and state.get("inputs", {}) in ({}, {"dependency_backend": _STUDIO_GPU_BACKEND})
+                         and state.get("history", []) == []
                          and state.get("job") in (None, {}) and state.get("last_job") in (None, {})
                          and not (jobs.exists() and any(jobs.iterdir())) and not _lock_paths(root))
             if not unstarted:
@@ -2957,6 +2948,9 @@ class StudioManager:
         self._guard_config(state)
         self._stop_reference_worker()
         stage = state["plan"][state["index"]]
+        if stage["id"] == "frontend":
+            state["inputs"]["dependency_backend"] = _STUDIO_GPU_BACKEND
+            state["dependency_setup_selected"] = True
         if stage["id"] == "references" and self._reference_preparation_required(state):
             previous = state.get("job") or state.get("last_job") or {}
             self._recover_reference_preparation_outputs(state, previous if previous.get("stage") == "references" else {})
@@ -2971,13 +2965,14 @@ class StudioManager:
         storage_workspace = Path(state.get("storage_workspace", self.workspace))
         request = {"task_id": task_id, "project": state["project"], "workspace": str(storage_workspace),
                    "settings": state["settings"], "stage": stage["id"],
-                   "context": {"results": state["results"], "inputs": state["inputs"]},
+                   "context": {"results": state["results"],
+                               "inputs": {**state["inputs"], "dependency_backend": _STUDIO_GPU_BACKEND}},
                    "config_sha256": state["config_sha256"], "implementation_id": self._implementation_id,
                    "result_path": str(task_dir / "result.json")}
         write_json(task_dir / "request.json", request)
         environment = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
                            KOWW_CACHE_ROOT=state.get("cache_root", str(storage_workspace / "cache")))
-        _set_torch_worker_backend(environment, state)
+        _set_torch_worker_backend(environment)
         environment.pop("KOWW_STUDIO_REFERENCE_REVIEW", None)
         reference_review = state["inputs"].get("reference_voice_review")
         if reference_review:
@@ -3147,15 +3142,11 @@ class StudioManager:
             if expected_dependency_backend is not None or expected_evaluation_backend is not None:
                 index = state["index"]
                 stage = state["plan"][index]["id"] if index < len(state["plan"]) else None
-                inputs = state["inputs"]
-                evaluation_backend = _studio_evaluation_backend(state["settings"], inputs)
-                if evaluation_backend == "auto":
-                    evaluation_backend = "cuda"
-                expected = ((expected_dependency_backend, "frontend", inputs.get("dependency_backend")),
-                            (expected_evaluation_backend, "evaluation", evaluation_backend))
+                expected = ((expected_dependency_backend, "frontend", _STUDIO_GPU_BACKEND),
+                            (expected_evaluation_backend, "evaluation", "cuda"))
                 if any(choice is not None and (stage != expected_stage or choice != selected)
                        for choice, expected_stage, selected in expected):
-                    raise ValueError("연산 도구 선택이나 현재 단계가 바뀌었습니다. 현재 선택을 확인한 뒤 다시 진행하세요.")
+                    raise ValueError("GPU 실행 설정이나 현재 단계가 바뀌었습니다. 화면을 새로고침하고 다시 진행하세요.")
             pilot_retry = self._pilot_generation_retry(state) if retry_failed_generation else None
             retry = pilot_retry or (self._hard_generation_retry(state) if retry_failed_generation else None)
             if retry_failed_generation and (not retry or self._job_alive(state.get("job") or {})):
@@ -3492,7 +3483,7 @@ class StudioManager:
             return (result.get("input") or {}).get("kind", result.get("input_kind")) == "dependency_setup"
         return False
 
-    def _save_dependency_selection(self, state, backend):
+    def _save_dependency_selection(self, state):
         self._guard_config(state)
         if state.get("job"):
             if self._finish_job(state):
@@ -3500,7 +3491,7 @@ class StudioManager:
                     raise ValueError("작업이 완료되어 이 단계의 연산 도구를 변경할 수 없습니다.")
             else:
                 state["last_job"] = state.pop("job")
-        state["inputs"]["dependency_backend"] = backend
+        state["inputs"]["dependency_backend"] = _STUDIO_GPU_BACKEND
         state.update(status="paused", error=None, auto_continue=False, input_submitted=True,
                      dependency_setup_selected=True, next_action="설치·다운로드 시작을 누르세요.")
         self._save(state)
@@ -3509,17 +3500,18 @@ class StudioManager:
     def submit_input(self, project_id, payload):
         with self._lock:
             state = self._load(project_id)
-            if "evaluation_backend" in payload:
-                raise ValueError("CPU 또는 NVIDIA GPU 선택은 학습 도구 준비에서 변경할 수 있습니다.")
+            if ("evaluation_backend" in payload
+                    or payload.get("dependency_backend", _STUDIO_GPU_BACKEND) != _STUDIO_GPU_BACKEND):
+                raise ValueError("Studio에서는 NVIDIA GPU(CUDA 12.8)가 필요합니다.")
             defer_dependency_install = payload.get("defer_dependency_install", False)
             if type(defer_dependency_install) is not bool:
                 raise ValueError("학습 도구 설치 연기 설정은 참 또는 거짓으로 지정하세요.")
             if defer_dependency_install:
                 backend = payload.get("dependency_backend")
-                if (backend not in ("cpu", "cu128") or set(payload) - {"dependency_backend", "defer_dependency_install"}
+                if (backend != _STUDIO_GPU_BACKEND or set(payload) - {"dependency_backend", "defer_dependency_install"}
                         or not self._dependency_selection_available(state)):
-                    raise ValueError("학습 도구를 선택하는 단계에서 작업이 없을 때만 설치를 미룰 수 있습니다.")
-                return self._save_dependency_selection(state, backend)
+                    raise ValueError("학습 도구 준비 단계에서 작업이 없을 때만 설치를 미룰 수 있습니다.")
+                return self._save_dependency_selection(state)
             if state["status"] != "waiting_input":
                 raise ValueError("현재 입력을 기다리는 단계가 아닙니다.")
             if state.get("hard_phrase_edit") and set(payload) != {"phrases"}:
@@ -3545,11 +3537,10 @@ class StudioManager:
                     raise ValueError("준비된 자료 묶음의 승인 기록 경로가 필요합니다.")
                 state["inputs"]["material_admissions"] = [str(_safe_root(p)) for p in admissions]
             elif "dependency_backend" in payload:
-                if (payload["dependency_backend"] not in ("cpu", "cu128")
-                        or set(payload) - {"dependency_backend", "defer_dependency_install"}
+                if (set(payload) - {"dependency_backend", "defer_dependency_install"}
                         or not self._dependency_selection_available(state)):
-                    raise ValueError("학습 도구를 선택하는 단계에서만 CPU 또는 NVIDIA GPU를 선택할 수 있습니다.")
-                state["inputs"]["dependency_backend"] = payload["dependency_backend"]
+                    raise ValueError("학습 도구 준비 단계에서만 설치를 요청할 수 있습니다.")
+                state["inputs"]["dependency_backend"] = _STUDIO_GPU_BACKEND
             elif "source" in payload:
                 source = payload["source"]
                 if not isinstance(source, dict) or not isinstance(source.get("directory"), str):
@@ -4247,7 +4238,7 @@ class StudioManager:
         task_id = directory.name
         environment = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
                            KOWW_CACHE_ROOT=state.get("cache_root", str(root / "cache")))
-        _set_torch_worker_backend(environment, state)
+        _set_torch_worker_backend(environment)
         environment["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
         key = (state["project"], state["config_sha256"], environment["KOWW_CACHE_ROOT"],
                environment.get("KOWW_STUDIO_TORCH_BACKEND"))
@@ -4482,7 +4473,7 @@ class StudioManager:
             log_path = directory / "output.log"
             environment = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
                                KOWW_CACHE_ROOT=state.get("cache_root", str(root / "cache")))
-            _set_torch_worker_backend(environment, state)
+            _set_torch_worker_backend(environment)
             environment["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
             with log_path.open("ab") as log:
                 child = self._popen([sys.executable, "-m", "korean_openwakeword.studio_worker", "--reference-preparation", str(request_path)],
@@ -6104,22 +6095,20 @@ class StudioManager:
         stage = plan[index] if index < len(plan) else {"id": "completed", "label": "완료"}
         view = {key: state.get(key) for key in ("id", "wakeword", "preset", "status", "error", "next_action", "created_at")}
         view["call_pilot_regeneration"] = self._call_pilot_regeneration(state, stage["id"])
-        dependency_backend = state.get("inputs", {}).get("dependency_backend")
+        historical_backend = state.get("inputs", {}).get("dependency_backend")
+        dependency_backend = historical_backend if index > 0 and historical_backend else _STUDIO_GPU_BACKEND
         view["dependency_backend"] = dependency_backend
         view["dependency_setup_selected"] = state.get("dependency_setup_selected") is True
-        view["dependency_backend_editable"] = self._dependency_selection_available(state)
         view["dependency_install_pending"] = (view["dependency_setup_selected"] and stage["id"] == "frontend"
                                               and state["status"] == "paused" and state.get("input_submitted") is True)
         if stage["id"] == "evaluation":
-            evaluation_backend = _studio_evaluation_backend(state["settings"], state.get("inputs", {}))
-            view["evaluation_backend"] = "cuda" if evaluation_backend == "auto" else evaluation_backend
+            view["evaluation_backend"] = "cuda"
             view["evaluation_retry_pending"] = state.get("evaluation_retry_pending") is True and view["status"] == "paused"
-        frontend_evaluation_backend = _studio_evaluation_backend(state["settings"], {"dependency_backend": dependency_backend})
         if dependency_backend in ("cpu", "cu128"):
             packages, evaluation_runtime = _dependency_package_requirements()
             view["dependency_packages"] = packages[dependency_backend]
             view["dependency_download_bytes"] = _dependency_download_bytes(view["dependency_packages"])
-            if dependency_backend == "cu128" or frontend_evaluation_backend in ("auto", "cuda"):
+            if dependency_backend == _STUDIO_GPU_BACKEND:
                 view["evaluation_runtime_packages"] = evaluation_runtime
         if isinstance(state.get("download_checkpoint"), dict):
             view["download_checkpoint"] = {key: state["download_checkpoint"].get(key) for key in ("policy", "state")}
@@ -6234,9 +6223,11 @@ class StudioManager:
                 view["input"] = {**view["input"], "retry_action": "retry_generation",
                                  **{key: retry[key] for key in ("accepted_count", "target_count", "failed_count")}}
             if input_kind == "dependency_setup":
-                recommended = view["input"].get("recommended_backend", result.get("recommended_backend"))
-                view["dependency_setup"] = _dependency_setup_options(recommended)
-                view["input"] = {**view["input"], "recommended_backend": view["dependency_setup"]["recommended_backend"]}
+                view["dependency_setup"] = _dependency_setup_options()
+                view["input"] = {**view["input"], "recommended_backend": _STUDIO_GPU_BACKEND}
+                if "CPU 또는 NVIDIA GPU를 선택하세요" in view["input"].get("description", ""):
+                    message = "NVIDIA GPU 학습 도구를 준비한 뒤 다시 실행 환경을 확인합니다."
+                    view["input"]["description"] = view["next_action"] = message
             if input_kind == "hard_phrases":
                 per_phrase = state["settings"].get("hard_samples_per_phrase")
                 view["next_action"] = "유사어 문구를 입력하고 저장하세요."
@@ -6277,8 +6268,6 @@ class StudioManager:
             frontend_progress = owned_progress if job.get("stage") == "frontend" else {}
             phase = frontend_progress.get("phase")
             evaluation_runtime = view.get("evaluation_runtime_packages")
-            if evaluation_runtime is None and frontend_evaluation_backend in ("auto", "cuda"):
-                _, evaluation_runtime = _dependency_package_requirements()
             setup_items = _download_setup_rows(dependency_backend, evaluation_runtime, phase,
                 complete=frontend_complete,
                 log=_job_log_tail(job) if phase in ("environment_install", "evaluation_environment") else "")

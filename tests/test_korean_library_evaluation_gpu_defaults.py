@@ -343,14 +343,12 @@ def test_studio_reuses_only_the_selected_backend_and_preserves_other_evaluation_
         assert {path: digest(path) for path in preserved} == preserved
 
 
-@pytest.mark.parametrize("inputs,managed,installed,expected_setup", [
-    ({"dependency_backend": "cu128"}, True, False, True),
-    ({"dependency_backend": "cu128", "evaluation_backend": "cpu"}, True, False, True),
-    ({"dependency_backend": "cu128"}, True, True, False),
-    ({"dependency_backend": "cu128"}, False, False, False),
-    ({"dependency_backend": "cpu", "evaluation_backend": "cuda"}, True, False, False),
+@pytest.mark.parametrize("managed,installed,expected_setup", [
+    (True, False, True),
+    (True, True, False),
+    (False, False, False),
 ])
-def test_evaluation_retry_prepares_only_missing_managed_cuda_runtime(monkeypatch, tmp_path, inputs, managed, installed, expected_setup):
+def test_evaluation_retry_prepares_only_missing_managed_cuda_runtime(monkeypatch, tmp_path, managed, installed, expected_setup):
     from korean_openwakeword import gpu_runtime_install, studio_worker
 
     monkeypatch.delenv("KOWW_GPU_RUNTIME_PATH", raising=False)
@@ -358,11 +356,11 @@ def test_evaluation_retry_prepares_only_missing_managed_cuda_runtime(monkeypatch
     monkeypatch.setattr(gpu_runtime_install, "gpu_runtime_environment", lambda root: {"found": True} if installed else {})
     calls = []
     monkeypatch.setattr(studio_steps, "_prepare_evaluation_runtime", calls.append)
-    studio_worker._stage_evaluation_settings("evaluation", {"evaluation_backend": "auto"}, inputs, tmp_path)
+    studio_worker._stage_evaluation_settings("evaluation", {"evaluation_backend": "auto"}, tmp_path)
     assert calls == ([tmp_path] if expected_setup else [])
 
 
-def test_studio_worker_reuses_the_saved_tools_backend_checkpoint(monkeypatch, tmp_path):
+def test_studio_worker_preserves_cpu_checkpoint_and_resumes_only_saved_cuda(monkeypatch, tmp_path):
     from korean_openwakeword import gpu_runtime_install, studio_worker
 
     settings = studio_steps.preset_settings("check")
@@ -399,7 +397,12 @@ def test_studio_worker_reuses_the_saved_tools_backend_checkpoint(monkeypatch, tm
 
     monkeypatch.setattr(evaluate, "evaluate", score)
     prior_config = digest(project)
-    for index, (tools_backend, archived, returncode) in enumerate((("cpu", "cuda", 1), ("cu128", "cpu", 1), ("cpu", "cuda", 0))):
+    base = project.parent / "reports/studio_evaluation"
+    cpu = base / "_evaluation_work/checkpoint.json"
+    write_json(cpu, {"schema_version": 1,
+        "binding": evaluate.evaluation_binding(project, bundle, manifest, smoke=True, backend="cpu")})
+    prior_cpu = cpu.read_bytes()
+    for index, (tools_backend, archived, returncode) in enumerate((("cpu", "cuda", 1), ("cu128", "cpu", 0))):
         task = tmp_path / f"evaluation-{index}"
         path = task / "request.json"
         write_json(path, {"task_id": str(index), "project": str(project), "workspace": str(tmp_path),
@@ -408,9 +411,9 @@ def test_studio_worker_reuses_the_saved_tools_backend_checkpoint(monkeypatch, tm
             "context": {**context, "inputs": {"dependency_backend": tools_backend, "evaluation_backend": archived}}})
         request_sha256 = digest(path)
         assert studio_worker.execute(path) == returncode and digest(path) == request_sha256
-    base = project.parent / "reports/studio_evaluation"
     gpu = base.with_name("studio_evaluation_attempt2")
-    assert calls == [("cpu", False, base), ("cuda", False, gpu), ("cpu", True, base)]
+    assert calls == [("cuda", False, gpu), ("cuda", True, gpu)]
+    assert cpu.read_bytes() == prior_cpu
     assert (gpu / "_evaluation_work/scores.bin").read_bytes() == b"cuda"
     assert digest(project) == prior_config
 

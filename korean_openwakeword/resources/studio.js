@@ -1031,7 +1031,7 @@
         hardSynthesis && project.can_edit_hard_phrases ? " 같은 문구에서 실패가 반복되면 ‘이전’을 눌러 유사어를 수정할 수 있습니다." : ""}`;
     } else {
       $("input-title").textContent = input.title || synthesisFailure || (!editable ? "작업을 확인해주세요" : dependencies ? "학습 도구를 준비해주세요" : hard ? "유사어 후보를 정해주세요" : "추가 자료를 연결해주세요");
-      const description = input.description || (!editable ? "자동으로 해결할 수 없는 문제가 있어 멈췄습니다. 오류 안내에서 원인과 필요한 조치를 확인하세요." : dependencies ? "이 가상 환경에 필요한 음성 생성·학습 도구를 설치합니다. 사용할 연산 환경을 선택하세요." : hard ? "호출어와 헷갈릴 수 있는 표현을 입력하세요." : "자동으로 준비할 수 없는 자료가 있습니다. 안내에 맞는 검수·승인 기록을 연결하면 이어서 진행합니다.");
+      const description = input.description || (!editable ? "자동으로 해결할 수 없는 문제가 있어 멈췄습니다. 오류 안내에서 원인과 필요한 조치를 확인하세요." : dependencies ? "이 가상환경에 NVIDIA GPU(CUDA 12.8) 학습 도구를 준비합니다." : hard ? "호출어와 헷갈릴 수 있는 표현을 입력하세요." : "자동으로 준비할 수 없는 자료가 있습니다. 안내에 맞는 검수·승인 기록을 연결하면 이어서 진행합니다.");
       $("input-description").textContent = synthesisFailure && hardSynthesis && project.can_edit_hard_phrases
         ? description + "\n\n‘이전’을 눌러 유사어를 수정한 뒤 다시 생성하세요." : description;
     }
@@ -1040,9 +1040,8 @@
     $("input-label").htmlFor = hard ? "hard-phrase-1" : "input-value";
     $("input-value").hidden = dependencies || hard; $("input-value").required = !dependencies && !hard;
     $("hard-phrase-editor").hidden = !hard;
-    $("dependency-backend").hidden = !dependencies;
     if (input.kind !== "material_admissions") {
-      const submitText = dependencies ? "선택 저장" : "저장하고 이어서 진행";
+      const submitText = dependencies ? "확인" : "저장하고 이어서 진행";
       if ($("input-submit").textContent !== submitText) $("input-submit").textContent = submitText;
     }
     $("input-hint").textContent = dependencies ? "" : input.hint || (hard ? "확인한 후보로 소수의 검수용 음성을 먼저 만듭니다." : "직접 준비한 자료의 승인 기록이 필요합니다. 원본 음원 경로만 입력하면 승인된 것으로 처리하지 않습니다.");
@@ -1051,11 +1050,6 @@
       hardPhraseFields = [];
       $("hard-phrase-fields").replaceChildren();
       if (hard) for (const value of (input.phrases || input.values || input.suggestions || []).length ? (input.phrases || input.values || input.suggestions) : [""]) addHardPhraseField(value);
-      if (dependencies) {
-        const useGpu = (project.dependency_backend || input.recommended_backend) === "cu128";
-        $("dependency-cpu").checked = !useGpu;
-        $("dependency-cu128").checked = useGpu;
-      }
       $("material-mode").value = "source";
       const source = input.source || {};
       $("source-directory").value = source.directory || ""; $("source-dataset").value = source.dataset || "zeroth";
@@ -1068,7 +1062,6 @@
     renderInputMode(project);
     renderHardGenerationCounts(project);
     if ($("input-submit").disabled !== busy) $("input-submit").disabled = busy;
-    if ($("dependency-backend").disabled !== busy) $("dependency-backend").disabled = busy;
     if ($("hard-phrase-add").disabled !== busy) $("hard-phrase-add").disabled = busy;
     for (const field of hardPhraseFields) { field.input.disabled = busy; field.remove.disabled = busy; }
   }
@@ -1490,7 +1483,7 @@
       if (hard) hardPhraseFields[0]?.input.focus();
       return false;
     }
-    let body = dependencies ? { dependency_backend: $("dependency-cu128").checked ? "cu128" : "cpu", defer_dependency_install: true }
+    let body = dependencies ? { dependency_backend: "cu128", defer_dependency_install: true }
       : hard ? { phrases: values } : { admissions: values };
     if (sourceMode) {
       const source = { directory: $("source-directory").value.trim(), dataset: $("source-dataset").value, pool: $("source-pool").value };

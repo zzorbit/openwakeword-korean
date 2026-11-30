@@ -245,8 +245,6 @@ body.story-mode{--canvas:#171a1f;--surface:#20252c;--control:#292d33;--hover:#36
 .story-live #input-form #input-hint{font-size:14px;line-height:22px;margin:6px 0;color:#bdc5d1}
 .story-shell[data-step="tools"] #input-section[data-input-kind="dependency_setup"] :is(.input-heading,#input-submit){display:none}
 .story-shell[data-step="tools"] #input-section[data-input-kind="dependency_setup"] .input-content{overflow:visible;padding:0}
-#story-tool-picker{width:min(490px,100%)}
-.story-tool-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;min-width:0;margin:0;padding:0;border:0}
 .story-live #input-section[data-input-kind="hard_phrases"] #input-hint{display:none}
 .story-live #input-form .hard-phrase-field{position:relative;min-width:0}
 .story-live #input-form .hard-phrase-field input{padding-right:38px}
