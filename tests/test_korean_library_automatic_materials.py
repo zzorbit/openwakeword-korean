@@ -107,7 +107,6 @@ def test_production_uses_qualified_raw_sources_without_legacy_generic_or_zeroth(
     monkeypatch.setattr(data, "ensure_evaluation_materials", lambda p, w, prepared, progress=None: prepared)
     mit = workspace / "shared/mit_fixture"
     mit_index = _write_index(mit, "mit_rir", "rir", "unknown", 9)
-    monkeypatch.setattr(data, "_fetch_mit", lambda *args, **kwargs: mit)
     from korean_openwakeword.material_downloads import MaterialDownloads
     def training_downloads(downloads, assets, recipe, config):
         # This fixture exercises Train source qualification and admission.
@@ -220,7 +219,7 @@ def test_automatic_space_shortage_stops_before_any_base_download(tmp_path, monke
     project = create_project(tmp_path / "bora", "보라야", "bora")
     monkeypatch.setattr(data.shutil, "disk_usage", lambda path: type("Disk", (), {"free": 100 * 1024**3})())
     monkeypatch.setattr(data, "_download", lambda *args, **kwargs: pytest.fail("download before complete-workload preflight"))
-    monkeypatch.setattr(data, "_fetch_mit", lambda *args, **kwargs: pytest.fail("RIR download before preflight"))
+    monkeypatch.setattr(data, "_mit_download_plan", lambda *args, **kwargs: pytest.fail("RIR discovery before preflight"))
     with pytest.raises(ValueError, match="자료 준비 공간이 부족.*GiB.*부족"):
         data.prepare_materials(project, tmp_path / "workspace", preset="production", material_acquisition_policy="automatic_v1")
     report = read_json(project.parent / ".studio/materials/automatic_base_preflight.json")

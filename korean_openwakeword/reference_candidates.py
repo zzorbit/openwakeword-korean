@@ -101,9 +101,6 @@ def source_slots(project, settings):
     return slots
 
 
-candidate_source_rows = source_slots
-
-
 def _slot_descriptor(binding, slots):
     return {"kind": SLOT_PLAN_KIND, "slot_plan": binding, "slot_count": len(slots), "group_count": 20,
             "source_binding": slots[0]["source_binding"], "generated": 0, "requires_candidate_selection": True}

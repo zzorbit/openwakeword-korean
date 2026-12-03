@@ -12,7 +12,6 @@ BATCH = {"generic_negative": 768, "korean_negative": 256, "positive": 100, "hard
 DEFAULT_VOICE_SAMPLE_TEXT = "오늘은 창밖으로 따뜻한 햇살이 들어옵니다."
 MAX_TRAIN_VOICE_FAMILIES = 500
 LEGACY_BATCH = {"generic_negative": 768, "korean_negative": 256, "positive": 50}
-SPLITS = ("train", "validation", "final")
 ADVANCED_TRAINING_KEYS = frozenset({
     "architecture", "optimizer", "learning_rate", "weight_decay", "dropout",
     "positive_loss_weight", "schedule", "schedule_horizon", "checkpoints", "seeds",
