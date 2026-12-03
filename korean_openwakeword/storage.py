@@ -102,10 +102,3 @@ def _prepare_hub_cache(repo_id, cache):
     from huggingface_hub.file_download import are_symlinks_supported, repo_folder_name
     with _LOCK:
         are_symlinks_supported(str(Path(cache) / repo_folder_name(repo_id=repo_id, repo_type="model")))
-
-
-def describe_storage(project):
-    root = Path(project).resolve().parent
-    return {"project_root": str(root), "paths": {k: str(v) for k, v in storage_paths(root).items()},
-        "override": os.environ.get("KOWW_CACHE_ROOT"),
-        "scope": "Project defaults; optional explicit shared cache. Windows/Codex global settings unchanged."}

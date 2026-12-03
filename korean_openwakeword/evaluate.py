@@ -326,7 +326,7 @@ def validate_cpu_prefix_import(project, bundle, manifest, output, stage, candida
     require(proof.get("source_checkpoint_binding") == prefix["source_binding"], "missing completed preflight lineage")
     require(proof.get("source_request") == receipt["source_request"], "preflight proof refers to another CPU request")
     backup_path = checked(receipt.get("cpu_prefix_backup"))
-    full_backup_path = checked(receipt.get("full_score_backup"))
+    checked(receipt.get("full_score_backup"))
     require(receipt["full_score_backup"]["sha256"] == receipt["source_frames"]["sha256"], "CPU full frame backup changed")
     with zipfile.ZipFile(backup_path) as archive:
         archived_code = {name.removeprefix("code_before/"): hashlib.sha256(archive.read(name)).hexdigest()

@@ -332,7 +332,11 @@ def _bindings(project, bundle, evaluation):
 
 
 def read_recommendation(project, bundle, evaluation, output, verify_inputs=True):
-    """Validate completed recommendations without trusting an unbound UI path."""
+    """Validate the recommendation receipt and its scoring inputs.
+
+    Display callers that pass verify_inputs=False must invalidate their cache
+    when a source file identity changes.
+    """
     directory = Path(output)
     result, receipt = read_json(directory / "recommendation.json"), read_json(directory / "receipt.json")
     if verify_inputs:
@@ -359,16 +363,6 @@ def read_recommendation(project, bundle, evaluation, output, verify_inputs=True)
             or result.get("stage") != "development" or result.get("Final_used_for_selection") is not False):
         raise ValueError("Automatic detection recommendation inputs or receipt changed")
     return result
-
-
-def load_recommendation(project, bundle, evaluation, output, verify_inputs=True):
-    """Load the immutable sidecar; cached servers may skip repeated input hashes.
-
-    Callers using verify_inputs=False must separately invalidate their cache
-    when any source file identity changes. The published sidecar itself is
-    still checked against its completion receipt on every call.
-    """
-    return read_recommendation(project, bundle, evaluation, output, verify_inputs=verify_inputs)
 
 
 def _snr_zero_diagnostics(clips, scores, offsets, candidates, selected):

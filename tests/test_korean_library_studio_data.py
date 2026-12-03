@@ -659,7 +659,6 @@ def test_full_preparation_recipe_uses_real_qc_and_never_auto_approves(tmp_path, 
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "actual_filter.wav").write_bytes(wav_bytes(444, 1600))
         return directory
-    monkeypatch.setattr(module, "_fetch_mit", mit)
     monkeypatch.setattr(module, "_mit_download_plan", lambda shared: (mit(shared), []))
     import korean_openwakeword.assets as generic
     def fake_import(path, output, frontend_identity, *, verification_cache=None):

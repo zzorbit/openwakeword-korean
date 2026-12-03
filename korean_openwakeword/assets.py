@@ -50,18 +50,6 @@ GENERIC_FILE = "openwakeword_features_ACAV100M_2000_hrs_16bit.npy"
 GENERIC_URL = f"https://huggingface.co/datasets/davidscripka/openwakeword_features/resolve/{GENERIC_REVISION}/{GENERIC_FILE}"
 
 
-def download_generic(output):
-    """Resumable ~17.28GB file. Nominal publisher hours, not verified unique hours."""
-    from .downloads import download_checked
-    output = Path(output).resolve()
-    record = download_checked(GENERIC_URL, output, GENERIC_SHA, 17280000128)
-    record.update({
-        "publisher_declared_hours": 2000, "unique_source_hours": None, "upstream_revision": GENERIC_REVISION,
-        "source_url": GENERIC_URL})
-    write_json(output.with_suffix(".receipt.json"), record)
-    return record
-
-
 def import_generic(path, output, frontend_identity, *, verification_cache=None, progress=None):
     """Import only the publisher's pinned precomputed Generic feature file.
 

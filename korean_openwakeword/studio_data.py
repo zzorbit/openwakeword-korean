@@ -26,7 +26,7 @@ from .task_progress import emit as report_task_progress
 from .common import (bound_file, digest, identity, iter_rows, now, read_json, read_rows,
                      resolved, write_immutable_rows, write_json, writer_lock)
 from .downloads import (VerificationCache, _file_identity, _stat_identity, dataset_catalog,
-                        download_checked, download_many, verified_asset)
+                        download_checked, verified_asset)
 from .project import load_project, require_standard_common_download
 from .budgets import DEFAULT_GENERIC_HOURS, DEFAULT_KOREAN_HOURS, TRIAL_KOREAN_HOURS
 
@@ -668,18 +668,6 @@ def _mit_download_plan(shared):
     if shutil.disk_usage(directory).free < pending_bytes:
         raise ValueError("Selected workspace lacks space for the pinned MIT WAV downloads")
     return directory / "16khz", requests_by_order
-
-
-def _fetch_mit(shared, progress=None):
-    directory, requests_by_order = _mit_download_plan(shared)
-    def acquire(item, report):
-        def file_progress(record):
-            labels = {"download": "잔향 자료 다운로드", "hash": "잔향 자료 무결성 검사", "retry": "연결 복구 · 이어받기"}
-            report({"label": labels[record["phase"]] + ": " + item["id"], **record})
-        return download_checked(*item["request"], progress=file_progress)
-    download_many(requests_by_order, acquire, progress=progress)
-    _emit(progress, "잔향 자료 확인", len(requests_by_order), len(requests_by_order), "files")
-    return directory
 
 
 def _fma_selection(metadata, archive, output):
