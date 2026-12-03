@@ -213,7 +213,7 @@ def _check_existing_partitions(project, rows):
     return held_hashes
 
 
-def _converted_pcm(original, block_frames=65536):
+def _convert(source, output, block_frames=65536):
     """Bounded, phase-aligned polyphase resampling with full FIR overlap.
 
     Each output block is evaluated with the neighbouring input support used by
@@ -221,36 +221,30 @@ def _converted_pcm(original, block_frames=65536):
     The only sample changes are channel averaging, resampling and PCM16 rounding;
     no per-recording gain, denoising or silence trimming is applied.
     """
-    rate, frames, channels = original.samplerate, original.frames, original.channels
-    if frames < 1 or rate < 1 or channels < 1:
-        raise ValueError("Empty source audio")
-    divisor = gcd(rate, 16000)
-    up, down = 16000 // divisor, rate // divisor
-    chunk = max(down, block_frames // down * down)
-    guard = ceil(10 * max(up, down) / up) + 2 * down
-    for start in range(0, frames, chunk):
-        end = min(frames, start + chunk)
-        left = max(0, (start - guard) // down * down)
-        right = min(frames, ceil((end + guard) / down) * down)
-        original.seek(left)
-        samples = original.read(right - left, dtype="float64", always_2d=True)
-        if not np.isfinite(samples).all() or np.max(np.abs(samples), initial=0) > 1:
-            raise ValueError("Nonfinite/out-of-range source samples")
-        mono = samples.mean(axis=1)
-        resampled = resample_poly(mono, up, down) if rate != 16000 else mono
-        a = start * up // down - left * up // down
-        b = ceil(end * up / down) - left * up // down
-        yield pcm16(resampled[a:b])
-
-
-def _convert(source, output, block_frames=65536):
     temporary = output.with_suffix(".partial.wav")
     try:
         with sf.SoundFile(source) as original:
             rate, frames, channels = original.samplerate, original.frames, original.channels
+            if frames < 1 or rate < 1 or channels < 1:
+                raise ValueError("Empty source audio")
+            divisor = gcd(rate, 16000)
+            up, down = 16000 // divisor, rate // divisor
+            chunk = max(down, block_frames // down * down)
+            guard = ceil(10 * max(up, down) / up) + 2 * down
             with sf.SoundFile(temporary, "w", samplerate=16000, channels=1, subtype="PCM_16") as target:
-                for samples in _converted_pcm(original, block_frames):
-                    target.write(samples)
+                for start in range(0, frames, chunk):
+                    end = min(frames, start + chunk)
+                    left = max(0, (start - guard) // down * down)
+                    right = min(frames, ceil((end + guard) / down) * down)
+                    original.seek(left)
+                    samples = original.read(right - left, dtype="float64", always_2d=True)
+                    if not np.isfinite(samples).all() or np.max(np.abs(samples), initial=0) > 1:
+                        raise ValueError("Nonfinite/out-of-range source samples")
+                    mono = samples.mean(axis=1)
+                    resampled = resample_poly(mono, up, down) if rate != 16000 else mono
+                    a = start * up // down - left * up // down
+                    b = ceil(end * up / down) - left * up // down
+                    target.write(pcm16(resampled[a:b]))
         os.replace(temporary, output)
         return {"input_sample_rate": rate, "input_channels": channels, "input_frames": frames}
     finally:
@@ -595,29 +589,29 @@ def _window_metadata(row, source_manifest=None):
     return compact
 
 
-def _fixed_windows(rows, source_manifest=None, seconds=2):
+def _fixed_windows(rows, source_manifest=None):
     for row in rows:
         start, end = _source_interval(row)
         compact = _window_metadata(row, source_manifest)
-        for index in range(ceil((end - start) / seconds)):
-            a = start + index * seconds
+        for index in range(ceil((end - start) / 2)):
+            a = start + index * 2
             yield {**compact, "sample_id": row["sample_id"] + f"_window{index:06d}",
-                   "start_s": a, "end_s": min(end, a + seconds),
-                   "window_policy": f"fixed_{seconds:g}s_no_audio_copy"}
+                   "start_s": a, "end_s": min(end, a + 2),
+                   "window_policy": "fixed_2s_no_audio_copy"}
 
 
-def _manifest_rows(pool, rows, source_manifest=None, seconds=2):
-    return _fixed_windows(rows, source_manifest, seconds) if pool in ("generic_negative", "korean_negative") else iter(rows)
+def _manifest_rows(pool, rows, source_manifest=None):
+    return _fixed_windows(rows, source_manifest) if pool in ("generic_negative", "korean_negative") else iter(rows)
 
 
-def _manifest_bytes(pool, rows, seconds=2):
+def _manifest_bytes(pool, rows):
     import json
     windowed = pool in ("generic_negative", "korean_negative")
     total = 0
     for row in rows:
         size = len(json.dumps(_window_metadata(row) if windowed else row,
                               ensure_ascii=False, allow_nan=False).encode("utf-8")) + 512
-        total += size * (ceil((_source_interval(row)[1] - _source_interval(row)[0]) / seconds) if windowed else 1)
+        total += size * (ceil((_source_interval(row)[1] - _source_interval(row)[0]) / 2) if windowed else 1)
         if windowed and row.get("provider_index_adapter") in ("mls", "yodas2"):
             total += len(json.dumps(row, ensure_ascii=False, allow_nan=False).encode("utf-8")) + 1
     return total
@@ -919,8 +913,6 @@ def apply_prepared_review(project, *, preparation, answers=None, output=None,
     sources; it cannot be combined with or override saved human answers.
     """
     root, config = load_project(project)
-    from .training_context import clip_seconds, feature_frames
-    seconds = clip_seconds(feature_frames(config["runtime"]))
     if (root / "final_lock.json").exists():
         raise ValueError("Final is frozen; material admission cannot alter training inputs")
     if isinstance(preparation, dict):
@@ -1028,7 +1020,7 @@ def apply_prepared_review(project, *, preparation, answers=None, output=None,
                                     excluded_source_ids=excluded)
             admission = approval["admission"]
         outputs, source_outputs = {}, {}
-        required_manifest_bytes = sum(_manifest_bytes(pool, selected, seconds) for pool, selected in selected_pools.items())
+        required_manifest_bytes = sum(_manifest_bytes(pool, selected) for pool, selected in selected_pools.items())
         if shutil.disk_usage(output).free < required_manifest_bytes * 2:
             raise ValueError(f"Insufficient project disk space for material manifests: estimated {required_manifest_bytes * 2} bytes")
         for pool, selected in selected_pools.items():
@@ -1037,7 +1029,7 @@ def apply_prepared_review(project, *, preparation, answers=None, output=None,
             original_manifest = output / (pool + "_sources.jsonl")
             _publish_rows(original_manifest, admitted)
             source_outputs[pool] = _binding(original_manifest)
-            _publish_rows(path, _manifest_rows(pool, admitted, source_outputs[pool], seconds))
+            _publish_rows(path, _manifest_rows(pool, admitted, source_outputs[pool]))
             outputs[pool] = _binding(path)
         result = {"kind": "prepared_public_audio_admission_v1", "state": "accepted", "request": request,
                   "admission": admission, "manifests": outputs, "source_manifests": source_outputs, "connected": False,
@@ -1057,8 +1049,6 @@ def connect_materials(project, *, admissions, pools, output=None):
     staged bytes; different existing material is left untouched.
     """
     root, config = load_project(project)
-    from .training_context import clip_seconds, feature_frames
-    seconds = clip_seconds(feature_frames(config["runtime"]))
     if (root / "final_lock.json").exists():
         raise ValueError("Final is frozen; material connection cannot change inputs")
     if (isinstance(admissions, (str, bytes)) or not admissions
@@ -1120,7 +1110,7 @@ def connect_materials(project, *, admissions, pools, output=None):
     if not audit["passed"]:
         raise ValueError("Merged source/speaker/room split audit failed: " + str(audit["errors"][:5]))
     directory.mkdir(parents=True, exist_ok=True)
-    estimated_manifest_bytes = sum(_manifest_bytes(pool, rows, seconds) for pool, rows in merged.items())
+    estimated_manifest_bytes = sum(_manifest_bytes(pool, rows) for pool, rows in merged.items())
     if shutil.disk_usage(directory).free < estimated_manifest_bytes * 3:
         raise ValueError(f"Insufficient project disk space for merged manifests: estimated {estimated_manifest_bytes * 3} bytes")
     staged = {}
@@ -1133,7 +1123,7 @@ def connect_materials(project, *, admissions, pools, output=None):
                 sources_path = directory / (pool + "_sources.jsonl")
                 _publish_rows(sources_path, rows)
                 source_binding = _binding(sources_path)
-            _publish_rows(path, _manifest_rows(pool, rows, source_binding, seconds))
+            _publish_rows(path, _manifest_rows(pool, rows, source_binding))
             staged[pool] = _binding(path)
     receipt_path = directory / "connection.json"
     with writer_lock(root / "data"):
@@ -1169,7 +1159,7 @@ def connect_materials(project, *, admissions, pools, output=None):
                 temporary.unlink(missing_ok=True)
         for binding in destinations.values():
             bound_file(root, binding)
-        transaction.update(state="connected", pool_rows={pool: sum(ceil((_source_interval(r)[1] - _source_interval(r)[0]) / seconds) for r in rows)
+        transaction.update(state="connected", pool_rows={pool: sum(ceil((_source_interval(r)[1] - _source_interval(r)[0]) / 2) for r in rows)
                             if pool in ("generic_negative", "korean_negative") else len(rows) for pool, rows in merged.items()},
                            estimated_manifest_bytes=estimated_manifest_bytes)
         write_json(receipt_path, transaction)

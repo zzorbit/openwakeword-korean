@@ -199,6 +199,9 @@ def test_site_recommendations_are_a_separate_view_of_original_scored_audio(tmp_p
     exported = json.loads(payload.removeprefix("window.KOWW_RESULTS=").removesuffix(";\n"))
     assert exported["report"] == dict(report, runtime_recommendations=recommended)
     assert {p: digest(p) for p in protected} == protected
+    html = (output / "index.html").read_text(encoding="utf-8")
+    assert 'href="desktop_layout.css"' in html and (output / "desktop_layout.css").is_file()
+    assert 'src="desktop_layout.js"' in html and (output / "desktop_layout.js").is_file()
     if count == 1:
         assert exported["clips"][0]["results"] == rows[0]["results"]
     else:
@@ -245,12 +248,17 @@ def test_studio_recommends_after_scoring_only_for_the_versioned_policy(tmp_path,
         source_bytes.update({p: p.read_bytes() for p in output.iterdir()})
         return read_json(output / "report.json")
 
+    def continue_evaluation():
+        return False
+
     def recommend(project, bundle, evaluation, output, *, progress_callback, pause_requested):
-        assert pause_requested is None
         order.append("recommend")
         assert order == ["score", "recommend"]
+        assert pause_requested is continue_evaluation
         assert {p: p.read_bytes() for p in source_bytes} == source_bytes
-        progress_callback({"done": 4, "total": 4})
+        for done, visible in ((1, 1), (2, 1), (31, 1), (32, 32), (33, 32), (34, 34)):
+            progress_callback({"done": done, "total": 34})
+            assert read_json(path.parent / ".studio/progress.json")["done"] == visible
         write_json(output / "recommendation.json", {"recommendations": []})
         write_json(output / "receipt.json", {})
         artifacts.update(recommendation=str(output / "recommendation.json"),
@@ -261,7 +269,7 @@ def test_studio_recommends_after_scoring_only_for_the_versioned_policy(tmp_path,
     monkeypatch.setattr(calibration, "recommend", recommend)
     context = {"results": {"package": {"result": {"bundle": str(sample_bundle())}},
                            "development": {"result": {"manifest": str(manifest)}}}}
-    result = steps.run_stage(path, tmp_path, settings, "evaluation", context)
+    result = steps.run_stage(path, tmp_path, settings, "evaluation", context, pause_requested=continue_evaluation)
     assert result["state"] == "completed"
     assert result["result"]["Final_accessed"] is False
     assert {p: p.read_bytes() for p in source_bytes} == source_bytes
@@ -271,7 +279,7 @@ def test_studio_recommends_after_scoring_only_for_the_versioned_policy(tmp_path,
         assert set(artifacts.values()).issubset(set(map(str, result["artifacts"])))
         progress = read_json(path.parent / ".studio/progress.json")
         assert progress["phase"] == "runtime_recommendation"
-        assert progress["stage"] == "evaluation" and progress["done"] == progress["total"] == 4
+        assert progress["stage"] == "evaluation" and progress["done"] == progress["total"] == 34
     else:
         assert order == ["score"]
         assert result["result"]["runtime_recommendations"] is None

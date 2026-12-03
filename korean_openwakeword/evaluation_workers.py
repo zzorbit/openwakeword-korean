@@ -22,7 +22,7 @@ import soundfile as sf
 from .data import source_key
 from .events import EventDetector, PositiveTracker
 from .runtime import WakeWordDetector
-from .common import read_json, write_json
+from .common import identity, read_json, write_json
 from .task_progress import activity as report_activity
 
 _DETECTOR = None
@@ -227,6 +227,46 @@ def score_sessions(bundle, model_ids, items, workers, detector_factory=WakeWordD
                 pending.append(pool.submit(_score_worker, item))
 
 
+def _restore_gpu_dispatch(state, count, offsets):
+    """Verify the optional decision record against the committed sessions."""
+    if "gpu_dispatch" not in state and "gpu_dispatch_sha256" not in state:
+        return None
+    dispatch = state.get("gpu_dispatch")
+    error = "Invalid CUDA dispatch audit in evaluation checkpoint"
+    if not isinstance(dispatch, dict):
+        raise ValueError(error)
+    if "gpu_dispatch_sha256" in state and identity(dispatch) != state["gpu_dispatch_sha256"]:
+        raise ValueError(error + " digest")
+    cursor, groups = dispatch.get("previous_unrecorded_sessions"), dispatch.get("groups")
+    if type(cursor) is not int or not 0 <= cursor < count or not isinstance(groups, list) or not groups:
+        raise ValueError(error + " ranges")
+    for row in groups:
+        if not isinstance(row, dict):
+            raise ValueError(error + " group")
+        start, end, groups_in_row = (row.get(key) for key in ("session_start", "session_end", "group_count"))
+        if (type(start) is not int or type(end) is not int or type(groups_in_row) is not int
+                or start != cursor or not cursor < end <= count or not 1 <= groups_in_row <= end - start
+                or any(not isinstance(row.get(key), str) or not row[key] for key in ("method", "reason"))):
+            raise ValueError(error + " ranges")
+        scored_start = row.get("scored_group_start", start)
+        scored_end = row.get("scored_group_end", end)
+        if (type(scored_start) is not int or type(scored_end) is not int
+                or not 0 <= scored_start <= start or scored_end != end):
+            raise ValueError(error + " scored group bounds")
+        tail_keys = ("survivor_group_index", "survivor_session_index", "tail_start_frame", "tail_frame_count")
+        if any(key in row for key in tail_keys):
+            local, survivor, first, length = (row.get(key) for key in tail_keys)
+            if (any(type(value) is not int for value in (local, survivor, first, length))
+                    or groups_in_row != 1 or not scored_start <= survivor < scored_end
+                    or survivor != scored_start + local or first < 0 or length < 1
+                    or first + length != offsets[survivor + 1] - offsets[survivor]):
+                raise ValueError(error + " surviving session bounds")
+        cursor = end
+    if cursor != count:
+        raise ValueError(error + " committed boundary")
+    return dispatch
+
+
 class EvaluationJournal:
     """Disk-backed scores with hash-checked ordered checkpoints.
 
@@ -250,6 +290,7 @@ class EvaluationJournal:
         self.clip_hash = hashlib.sha256()
         self.journal_bytes = 0
         self.pending_lines = []
+        self.gpu_dispatch = None
         payload_bytes = self.shape[0] * self.shape[1] * 4
         if shutil.disk_usage(self.output).free < payload_bytes * 2 + 64 * 1024 ** 2:
             raise ValueError("Insufficient project disk space for evaluation score cache and publication")
@@ -266,6 +307,7 @@ class EvaluationJournal:
                 count = state["committed_sessions"]
                 if not isinstance(count, int) or not 0 <= count < len(offsets):
                     raise ValueError("Invalid evaluation checkpoint session count")
+                self.gpu_dispatch = _restore_gpu_dispatch(state, count, offsets)
                 for start in range(0, int(offsets[count]), 65536):
                     self.frame_hash.update(self.scores[start:min(start + 65536, int(offsets[count]))].tobytes())
                 if self.frame_hash.hexdigest() != state["frame_prefix_sha256"]:
@@ -280,6 +322,7 @@ class EvaluationJournal:
                     if len(self.clips) != count:
                         raise ValueError("Evaluation resume clip journal count changed")
                     stream.truncate(self.journal_bytes)
+                self.committed_sessions = count
             except BaseException:
                 self.close()
                 raise
@@ -312,10 +355,35 @@ class EvaluationJournal:
             stream.flush()
             os.fsync(stream.fileno())
         self.pending_lines.clear()
-        write_json(self.state_path, {"schema_version": 1, "binding": self.binding, "shape": list(self.shape),
-                                   "committed_sessions": len(self.clips), "journal_bytes": self.journal_bytes,
-                                   "frame_prefix_sha256": self.frame_hash.hexdigest(),
-                                   "journal_prefix_sha256": self.clip_hash.hexdigest()})
+        checkpoint = {"schema_version": 1, "binding": self.binding, "shape": list(self.shape),
+                      "committed_sessions": len(self.clips), "journal_bytes": self.journal_bytes,
+                      "frame_prefix_sha256": self.frame_hash.hexdigest(),
+                      "journal_prefix_sha256": self.clip_hash.hexdigest()}
+        if self.gpu_dispatch is not None:
+            checkpoint["gpu_dispatch"] = self.gpu_dispatch
+            checkpoint["gpu_dispatch_sha256"] = identity(self.gpu_dispatch)
+        write_json(self.state_path, checkpoint)
+        self.committed_sessions = len(self.clips)
+
+    def record_gpu_dispatch(self, decision):
+        """Keep the selected group strategies alongside the committed prefix."""
+        if self.committed_sessions == len(self.clips):
+            return
+        if self.gpu_dispatch is None:
+            self.gpu_dispatch = {"previous_unrecorded_sessions": self.committed_sessions, "groups": []}
+        groups = self.gpu_dispatch["groups"]
+        if (groups and "qualification" not in decision and "qualification" not in groups[-1]
+                and groups[-1]["method"] == decision["method"] and groups[-1]["reason"] == decision["reason"]
+                and groups[-1]["session_end"] == self.committed_sessions
+                and ("scored_group_start" in groups[-1]) == ("scored_group_start" in decision)
+                and decision.get("scored_group_start", self.committed_sessions) == self.committed_sessions):
+            groups[-1]["session_end"] = len(self.clips)
+            groups[-1]["group_count"] += 1
+            if "scored_group_end" in decision:
+                groups[-1]["scored_group_end"] = decision["scored_group_end"]
+        else:
+            groups.append({**decision, "session_start": self.committed_sessions, "session_end": len(self.clips),
+                           "group_count": 1})
 
     def publish_scores(self):
         self.commit()

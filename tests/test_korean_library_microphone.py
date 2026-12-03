@@ -401,13 +401,15 @@ def api(web, path, body, *, headers=None):
 
 def test_local_static_assets_and_public_info_only(web):
     request, service, _ = web
-    for path in ("/", "/microphone.js", "/microphone.css", "/microphone_worklet.js"):
+    for path in ("/", "/microphone.js", "/microphone.css", "/microphone_worklet.js",
+                 "/desktop_layout.js", "/desktop_layout.css"):
         status, headers, body = request("GET", path)
         assert status == 200 and body
         assert headers.get("Access-Control-Allow-Origin") is None
         if path == "/":
             assert '<script id="koww-page-config" type="application/json">{}</script>' in body.decode()
             assert 'src="microphone.js"' in body.decode() and 'href="microphone.css"' in body.decode()
+            assert 'src="desktop_layout.js"' in body.decode() and 'href="desktop_layout.css"' in body.decode()
     status, _, body = request("GET", "/api/info")
     assert status == 200
     assert json.loads(body)["token"] == service.info()["token"]

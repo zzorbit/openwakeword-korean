@@ -7,7 +7,6 @@ import pytest
 
 from korean_openwakeword.common import read_json, write_json
 from korean_openwakeword.evaluation_workers import EvaluationJournal, worker_plan
-from korean_openwakeword.events import positive_statistics
 
 
 def test_auto_cpu_workers_are_small_for_short_runs_and_memory_bounded():
@@ -24,22 +23,6 @@ def test_auto_cpu_workers_are_small_for_short_runs_and_memory_bounded():
 def test_invalid_workers_are_rejected(value):
     with pytest.raises(ValueError, match="workers"):
         worker_plan(value, 100)
-
-
-@pytest.mark.parametrize("size", [2, 7, 257])
-def test_batched_bootstrap_keeps_seeded_cluster_intervals(size):
-    rows = [{"provenance": "qwen_tts", "original_utterance_id": cluster,
-             "success": (cluster * 3 + variant) % 7 < 4, "latency_s": .08}
-            for cluster in range(size) for variant in range(1 + cluster % 5)]
-    counts = np.array([[sum((cluster * 3 + variant) % 7 < 4 for variant in range(1 + cluster % 5)),
-                        1 + cluster % 5] for cluster in range(size)], dtype=float)
-    seed = 31862
-    rng = np.random.default_rng(seed)
-    original = []
-    for _ in range(2000):
-        hits, total = counts[rng.integers(0, size, size)].sum(axis=0)
-        original.append(hits / total)
-    assert positive_statistics(rows, seed)["ci95"] == np.quantile(original, [.025, .975]).tolist()
 
 
 def _add(journal, index):
@@ -262,3 +245,62 @@ def test_studio_reuses_verified_completed_evaluation_before_any_partial(tmp_path
     result = studio_steps.run_stage(project, tmp_path / "workspace", settings, "evaluation", context)
     assert result["result"]["evaluation"] == str(base)
     assert len(verified) == 1
+
+
+@pytest.mark.parametrize("fault, usable, expected_attempts", [
+    ("older-corrupt", True, [("studio_evaluation", True), ("studio_evaluation_attempt2", True)]),
+    ("newer-corrupt", True, [("studio_evaluation", True)]),
+    ("older-corrupt", False, [("studio_evaluation", True), ("studio_evaluation_attempt2", False)]),
+    ("binding", False, [("studio_evaluation", True)]),
+    ("lock", False, [("studio_evaluation", True)]),
+])
+def test_studio_evaluation_retry_prefers_valid_attempts_and_preserves_partial_work(
+        tmp_path, monkeypatch, capsys, fault, usable, expected_attempts):
+    from korean_openwakeword import evaluate, studio_steps
+    from korean_openwakeword.project import create_project
+
+    settings = studio_steps.preset_settings("check")
+    settings.pop("runtime_recommendation_policy")
+    settings["evaluation_backend"] = "cpu"
+    project = create_project(tmp_path / "word", "보라야", "retry_fixture",
+        positive_originals=settings["originals"], augmentation_rounds=settings["rounds"],
+        updates=settings["updates"], generic_hours=settings["generic_hours"], korean_hours=settings["korean_hours"])
+    _, bundle, manifest = _binding_inputs(tmp_path)
+    manifest.write_text("", encoding="utf-8")
+    base = project.parent / "reports/studio_evaluation"
+    newer = base.with_name(base.name + "_attempt2")
+    binding = evaluate.evaluation_binding(project, bundle, manifest, smoke=False)
+    paths = (base, newer) if usable else (base,)
+    for path in paths:
+        write_json(path / "_evaluation_work/checkpoint.json", {"schema_version": 1, "binding": binding})
+    preserved = {path: (path / "_evaluation_work/checkpoint.json").read_bytes() for path in paths}
+    error = {"binding": ValueError("Evaluation resume model, inputs or scoring protocol changed"),
+             "lock": RuntimeError("Only one writer may access this output")}.get(fault)
+    corrupt = newer if fault == "newer-corrupt" else base
+    attempts = []
+
+    def score(path, selected_bundle, output, **options):
+        attempts.append((output.name, options["resume"]))
+        if options["resume"] and output == corrupt:
+            if error is not None:
+                raise error
+            raise evaluate.EvaluationCheckpointInvalid("Evaluation resume score prefix changed")
+        write_json(output / "report.json", {"models": [], "smoke_test_only": options["smoke"]})
+        write_json(output / "receipt.json", {})
+        write_json(output / "clips.json", [])
+        return read_json(output / "report.json")
+
+    monkeypatch.setattr(evaluate, "evaluate", score)
+    context = {"results": {"package": {"result": {"bundle": str(bundle)}},
+                           "development": {"result": {"manifest": str(manifest)}}}}
+    if error is not None:
+        with pytest.raises(type(error), match=str(error)):
+            studio_steps.run_stage(project, tmp_path / "workspace", settings, "evaluation", context)
+    else:
+        result = studio_steps.run_stage(project, tmp_path / "workspace", settings, "evaluation", context)
+        assert result["state"] == "completed"
+        assert Path(result["result"]["evaluation"]).name == expected_attempts[-1][0]
+        if len(expected_attempts) > 1:
+            assert "Evaluation resume score prefix changed" in capsys.readouterr().out
+    assert attempts == expected_attempts
+    assert {path: (path / "_evaluation_work/checkpoint.json").read_bytes() for path in paths} == preserved

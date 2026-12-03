@@ -18,6 +18,8 @@ GROUPS = (
     ("hard-review", ("hard_review", "hard_connect")), ("features", ("features",)),
     ("training", ("training", "package")), ("evaluation", ("development", "evaluation", "results")),
 )
+MANUAL_START_GROUPS = {"voices", "call-pilot-generation", "positive-generation",
+                       "hard-generation", "features", "training", "evaluation"}
 
 
 def finish_report(worker):
@@ -33,24 +35,20 @@ def finish_report(worker):
                   artifact_bindings=[{"path": str(provenance), "sha256": digest(provenance)}])
 
 
-def enter_group(manager, project_id, step):
-    calls = len(manager.workers.calls)
+def start_group(manager, project_id, step):
+    worker_count = len(manager.workers.calls)
     view = manager.start(project_id)
-    if step in {"voices", "call-pilot-generation", "positive-generation", "hard-generation", "features", "training", "evaluation"}:
-        assert view["navigation_checkpoint"] == {"policy": "explicit_story_v1", "step": step, "state": "awaiting_start"}
-        assert view["status"] == "ready"
-        manager.tick()
-        assert manager.start(project_id)["navigation_checkpoint"]["state"] == "awaiting_start"
-        with pytest.raises(ValueError, match="작업 시작 화면"):
-            manager.start(project_id, expected_start_step="downloads")
-        assert len(manager.workers.calls) == calls
+    checkpoint = {"policy": "explicit_story_v1", "step": step, "state": "running"}
+    if step in MANUAL_START_GROUPS:
+        # Next opens the chapter. Only its own Start action can dispatch work.
+        assert view["navigation_checkpoint"] == {**checkpoint, "state": "awaiting_start"}
+        assert len(manager.workers.calls) == worker_count
         view = manager.start(project_id, expected_start_step=step)
-    return view
+    assert view["navigation_checkpoint"] == checkpoint
 
 
 def finish_group(manager, project_id, group, *, finish_last=True):
-    view = enter_group(manager, project_id, group[0])
-    assert view["navigation_checkpoint"] == {"policy": "explicit_story_v1", "step": group[0], "state": "running"}
+    start_group(manager, project_id, group[0])
     for number, stage in enumerate(group[1]):
         worker = manager.workers.items[-1]
         assert read_json(worker.request_path)["stage"] == stage
@@ -76,6 +74,16 @@ def test_each_story_group_holds_for_next_and_keeps_computation_and_approval_unch
     assert manager.workers.calls == []
     finished = 0
     for group in GROUPS:
+        if group[0] == "voices":
+            opened = manager.start(project["id"])
+            checkpoint = {"policy": "explicit_story_v1", "step": "voices", "state": "awaiting_start"}
+            assert opened["navigation_checkpoint"] == checkpoint
+            before_start = manager._path(project["id"]).read_bytes()
+            assert manager.start(project["id"])["navigation_checkpoint"] == checkpoint
+            with pytest.raises(ValueError, match="작업 시작 화면이 바뀌었습니다"):
+                manager.start(project["id"], expected_start_step="training")
+            assert manager._path(project["id"]).read_bytes() == before_start
+            assert len(manager.workers.calls) == finished
         state = finish_group(manager, project["id"], group)
         finished += len(group[1])
         assert state["index"] == finished
@@ -233,7 +241,7 @@ def test_a_report_display_marker_without_bound_receipts_cannot_open_the_report(m
 def test_pausing_inside_voice_preparation_resumes_same_group_then_waits_before_pilot(manager):
     project = create(manager, navigation_checkpoints=True)
     finish_group(manager, project["id"], GROUPS[0])
-    enter_group(manager, project["id"], "voices")
+    start_group(manager, project["id"], "voices")
     manager.pause(project["id"])
     manager.workers.items[-1].finish()
     manager.tick()
@@ -251,7 +259,7 @@ def test_pausing_inside_voice_preparation_resumes_same_group_then_waits_before_p
 def test_failed_voice_generation_retries_before_the_completed_voice_checkpoint(manager):
     project = create(manager, navigation_checkpoints=True)
     finish_group(manager, project["id"], GROUPS[0])
-    enter_group(manager, project["id"], "voices")
+    start_group(manager, project["id"], "voices")
     manager.workers.items[-1].finish(error={"message": "temporary TTS failure"}); manager.tick()
     state = manager._load(project["id"])
     assert state["status"] == "error" and state["index"] == 4 and state["navigation_checkpoint"]["state"] == "running"

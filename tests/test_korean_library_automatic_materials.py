@@ -29,9 +29,7 @@ def test_new_acquisition_has_explicit_offline_plan_and_keeps_legacy_recipe(prese
     elif preset == "trial":
         assert "generic" in ids and "zeroth" not in ids
         assert {row["provider"] for row in components} == {"yodas2"}
-        assert components[0]["target_hours"] == 500
-        if policy == "automatic_v3":
-            assert current["automatic_space_plan"]["estimated_download_bytes"] == 70_000_000_000
+        assert components[0]["target_hours"] == pytest.approx(2000 / 3)
         assert legacy["shortages"]
     else:
         assert "generic" not in ids and "zeroth" not in ids
@@ -61,30 +59,6 @@ def test_worker_preserves_saved_acquisition_policy(tmp_path, monkeypatch, policy
     assert ("material_acquisition_policy" in captured[0]) is (policy is not None)
 
 
-def test_trial_lowered_budget_preserves_original_frozen_request(tmp_path):
-    from korean_openwakeword.automatic_sources import (_freeze_source_request, _space_plan,
-                                                       automatic_source_policy)
-    config = {"targets": {"korean_hours": 500, "positive_originals": 20000}, "augmentation_rounds": 3}
-
-    def request(hours):
-        policy = automatic_source_policy(2000, hours, "trial", material_acquisition_policy="automatic_v3")
-        return {"kind": "automatic_negative_supply_v3", "policy": policy,
-                "space_plan": _space_plan(policy, config), "seed": 1234}
-
-    path = tmp_path / "request.json"
-    old = request(2000 / 3)
-    write_json(path, old)
-    original_hash = digest(path)
-    new = request(500)
-    effective = _freeze_source_request(path, old, new, config)
-    assert effective != path
-    assert read_json(effective) == {**new, "previous_request": {"path": str(path), "sha256": original_hash}}
-    assert digest(path) == original_hash
-    assert _freeze_source_request(path, old, new, config) == effective
-    with pytest.raises(ValueError, match="Automatic source request changed"):
-        _freeze_source_request(path, old, {**new, "seed": 0}, config)
-
-
 def _write_index(directory, dataset, category, language, seed, seconds=2):
     directory.mkdir(parents=True, exist_ok=True)
     audio = directory / "source.wav"
@@ -107,7 +81,6 @@ def test_production_uses_qualified_raw_sources_without_legacy_generic_or_zeroth(
     monkeypatch.setattr(data, "ensure_evaluation_materials", lambda p, w, prepared, progress=None: prepared)
     mit = workspace / "shared/mit_fixture"
     mit_index = _write_index(mit, "mit_rir", "rir", "unknown", 9)
-    monkeypatch.setattr(data, "_fetch_mit", lambda *args, **kwargs: mit)
     from korean_openwakeword.material_downloads import MaterialDownloads
     def training_downloads(downloads, assets, recipe, config):
         # This fixture exercises Train source qualification and admission.
@@ -220,7 +193,7 @@ def test_automatic_space_shortage_stops_before_any_base_download(tmp_path, monke
     project = create_project(tmp_path / "bora", "보라야", "bora")
     monkeypatch.setattr(data.shutil, "disk_usage", lambda path: type("Disk", (), {"free": 100 * 1024**3})())
     monkeypatch.setattr(data, "_download", lambda *args, **kwargs: pytest.fail("download before complete-workload preflight"))
-    monkeypatch.setattr(data, "_fetch_mit", lambda *args, **kwargs: pytest.fail("RIR download before preflight"))
+    monkeypatch.setattr(data, "_mit_download_plan", lambda *args, **kwargs: pytest.fail("RIR discovery before preflight"))
     with pytest.raises(ValueError, match="자료 준비 공간이 부족.*GiB.*부족"):
         data.prepare_materials(project, tmp_path / "workspace", preset="production", material_acquisition_policy="automatic_v1")
     report = read_json(project.parent / ".studio/materials/automatic_base_preflight.json")

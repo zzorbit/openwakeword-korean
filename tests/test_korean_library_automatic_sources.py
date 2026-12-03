@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from korean_openwakeword import automatic_sources as module
-from korean_openwakeword.common import digest, read_json, write_json
+from korean_openwakeword.common import digest, read_json
 
 
 class Backend:
@@ -58,33 +58,6 @@ def supply(setup, backend, *, preset="test", generic=2000, korean=2/3600, qualif
         generic_hours=generic, korean_hours=korean, backend=backend, qualify_source=qualify)
 
 
-def test_trial_500_downloads_recorded_archives_before_qualification_and_refills(setup, monkeypatch):
-    from korean_openwakeword.commercial_sources import _PROVIDERS
-
-    project, workspace, _ = setup
-    target = 6 / 3600
-    plan = workspace.parent / "trial-plan.json"
-    write_json(plan, {"revision": _PROVIDERS["yodas2"]["revision"], "target_hours": target,
-                      "keys": ["yodas2_0", "yodas2_1"], "archive_bytes": 100})
-    monkeypatch.setattr(module, "TRIAL_KOREAN_HOURS", target)
-    monkeypatch.setattr(module, "_TRIAL_YODAS_BATCH", plan)
-    events = []
-
-    class Batched(Backend):
-        def stage_yodas2_batch(self, candidates, **kwargs):
-            events.append(("download", [candidate["key"] for candidate in candidates]))
-
-    def qualify(source):
-        events.append(("qualify", source["id"]))
-        return {"train_hours": 0 if source["id"].endswith("_0") else 4 / 3600}
-
-    result = module.prepare_automatic_sources(project, workspace, preset="trial", generic_hours=2000,
-        korean_hours=target, backend=Batched(), qualify_source=qualify, material_acquisition_policy="automatic_v3")
-    assert events == [("download", ["yodas2_0", "yodas2_1"]), ("qualify", "automatic_yodas2_0"),
-                      ("qualify", "automatic_yodas2_1"), ("download", ["yodas2_2"]), ("qualify", "automatic_yodas2_2")]
-    assert result["component_actual_hours"]["yodas2"] == 8 / 3600
-
-
 def test_offline_policy_and_exact_downstream_payload():
     policy = module.automatic_source_policy(7000, 3000, "production")
     assert policy["component_targets"] == {"audioset_unbalanced": 3000, "mls": 3000,
@@ -102,41 +75,6 @@ def test_check_keeps_existing_bounded_recipe_without_provider_access(setup):
     result = supply(setup, backend, preset="check", korean=1)
     assert not result["sources"] and not result["shortages"]
     assert backend.inventories == backend.prepared == []
-
-
-def test_trial_reduction_reuses_verified_parts_and_resumes_frozen_partial_shard(setup, monkeypatch):
-    project, workspace, config = setup
-    config["targets"]["korean_hours"] = 2000 / 3
-    monkeypatch.setattr(module.sf, "info", lambda path: SimpleNamespace(
-        frames=100 * 3600 * 16000, samplerate=16000, channels=1))
-    old_backend = Backend(counts=8)
-    prepare = old_backend.prepare
-
-    def interrupt(candidate, directory, **kwargs):
-        if candidate["selection"]["part"] == 2:
-            write_json(directory / "canonical_request.json", {"target_hours": kwargs["target_hours"]})
-            raise RuntimeError("paused fixture")
-        return prepare(candidate, directory, **kwargs)
-
-    old_backend.prepare = interrupt
-    with pytest.raises(RuntimeError, match="paused fixture"):
-        module.prepare_automatic_sources(project, workspace, preset="trial", generic_hours=2000,
-            korean_hours=2000 / 3, backend=old_backend, material_acquisition_policy="automatic_v3")
-    state = project.parent / ".studio/materials/automatic_sources_v3"
-    frozen = state / "request.json"
-    frozen_hash = digest(frozen)
-    saved_part = state / "parts/yodas2_1/source.json"
-    part_hash = digest(saved_part)
-
-    config["targets"]["korean_hours"] = 500
-    new_backend = Backend(counts=8)
-    result = module.prepare_automatic_sources(project, workspace, preset="trial", generic_hours=2000,
-        korean_hours=500, backend=new_backend, material_acquisition_policy="automatic_v3")
-    assert result["component_actual_hours"] == {"yodas2": 500}
-    assert [candidate["selection"]["part"] for candidate, _ in new_backend.prepared] == [2, 3, 4]
-    assert [options["target_hours"] for _, options in new_backend.prepared] == [2000 / 3 - 200, 200, 100]
-    assert digest(frozen) == frozen_hash and digest(saved_part) == part_hash
-    assert read_json(result["plan"]["request"]["path"])["previous_request"]["sha256"] == frozen_hash
 
 
 def test_compact_storage_forecast_keeps_identical_data_targets_and_known_payload():
@@ -402,7 +340,7 @@ def test_each_full_component_refills_after_real_callback_shortfall(setup):
         assert source["pools"] == (["korean_negative"] if source["provider"] == "yodas2" else ["generic_negative"])
     assert result["hours_scope"] == "post_technical_QC_Train"
     assert not result["content_approved"] and not result["training_admitted"] and not result["Final_accessed"]
-    post_qc = [p for p in progress if "기술 검사 완료" in p.get("label", "")]
+    post_qc = [p for p in progress if "기술 검사 완료" in p["label"]]
     assert len(post_qc) == len(qualified) and all(p["done"] <= p["total"] + 4/3600 for p in post_qc)
 
 

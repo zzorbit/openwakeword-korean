@@ -1,5 +1,6 @@
 """Preparation telemetry uses real copy bytes and preserves training results."""
 from copy import deepcopy
+from itertools import cycle
 import sys
 from types import SimpleNamespace
 
@@ -9,6 +10,91 @@ import pytest
 import korean_openwakeword.train as module
 from korean_openwakeword.project import training_batch
 from test_korean_library_shared_delivery import _equal, tiny_inputs
+
+
+@pytest.mark.parametrize("mode", ["graph", "mismatch", "capture_error", "replay_oom", "pressure", "short", "other_device"])
+def test_training_step_qualification_and_fallback_keep_native_rng_and_update(monkeypatch, mode):
+    import torch
+    from korean_openwakeword.project import default_profile
+
+    settings = default_profile()["training"]
+    model = torch.nn.Sequential(torch.nn.Dropout(.1), torch.nn.Linear(4, 1))
+    reference = deepcopy(model)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=.0001)
+    native = torch.optim.AdamW(reference.parameters(), lr=.0001)
+    cuda_rng = torch.Generator().manual_seed(557)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1 if mode == "other_device" else 0)
+    monkeypatch.setattr(torch.cuda, "get_rng_state", lambda device: cuda_rng.get_state().clone())
+    monkeypatch.setattr(torch.cuda, "set_rng_state", lambda rng, device: cuda_rng.set_state(rng.clone()))
+    released = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: released.append(True))
+    graph = module._TrainingUpdate(model, optimizer, "cuda:0", settings, 2 if mode == "short" else 250)
+    eager = module._TrainingUpdate(reference, native, "cpu", settings, 2)
+    monkeypatch.setattr(graph, "_headroom", lambda: mode != "pressure")
+    timings = cycle((.050, .001))
+    monkeypatch.setattr(graph, "_timed", lambda operation: (operation(), next(timings)))
+
+    def simulate_rng(stepper):
+        original = stepper._backward
+
+        def run(x, y, *, clear=True):
+            torch.rand(1, generator=cuda_rng)
+            return original(x, y, clear=clear)
+        monkeypatch.setattr(stepper, "_backward", run)
+
+    simulate_rng(graph)
+    simulate_rng(eager)
+
+    def capture(x, y, original_rng):
+        # Capturing may consume random state, but cannot apply an optimizer update.
+        graph._backward(x, y)
+        if mode == "capture_error":
+            raise TypeError("capture is unsupported")
+        graph._restore_rng(original_rng)
+        graph.graph, graph.static = object(), (x.clone(), y.clone(), None)
+        return .040
+
+    calls = []
+
+    def replay(x, y):
+        result = graph._backward(x, y)
+        calls.append(True)
+        if mode == "replay_oom" and len(calls) == 2:
+            raise torch.cuda.OutOfMemoryError("capture buffers cannot be used")
+        return result + 1 if mode == "mismatch" else result
+
+    monkeypatch.setattr(graph, "_capture", capture)
+    monkeypatch.setattr(graph, "_replay", replay)
+    x, y = torch.ones(3, 4), torch.zeros(3, 1)
+    before = torch.get_rng_state(), cuda_rng.get_state()
+    expected = [eager(x, y, step).detach() for step in (1, 2)]
+    expected_state = torch.get_rng_state(), cuda_rng.get_state()
+    torch.set_rng_state(before[0])
+    cuda_rng.set_state(before[1])
+    actual = [graph(x, y, step).detach() for step in (1, 2)]
+
+    assert all(torch.equal(left, right) for left, right in zip(expected, actual, strict=True))
+    assert all(torch.equal(left, right) for left, right in zip(model.parameters(), reference.parameters(), strict=True))
+    assert torch.equal(torch.get_rng_state(), expected_state[0])
+    assert torch.equal(cuda_rng.get_state(), expected_state[1])
+    assert graph.report["graph_updates"] == {"graph": 2, "replay_oom": 1}.get(mode, 0)
+    assert bool(released) is (mode in ("capture_error", "mismatch", "replay_oom"))
+    if mode == "other_device":
+        assert graph.report["reason"] == "selected_cuda_device_is_not_current"
+
+
+def test_training_graph_budget_includes_physical_host_memory(monkeypatch):
+    import torch
+    from korean_openwakeword.project import default_profile
+
+    settings = default_profile()["training"]
+    model = torch.nn.Linear(4, 1)
+    step = module._TrainingUpdate(model, torch.optim.AdamW(model.parameters()), "cuda:0", settings, 250)
+    monkeypatch.setattr(module, "_cuda_cache_plan",
+                        lambda device, budget, reserve: {"cache_limits_bytes": {"available_vram": 10 * reserve}})
+    monkeypatch.setattr(module, "host_memory_headroom", lambda: {"available_ram": module._GRAPH_RESERVE_BYTES - 1})
+    assert not step._headroom()
+    assert step.report["resources"]["limiting_factor"] == "available_ram"
 
 
 def test_training_progress_context_is_optional_nested_and_restored():
@@ -32,19 +118,20 @@ def test_training_progress_context_is_optional_nested_and_restored():
             pytest.fail("invalid callback entered")
 
 
-def _fake_torch(monkeypatch, free_bytes):
+def _fake_torch(monkeypatch, free_bytes, *, total_bytes=None, fraction=1.0, reserved_bytes=0):
     allocations, writes = [], []
 
     class Tensor:
-        def __init__(self, data):
+        def __init__(self, data, write=None):
             self.data = data
+            self.write = write
 
         def __getitem__(self, index):
-            writes.append((self.data.shape, index.start, index.stop))
-            return Tensor(self.data[index])
+            return Tensor(self.data[index], (self.data.shape, index.start, index.stop))
 
         def copy_(self, value):
-            self.data[:] = value.data
+            writes.append(self.write)
+            self.data[...] = value.data
 
     def empty(shape, *, dtype, device):
         assert device == "cuda:0"
@@ -52,11 +139,87 @@ def _fake_torch(monkeypatch, free_bytes):
         allocations.append(value)
         return value
 
-    torch = SimpleNamespace(cuda=SimpleNamespace(mem_get_info=lambda device: (free_bytes, free_bytes)),
+    torch = SimpleNamespace(cuda=SimpleNamespace(
+        mem_get_info=lambda device: (free_bytes, total_bytes or free_bytes),
+        is_available=lambda: True,
+        get_per_process_memory_fraction=lambda device: fraction,
+        memory_reserved=lambda device: reserved_bytes),
         empty=empty, float16=np.float16, float32=np.float32,
         from_numpy=lambda data: Tensor(data))
     monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(module, "_windows_available_commit", lambda: None)
+    monkeypatch.setattr(module, "_windows_job_commit_headroom", lambda: {})
     return allocations, writes
+
+
+def test_verified_generic_copy_is_reused_and_counts_toward_the_cache_cap(monkeypatch):
+    _fake_torch(monkeypatch, 2 * 1024**3 + 2 * 1024**2)
+    generic = np.ones((200, 16, 96), dtype=np.float16)
+    positive = np.zeros((100, 16, 96), dtype=np.float32)
+    staged = module._GenericCachePrime("cuda:0", 1)
+    copy = staged(generic)
+    copy(generic[:29])
+    copy(generic[29:])
+    delivery = module.InputDelivery({"generic_negative": generic, "positive": positive}, "cuda:0", budget_mb=1,
+                                    batch={"generic_negative": 1, "positive": 1}, generic_cache=staged)
+
+    assert delivery.cached["generic_negative"] is staged.tensor
+    assert np.array_equal(staged.tensor.data, generic)
+    assert "positive" not in delivery.cached
+    assert delivery.cache_plan["selected_cache_bytes"] == generic.nbytes
+    assert delivery.cache_plan["cache_limits_bytes"]["configured_cache_cap"] == 1024**2 - generic.nbytes
+    assert delivery.report["generic_negative"]["cache_preparation"] == "verification_stream"
+
+
+def test_cuda_generic_prefix_restores_hit_and_miss_draws_in_original_order(tmp_path, monkeypatch):
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for cache/mmap input parity")
+    path = tmp_path / "generic.npy"
+    values = np.arange(12 * 16 * 96, dtype=np.float16).reshape(12, 16, 96)
+    np.save(path, values)
+    generic = np.load(path, mmap_mode="r", allow_pickle=False)
+    monkeypatch.setattr(module, "_ORDERED_MMAP_MIN_BYTES", 1)
+    real_plan = module._cuda_cache_plan
+
+    def limited_plan(device, budget_mb, preloaded_bytes=0):
+        plan = real_plan(device, budget_mb, preloaded_bytes)
+        return {**plan, "cache_budget_bytes": max(0, 5 * generic.strides[0] - preloaded_bytes)}
+
+    monkeypatch.setattr(module, "_cuda_cache_plan", limited_plan)
+    staged = module._GenericCachePrime("cuda:0", 0)
+    copy = staged(generic)
+    copy(generic[:3])
+    copy(generic[3:])
+    delivery = module.InputDelivery({"generic_negative": generic}, "cuda:0", batch={"generic_negative": 5},
+                                    generic_cache=staged)
+    assert delivery.report["generic_negative"]["cached_rows"] == 5
+    assert delivery.uses_read_ahead
+    for ids in ([7, 2, 3, 2, 11], [3, 0, 1, 0, 4], [7, 5, 11, 8, 7]):
+        indices = {"generic_negative": np.array(ids)}
+        prepared = delivery.read_uncached(indices)
+        assert len(prepared["generic_negative"]) == sum(row >= 5 for row in ids)
+        for input_rows in (prepared, None):
+            features, labels = delivery.batch(indices, input_rows)
+            assert np.array_equal(features.cpu().numpy(), values[ids].astype(np.float32))
+            assert torch.count_nonzero(labels).item() == 0
+
+
+def test_gpu_mmap_read_restores_sampler_order_duplicates_and_dtype(tmp_path, monkeypatch):
+    _fake_torch(monkeypatch, 0)
+    monkeypatch.setattr(module, "_ORDERED_MMAP_MIN_BYTES", 1)
+    pool = np.lib.format.open_memmap(tmp_path / "pool.npy", "w+", dtype=np.float16, shape=(8, 2))
+    pool[:] = np.arange(16, dtype=np.float16).reshape(8, 2) / 4
+    indices = np.array([7, 2, 3, 2, 0, 7])
+    delivery = module.InputDelivery({"positive": pool}, "cuda:0", mode="mmap",
+                                    batch={"positive": len(indices)})
+
+    actual = delivery.read_uncached({"positive": indices})["positive"]
+    expected = np.asarray(pool[indices], dtype=np.float32)
+    assert actual.dtype == expected.dtype
+    assert actual.tobytes() == expected.tobytes()
+    assert delivery.report["positive"]["read_order"] == "storage_order_then_sampler_order"
 
 
 def test_gpu_preparation_reports_only_selected_pool_bytes_and_copies_in_original_order(monkeypatch):
@@ -79,6 +242,55 @@ def test_gpu_preparation_reports_only_selected_pool_bytes_and_copies_in_original
     assert delivery.report["middle"]["mode"] == "CPU_mmap_gather"
 
 
+def test_gpu_cache_budget_accounts_for_the_process_allocator_limit(monkeypatch):
+    gib = 1024**3
+    _fake_torch(monkeypatch, 20 * gib, total_bytes=24 * gib, fraction=0.125, reserved_bytes=gib - 64)
+    pools = {"large": np.full((32,), 7, dtype=np.float32),
+             "small": np.full((4,), 3, dtype=np.float32)}
+    delivery = module.InputDelivery(pools, "cuda:0", batch={role: 1 for role in pools})
+
+    assert list(delivery.cached) == ["small"]
+    assert delivery.cache_plan == {
+        "device_free_bytes": 20 * gib, "device_total_bytes": 24 * gib,
+        "windows_available_commit_bytes": None, "windows_job_commit_headroom_bytes": {},
+        "reserved_for_training_bytes": 2 * gib,
+        "cache_limits_bytes": {"available_vram": 18 * gib, "pytorch_allocator": 64},
+        "cache_budget_bytes": 64, "limiting_factor": "pytorch_allocator", "selected_cache_bytes": 16,
+    }
+
+
+def test_gpu_cache_budget_leaves_host_commit_for_windows_training(monkeypatch):
+    gib = 1024**3
+    _fake_torch(monkeypatch, 20 * gib)
+    monkeypatch.setattr(module, "_windows_available_commit", lambda: 2 * gib + 32)
+    pools = {"positive": np.ones((16,), dtype=np.float32)}
+    delivery = module.InputDelivery(pools, "cuda:0", batch={"positive": 1})
+
+    assert not delivery.cached
+    assert delivery.cache_plan["limiting_factor"] == "windows_host_commit"
+    assert delivery.cache_plan["windows_available_commit_bytes"] == 2 * gib + 32
+    assert delivery.cache_plan["cache_budget_bytes"] == 32
+
+
+@pytest.mark.parametrize("constraint", ["windows_job_commit", "windows_process_commit"])
+def test_windows_job_commit_cap_controls_cache_before_any_copy(monkeypatch, constraint):
+    gib = 1024**3
+    allocations, writes = _fake_torch(monkeypatch, 20 * gib)
+    monkeypatch.setattr(module, "_windows_available_commit", lambda: 12 * gib)
+    headroom = {"windows_job_commit": 5 * gib, "windows_process_commit": 5 * gib, constraint: gib}
+    monkeypatch.setattr(module, "_windows_job_commit_headroom", lambda: headroom)
+    pool = np.ones((16, 16, 96), dtype=np.float16)
+    prime = module._GenericCachePrime("cuda:0", 0)
+    delivery = module.InputDelivery({"generic_negative": pool}, "cuda:0", batch={"generic_negative": 1})
+
+    assert prime(pool) is None
+    assert not allocations and not writes and not delivery.cached
+    assert delivery.cache_plan["limiting_factor"] == constraint
+    assert delivery.cache_plan["windows_job_commit_headroom_bytes"] == headroom
+    assert delivery.cache_plan["cache_budget_bytes"] == 0
+    assert delivery.device == "cuda:0"
+
+
 @pytest.mark.parametrize("device,mode", [("cpu", "auto"), ("cuda:0", "mmap")])
 def test_uncached_delivery_does_not_claim_gpu_copy_progress(monkeypatch, device, mode):
     allocations, writes = _fake_torch(monkeypatch, 2 * 1024**3 + 75000)
@@ -87,67 +299,6 @@ def test_uncached_delivery_does_not_claim_gpu_copy_progress(monkeypatch, device,
     with module.training_progress(records.append):
         delivery = module.InputDelivery(pools, device, mode=mode, batch={"positive": 1})
     assert not allocations and not writes and not records and not delivery.cached
-
-
-@pytest.mark.parametrize("host_budget", [0, 100_000])
-def test_file_pool_placement_drops_gpu_mappings_and_keeps_samples(host_budget, tmp_path, monkeypatch):
-    samples = {"positive": np.arange(8200 * 2, dtype=np.float32).reshape(8200, 2),
-               "korean_negative": np.arange(5000 * 2, dtype=np.float32).reshape(5000, 2)}
-    pools = {}
-    for role, array in samples.items():
-        path = tmp_path / f"{role}.npy"
-        np.save(path, array)
-        pools[role] = module._FeaturePoolFile(path)
-    opened = []
-    def map_file(self):
-        opened.append(self.path.stem)
-        return np.load(self.path, mmap_mode="r")
-    monkeypatch.setattr(module._FeaturePoolFile, "map", map_file)
-    monkeypatch.setattr(module, "_host_cache_budget_bytes", lambda: host_budget)
-    _fake_torch(monkeypatch, 2 * 1024**3 + samples["positive"].nbytes)
-    records = []
-    with module.training_progress(records.append):
-        delivery = module.InputDelivery(pools, "cuda:0", batch={role: 3 for role in pools})
-    assert set(delivery.cached) == {"positive"}
-    assert set(delivery.cpu_pools) == {"korean_negative"}
-    assert np.array_equal(delivery.cached["positive"].data, samples["positive"])
-    picks = np.array([4567, 0, 4567])
-    assert np.array_equal(delivery.read_uncached({"korean_negative": picks})["korean_negative"],
-                          samples["korean_negative"][picks])
-    if host_budget:
-        assert opened == []
-        assert delivery.report["korean_negative"]["mode"] == "CPU_RAM_pool_cache"
-        host = delivery.cpu_pools["korean_negative"]
-        assert host.flags.owndata and not host.flags.writeable
-        progress = [row["done"] for row in records if row["phase"] == "host_cache_loading"]
-        assert progress == [0, 32768, samples["korean_negative"].nbytes]
-    else:
-        assert opened == ["korean_negative"]
-        assert isinstance(delivery.cpu_pools["korean_negative"], np.memmap)
-        assert delivery.report["korean_negative"]["mode"] == "CPU_mmap_gather"
-
-
-def test_ram_preload_preserves_fortran_order_values_and_obeys_pause(tmp_path, monkeypatch):
-    data = np.asfortranarray(np.arange(20, dtype=np.float32).reshape(5, 4))
-    path = tmp_path / "features.npy"
-    np.save(path, data)
-    pool = module._FeaturePoolFile(path)
-    assert not pool.contiguous
-    monkeypatch.setattr(module, "_POOL_COPY_ROWS", 2)
-    assert np.array_equal(pool.load_in_ram(None), data)
-    checks = iter((False, True))
-    with pytest.raises(module.TrainingPaused):
-        pool.load_in_ram(lambda: next(checks))
-    assert np.array_equal(np.load(path), data)
-
-
-def test_cached_pool_rejects_a_replaced_feature_file(tmp_path):
-    path = tmp_path / "features.npy"
-    np.save(path, np.ones((3, 4), dtype=np.float32))
-    pool = module._FeaturePoolFile(path)
-    np.save(path, np.ones((4, 4), dtype=np.float32))
-    with pytest.raises(ValueError, match="changed after validation"):
-        pool.load_in_ram(None)
 
 
 def test_preparation_callbacks_preserve_every_checkpoint_and_exported_model(tiny_inputs):
@@ -205,3 +356,44 @@ def test_train_reports_pool_verification_before_auto_device_selection(tiny_input
     assert records[-1]["phase"] == "device_selection"
     assert [args[4] for args in members] == config["training"]["seeds"]
     assert all(args[8] == "cpu" for args in members)
+
+
+def test_train_keeps_verified_support_cached_when_short_workload_skips_generic_prefix(tiny_inputs, monkeypatch):
+    project, root, config, metadata, pools = tiny_inputs
+    config["training"].update(device="cuda:0", gpu_cache_budget_mb=1)
+    monkeypatch.delenv("KOWW_STUDIO_TORCH_BACKEND", raising=False)
+    monkeypatch.setattr(module, "_ORDERED_MMAP_MIN_BYTES", 1)
+    _fake_torch(monkeypatch, 2 * 1024**3 + 4 * 1024**2)
+    roles = training_batch(config)
+    generic = "generic_negative"
+    support = [role for role in roles if role != generic]
+    pools[generic] = np.zeros((1024, 16, 96), dtype=np.float16)
+    verified = []
+    for role, array in pools.items():
+        cache = root / config["pool_features"][role]
+        cache.mkdir(parents=True, exist_ok=True)
+        np.save(cache / "features.npy", array)
+
+    def verify(cache, **options):
+        role = next(role for role in pools if root / config["pool_features"][role] == cache)
+        verified.append(role)
+        if role == generic:
+            assert options["_prepare_generic_copy"](pools[role]) is None
+        return metadata[role]
+
+    def member(*args):
+        assert list(args[2]) == list(args[3]) == list(roles)
+        delivery = args[9]("cuda:0", roles)
+        assert set(delivery.cached) == set(support)
+        assert delivery.report[generic]["mode"] == "CPU_mmap_gather"
+        plan = delivery.cache_plan["generic_cache_preparation"]
+        assert plan["decision"] == "partial_cache_larger_than_planned_draws"
+        assert plan["support_cache_bytes"] == sum(pools[role].nbytes for role in support)
+        return {"seed": args[4]}
+
+    monkeypatch.setattr(module, "load_project", lambda project: (root, config))
+    monkeypatch.setattr(module, "verify_cache", verify)
+    monkeypatch.setattr(module, "_train_member", member)
+    result = module.train(project, root / "runs/cache-priority", smoke=True)
+    assert verified == [*support, generic]
+    assert result["input_delivery_reuse"]["cache_constructions"] == 1

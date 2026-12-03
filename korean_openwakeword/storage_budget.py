@@ -17,13 +17,15 @@ def storage_evidence():
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def commercial_storage_budget(settings, *, base_archive_bytes):
+def commercial_storage_budget(settings, *, base_archive_bytes, result_audio_mode="copy"):
     """Describe a new automatic_v3 run, including a labelled manual Final case.
 
     File payload only: allocation units, an existing workspace, another run,
     and unselected provider batches cannot be inferred from this recipe.
     This function performs no download, audio read, approval or Final access.
     """
+    if result_audio_mode not in ("copy", "studio_reference_v1"):
+        raise ValueError("Unknown result audio storage mode")
     evidence = storage_evidence()
     originals = _positive_integer(settings["originals"])
     rounds = _positive_integer(settings["rounds"])
@@ -130,17 +132,21 @@ def commercial_storage_budget(settings, *, base_archive_bytes):
         constant=evidence["environment_reference_bytes"])
     evaluation = dict(evidence["evaluation_audio"])
     evaluation["common_positive"] = policy["dry_positive_sessions"] * 167724 + policy["reverb_positive_sessions"] * 199722
-    evaluation["site_copies"] = sum(evaluation[key] for key in
-        ("common_positive", "final_positive", "common_streams", "final_negative"))
     for key, label, detail in (
         ("common_positive", "공통 평가 호출 WAV", f"{policy['positive_sessions']:,}개: 무잔향 {policy['dry_positive_sessions']:,} + 잔향 {policy['reverb_positive_sessions']:,}. 호출 구간 최대 1.84초와 지정 패딩·잔향 길이로 계산한 음원 상한입니다."),
         ("final_positive", "독립 Final 호출 WAV(가이드 예시)", "자동 실행 기준이 아닌 가이드의 5,000원본 × 76조건 = 380,000개 시나리오입니다. Final 구성 동결 후 다시 계산해야 합니다."),
         ("common_sources", "공통 평가 변환 음원", "30시간 PCM16 명목값. 실제 원본별 길이·목표 초과분은 준비 후 확인합니다."),
         ("common_streams", "공통 평가 연속 재생 WAV", "원본 변환 음원과 별도로 저장하는 30시간 명목 사본. 유효 시간에서 제외되는 warmup·꼬리는 추가됩니다."),
         ("final_negative", "독립 Final 비호출 WAV", "100시간 PCM16 명목값. 원본 다운로드·변환 중간본·유효 시간 보충은 미확정입니다."),
-        ("site_copies", "공통·Final 결과 사이트 음원 사본", "현재 사이트 내보내기는 실제 WAV 복사입니다. 위 호출 WAV와 연속 비호출 WAV를 한 번씩 더 보관하는 시나리오입니다."),
     ):
         row(key, label, "reference", detail, constant=evaluation[key])
+    if result_audio_mode == "copy":
+        row("site_copies", "공통·Final 결과 사이트 음원 사본", "reference",
+            "독립 사이트에 위 호출 WAV와 연속 비호출 WAV를 한 번씩 더 보관하는 비교 시나리오입니다.",
+            constant=sum(evaluation[key] for key in ("common_positive", "final_positive", "common_streams", "final_negative")))
+    else:
+        row("site_copies", "Studio 결과 사이트 음원 사본", "reference",
+            "Studio는 채점 WAV를 참조합니다. 참조 목록과 기타 결과 파일의 크기는 미확정입니다.", constant=0)
     row("checkpoints", "학습 체크포인트 9개", "reference",
         "CNN128·AdamW와 명목 특징 행 수로 직렬화한 파일 실측 참조. 실제 행 수·CUDA RNG에 따라 달라지고 저장 중 임시본은 별도입니다.",
         constant=evidence["checkpoint_reference_bytes"])

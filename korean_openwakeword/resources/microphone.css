@@ -20,9 +20,8 @@ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
 body { background: var(--canvas); }
 html:has(body.embedded), body.embedded { background: transparent; }
 .mic-dashboard {
-  width: min(744px, 100%);
+  --pc-panel-width: 744px;
   height: 100%;
-  margin-inline: auto;
   padding: 16px 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -63,8 +62,8 @@ label { color: var(--muted); font-size: 13px; font-weight: 500; }
 .device-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 7px; }
 .device-row select, .detection-settings select { text-overflow: ellipsis; }
 .detection-settings { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
-.detection-settings label { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.detection-settings select { width: min(170px, 55vw); }
+.detection-settings label { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+.detection-settings select { width: 170px; }
 .detection-settings input { width: 74px; font-variant-numeric: tabular-nums; }
 button.quiet { background: transparent; color: var(--muted); }
 button.quiet:hover:enabled { background: #363d47; }
@@ -87,7 +86,7 @@ meter { width: 100%; height: 16px; accent-color: var(--focus); }
 meter::-webkit-meter-bar { height: 8px; border: 0; border-radius: 4px; background: #303743; }
 meter::-webkit-meter-optimum-value { border-radius: 4px; background: #8aa895; }
 .metric-note { color: var(--muted); font-size: 12px; line-height: 1.45; }
-#levelText { max-width: min(36vw, 200px); overflow-wrap: anywhere; text-align: end; }
+#levelText { max-width: 200px; overflow-wrap: anywhere; text-align: end; }
 .input-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0; font-size: 13px; }
 .input-metrics > div, .input-metrics dd { display: flex; align-items: baseline; flex-wrap: wrap; min-width: 0; gap: 2px 6px; }
 .input-metrics dt { color: var(--muted); }
@@ -111,19 +110,6 @@ meter::-webkit-meter-optimum-value { border-radius: 4px; background: #8aa895; }
 .mic-model-row.detected .mic-event-count { color: var(--green); }
 .mic-model-row.detected .mic-score-fill { background: #8aa895; }
 
-@media (max-width: 480px) {
-  .mic-dashboard { gap: 8px; }
-  .device-row { grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 5px; }
-  button, select, input { padding-inline: 6px; font-size: 13px; }
-  .detection-settings:not(.recommended) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end; gap: 5px 8px; }
-  .detection-settings:not(.recommended) label:first-child { grid-column: 1/-1; }
-  .detection-settings:not(.recommended) label:not(:first-child) { display: grid; gap: 2px; }
-  .detection-settings input { width: 100%; }
-  .input-metrics { font-size: 12px; }
-  .mic-model-response { gap: 8px; }
-  .mic-runtime-label { width: 80px; font-size: 12px; }
-  .mic-runtime-label::before { content: none; }
-}
 @media (max-height: 560px) {
   .mic-dashboard { gap: 8px; }
   .live { padding-block: 6px; }

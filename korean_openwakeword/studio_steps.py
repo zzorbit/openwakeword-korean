@@ -19,7 +19,7 @@ from .hard_phrase_policy import validate_noncall_text
 from .hard_pilot import HARD_SAMPLE_REVIEW_POLICY
 from .pilot import COMBINED_PILOT_POLICY, POSTGEN_PILOT_POLICY, PREPOST_PILOT_POLICY, TRAIN_PILOT_POLICY
 from .project import BATCH, MAX_TRAIN_VOICE_FAMILIES, load_project, require_standard_common_download
-from .budgets import DEFAULT_GENERIC_HOURS, DEFAULT_KOREAN_HOURS, TRIAL_KOREAN_HOURS
+from .budgets import DEFAULT_GENERIC_HOURS, DEFAULT_KOREAN_HOURS
 
 
 _PRESETS = {
@@ -27,7 +27,7 @@ _PRESETS = {
               "generic_hours": 2000, "korean_hours": 1, "train_references": 20,
               "hard_samples_per_phrase": 20, "functional_check_only": True, "noise_material_policy": "official_example"},
     "trial": {"title": "시험 모델용", "originals": 20000, "rounds": 3, "updates": 50000,
-              "generic_hours": 2000, "korean_hours": TRIAL_KOREAN_HOURS, "train_references": 100,
+              "generic_hours": 2000, "korean_hours": 2000 / 3, "train_references": 100,
               "hard_samples_per_phrase": 100, "functional_check_only": False, "noise_material_policy": "official_example"},
     "production": {"title": "상용 모델용", "originals": 100000, "rounds": 5, "updates": 100000,
               "generic_hours": DEFAULT_GENERIC_HOURS, "korean_hours": DEFAULT_KOREAN_HOURS, "train_references": 500,
@@ -1309,20 +1309,24 @@ def run_stage(project, workspace, settings, stage_id, context=None, *, pause_req
         else:
             paired = prepare_evaluation(project, directory, resume=pending(directory),
                                          pause_requested=pause_requested, **pair_settings)
-        rows = read_rows(paired["manifest"]) + negative_rows
+        paired_manifest = Path(paired["manifest"])
+        paired_sha256 = digest(paired_manifest)
+        rows = read_rows(paired_manifest) + negative_rows
         report_task_progress("preparation_finalizing", "평가 자료 목록·완료 근거 저장", eta_eligible=False)
-        manifest = _publish_rows(workspace / ("development_" + identity([recipe, digest(negatives), digest(paired["manifest"])])[:16] + ".jsonl"), rows)
+        manifest = _publish_rows(workspace / ("development_" + identity([recipe, digest(negatives), paired_sha256])[:16] + ".jsonl"), rows)
         artifacts = [manifest, directory / "recipe.json"]
         if paired.get("noise_coverage"):
             artifacts.append(paired["noise_coverage"]["path"])
-        return _completed({**paired, "manifest": str(manifest), "positive_sessions": len(rows) - len(negative_rows),
+        return _completed({**paired, "manifest": str(manifest), "manifest_sha256": digest(manifest),
+                           "paired_manifest": {"path": str(paired_manifest), "sha256": paired_sha256},
+                           "positive_sessions": len(rows) - len(negative_rows),
                            "negative_recordings": len(negative_rows), "functional_check_only": settings["functional_check_only"],
                            "evaluation_policy": deepcopy(settings.get("evaluation_policy")),
                            "evaluation_policy_sha256": identity(settings["evaluation_policy"]) if settings.get("evaluation_policy") else None,
                            "independent_Final_completed": False}, artifacts)
 
     if stage_id == "evaluation":
-        from .evaluate import evaluate, evaluation_binding
+        from .evaluate import EvaluationCheckpointInvalid, evaluate, evaluation_binding
         from .selection import verified_evaluation
         write_json(workspace / "progress.json", {"stage": stage_id, "updated_at": now(), "phase": "scoring"})
         bundle = _result(context, "package")["bundle"]
@@ -1342,35 +1346,47 @@ def run_stage(project, workspace, settings, stage_id, context=None, *, pause_req
             verified_evaluation(project, bundle, directory)
             report = read_json(directory / "report.json")
         else:
-            resume = False
+            def score_attempt(output, request_backend, *, resume):
+                return evaluate(project, bundle, output, manifest=manifest,
+                                smoke=scoring_smoke, workers="auto", resume=resume, backend=request_backend,
+                                gpu_batch_size=gpu_batch_size,
+                                numerical_differences_approved=settings.get("gpu_numerical_differences_approved"),
+                                pause_requested=pause_requested)
+
             base = root / "reports/studio_evaluation"
             attempts = [base] + sorted((p for p in base.parent.glob(base.name + "_attempt*")
                 if p.name[len(base.name + "_attempt"):].isdigit()),
                 key=lambda p: int(p.name[len(base.name + "_attempt"):]))
-            partials = [p for p in attempts if not (p / "receipt.json").exists()
-                        and (p / "_evaluation_work/checkpoint.json").is_file()]
-            if partials:
-                for partial in partials:
-                    try:
-                        checkpoint = read_json(partial / "_evaluation_work/checkpoint.json")
-                    except (OSError, ValueError):
-                        continue  # Preserve malformed/unrelated work; never claim it is reusable.
-                    if isinstance(checkpoint, dict) and checkpoint.get("schema_version") == 1 and checkpoint.get("binding") == expected:
-                        directory, resume, backend = partial, True, selected_backend
-                        break
-            report = evaluate(project, bundle, directory, manifest=manifest,
-                              smoke=scoring_smoke, workers="auto", resume=resume, backend=backend,
-                              gpu_batch_size=gpu_batch_size,
-                              numerical_differences_approved=settings.get("gpu_numerical_differences_approved"),
-                              pause_requested=pause_requested)
+            for partial in attempts:
+                checkpoint_path = partial / "_evaluation_work/checkpoint.json"
+                if (partial / "receipt.json").exists() or not checkpoint_path.is_file():
+                    continue
+                try:
+                    checkpoint = read_json(checkpoint_path)
+                except (OSError, ValueError):
+                    continue  # Preserve malformed/unrelated work; never claim it is reusable.
+                if not (isinstance(checkpoint, dict) and checkpoint.get("schema_version") == 1
+                        and checkpoint.get("binding") == expected):
+                    continue
+                try:
+                    report = score_attempt(partial, selected_backend, resume=True)
+                except EvaluationCheckpointInvalid as error:
+                    print(f"평가 재개 기록이 손상되어 보존했습니다 ({partial.name}) · {error}", flush=True)
+                else:
+                    directory = partial
+                    break
+            else:
+                report = score_attempt(directory, backend, resume=False)
         assessment = None
         artifacts = [directory / "receipt.json", directory / "report.json", directory / "clips.json"]
         recommendation = None
         if settings.get("runtime_recommendation_policy") in ("joint_cached_score_search_v1", "joint_cached_hard_conditions_v2", "joint_cached_hard_conditions_v3"):
-            from .calibration import recommend, SEARCH_POLICY
+            from .calibration import COMPARISON_COMMIT_ROWS, SEARCH_POLICY, recommend
             def recommendation_progress(record):
-                write_json(workspace / "progress.json", {"stage": stage_id, "updated_at": now(),
-                    "phase": "runtime_recommendation", **record})
+                done = record["done"]
+                if done in (1, record["total"]) or done % COMPARISON_COMMIT_ROWS == 0:
+                    write_json(workspace / "progress.json", {"stage": stage_id, "updated_at": now(),
+                        "phase": "runtime_recommendation", **record})
             recommendation = recommend(project, bundle, directory,
                 root / "reports" / ("studio_runtime_recommendations_" + digest(directory / "report.json")[:16] + "_" + identity(SEARCH_POLICY)[:12]),
                 progress_callback=recommendation_progress, pause_requested=pause_requested)

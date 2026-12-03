@@ -14,7 +14,7 @@ async function test(name, action) {
   await action(); tests.push(name);
 }
 
-function browser({ noBoot = false, withStory = true, storyOwnsDownloadRows = false, storyError, onStoryRender, onStoryPrepare, storyPrepareMissing = false, retainReviewFrame, reportAwaitingNext, initialState, stateError, stateResponse, actionResponse, recipeResponse, recipeError = false, recipeOverrides = {}, recipeList, recipeDirectory = "F:\\test\\models", locationResponse, createdDirectory, logResponse = "ready", logError = false, bootClock } = {}) {
+function browser({ noBoot = false, withStory = true, storyOwnsDownloadRows = false, storyError, onStoryRender, onStoryPrepare, storyPrepareMissing = false, retainReviewFrame, reportAwaitingNext, initialState, stateError, stateResponse, recipeResponse, recipeError = false, recipeOverrides = {}, recipeList, recipeDirectory = "F:\\test\\models", locationResponse, createdDirectory, logResponse = "ready", logError = false, bootClock } = {}) {
   const elements = new Map(), windowEvents = new Map(), calls = [], intervals = [], clearedIntervals = [];
   class Element {
     constructor(tag = "div") { this.tagName = tag; this.value = ""; this.textContent = ""; this.children = []; this.handlers = {}; this.attributes = {}; this.style = {}; this.hidden = false; this.disabled = false; this.open = false; this.srcWrites = 0; }
@@ -55,8 +55,7 @@ function browser({ noBoot = false, withStory = true, storyOwnsDownloadRows = fal
       state.value.projects.push(project); state.value.active_project_id = project.id;
       return json(project);
     }
-    if (/\/api\/projects\/bora\/(start|resume|pause|input|migrate)$/.test(url))
-      return actionResponse ? actionResponse(url.split("/").at(-1), JSON.parse(options.body)) : json({ ok: true });
+    if (/\/api\/projects\/bora\/(start|resume|pause|input|migrate)$/.test(url)) return json({ ok: true });
     if (url.endsWith("/log")) {
       if (logError) throw new Error("optional log unavailable");
       return json({ log: typeof logResponse === "function" ? await logResponse(url) : logResponse });
@@ -253,7 +252,8 @@ function pendingHardStorageRecipe() {
   await test("boot first paint hides both layouts before external styles or JavaScript", () => {
     assert.match(html, /<html[^>]+data-studio-boot="loading"/);
     assert.ok(html.indexOf('id="studio-boot-critical"') < html.indexOf('href="/studio.css"'));
-    assert.match(html, /body>:not\(#studio-boot\)\{visibility:hidden!important;opacity:0!important;pointer-events:none!important\}/);
+    assert.match(html, /body>:not\(#studio-boot,\.pc-access-notice\)\{visibility:hidden!important;opacity:0!important;pointer-events:none!important\}/);
+    assert.match(html, /<p class="pc-access-notice">PC에서 접속해 주세요<\/p>/);
     assert.match(html, /<main id="studio-dashboard"[^>]+inert>/);
     assert.match(html, /<noscript>[\s\S]*JavaScript[\s\S]*새로고침[\s\S]*<\/noscript>/);
     const critical=html.match(/<style id="studio-boot-critical">([\s\S]*?)<\/style>/)[1];
@@ -633,11 +633,12 @@ function pendingHardStorageRecipe() {
     await b.submit("create-form");
     assert.equal(b.elements.get("project-directory").textContent, "F:\\test\\models\\model_0002");
   });
-  await test("unknown progress stays unknown, and measured units are formatted separately", () => {
+  await test("unknown progress and ETA stay unknown, and units are formatted separately", () => {
     const { helpers } = browser({ noBoot: true });
     assert.equal(helpers.progressValue({}), null); assert.equal(helpers.progressValue({ progress: { done: 0, total: 0 } }), null);
     assert.equal(helpers.progressValue({ progress: { done: null, total: 100 } }), null);
     assert.equal(helpers.progressValue({ progress: { done: 25, total: 100, unit: "개" } }).percent, 25);
+    assert.equal(helpers.eta(null), ""); assert.equal(helpers.eta([3600, 5400]), "1시간–1시간 30분");
     assert.equal(helpers.bytes(1073741824), "1 GiB"); assert.equal(helpers.duration(0), "0초");
   });
   await test("audited storage scales explicit terms without changing unknowns, fixed slots or the recipe", () => {
@@ -823,14 +824,16 @@ function pendingHardStorageRecipe() {
       ["호출어 음성", "유사어 음성", "일반 비호출 자료", "한국어 비호출 자료", "소음 증강 음원", "잔향 자료"]);
     assert.deepEqual(materialRows(groups[1]).map(row => withClass(row, "material-name")[0].textContent),
       ["호출어 음성", "일반 비호출 자료", "한국어 비호출 자료", "소음 증강 음원", "잔향 자료"]);
+    const reusedEvaluationNoise = material(groups[1], "소음 증강 음원");
     for (const row of materialRows(preview)) {
       assert.ok(withClass(row, "material-description")[0].textContent.trim());
       assert.ok(withClass(row, "material-amount")[0].textContent.trim());
       assert.equal(withClass(row, "source-panel")[0].hidden, true);
       for (const source of sourceEntries(row)) {
         assert.ok(withClass(source, "source-name")[0].textContent.trim());
-        if (row === material(groups[1], "소음 증강 음원")) assert.equal(withClass(source, "source-content").length, 0);
-        else assert.ok(withClass(source, "source-content")[0].textContent.trim());
+        const description = withClass(source, "source-content");
+        if (row === reusedEvaluationNoise) assert.equal(description.length, 0);
+        else assert.ok(description[0]?.textContent.trim());
       }
     }
     const all = textOf(preview);
@@ -1328,24 +1331,6 @@ function pendingHardStorageRecipe() {
     assert.match(textOf(material(b.elements.get("source-preview").children[0], "한국어 비호출 자료")), /YODAS2 한국어.*목표량 자동 선정/);
     assert.match(b.elements.get("source-plan-note").textContent, /WAV 기준 참고 예산/);
   });
-  await test("the 500-hour trial displays the recorded archive bytes in prepared materials and totals", async () => {
-    const archiveBytes = 144828284063;
-    const recipe = commonRecipe({ id: "trial", korean_hours: 500, material_acquisition_policy: "automatic_v3",
-      yodas2_initial_batch: { target_hours: 500, archive_bytes: archiveBytes },
-      automatic_source_plan: { version: 1, enabled: true, components: [
-        { id: "yodas2", provider: "yodas2", pool: "korean_negative", target_hours: 500 }
-      ] },
-      automatic_space_plan: { download_forecast_bytes_per_hour: { yodas2: 140000000 } } });
-    const b = browser({ withStory: true, recipeList: [recipe] }); await flush();
-    const initial = b.storyBridge.materials(recipe), korean = initial.training.find(item => item.id === "korean");
-    assert.equal(korean.downloadLabel, "다운로드 134.9 GiB");
-    assert.equal(korean.downloadBytes, archiveBytes);
-    assert.equal(korean.downloadEstimated, false);
-    b.elements.get("adv-korean").value = "100"; b.elements.get("adv-korean").handlers.input();
-    const custom = b.storyBridge.materials(recipe);
-    assert.equal(custom.training.find(item => item.id === "korean").downloadBytes, 14_000_000_000);
-    assert.equal(custom.downloadTotals.training.bytes, initial.downloadTotals.training.bytes - archiveBytes + 14_000_000_000);
-  });
   await test("canonical storage progress reports measured FLAC bytes separately and leaves unknown sizes unknown", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "running", training_materials: {
       targets: { generic_negative: 7000, korean_negative: 3000 },
@@ -1369,7 +1354,7 @@ function pendingHardStorageRecipe() {
     assert.match(textOf(b.elements.get("training-material-coverage-list")), /기술 검사 24.5시간 · 검수 승인 확인 전 \/ 목표 7,000시간/);
     assert.match(textOf(b.elements.get("training-material-coverage-list")), /기술 검사 0시간 · 검수 승인 확인 전 \/ 목표 3,000시간/);
     assert.match(b.elements.get("progress-label").textContent, /2.5 \/ 10시간/);
-    assert.equal(b.elements.get("eta").textContent, "");
+    assert.match(b.elements.get("eta").textContent, /처리 속도를 측정한 뒤/);
     project.training_materials = { targets: { generic_negative: 2000, korean_negative: 1 }, candidate: { generic_negative: 0, korean_negative: 1.02 }, admitted: { generic_negative: 0, korean_negative: 1.01 }, generic_publisher_nominal_hours: 2000 };
     await b.tick();
     assert.match(textOf(b.elements.get("training-material-coverage-list")), /공개 특징 명목 2,000시간 \/ 목표 2,000시간/);
@@ -1381,13 +1366,21 @@ function pendingHardStorageRecipe() {
     const b = browser({ recipeList: [commonRecipe()] }); await flush();
     const group = b.elements.get("source-preview").children[1];
     const generic = material(group, "일반 비호출 자료"), korean = material(group, "한국어 비호출 자료"), noise = material(group, "소음 증강 음원");
-    assert.equal(sourceEntries(generic).length, 2);
-    assert.equal(sourceEntries(korean).length, 2);
+    for (const [materialRow, expectedNames, expectedHours] of [
+      [generic, ["MUSAN", "FSD50K"], ["7시간", "5시간"]],
+      [korean, ["Seoul Corpus", "Zeroth Korean"], ["15시간", "3시간"]],
+    ]) {
+      const sources = sourceEntries(materialRow);
+      assert.deepEqual(sources.map(row => withClass(row, "source-name")[0].textContent), expectedNames);
+      const quantities = sources.map(row => withClass(row, "source-quantity")[0]);
+      assert.deepEqual(quantities.map(node => node.textContent), expectedHours);
+      for (const quantity of quantities) assert.equal(withClass(quantity, "file-size").length, 1);
+    }
+    const [reused] = sourceEntries(noise);
     assert.equal(sourceEntries(noise).length, 1);
-    assert.equal(withClass(noise, "source-name")[0].textContent, "일반 비호출 자료, 한국어 비호출 자료");
-    assert.equal(withClass(noise, "source-quantity")[0].textContent, "재사용");
+    assert.equal(withClass(reused, "source-name")[0].textContent, "일반 비호출 자료, 한국어 비호출 자료");
+    assert.equal(withClass(reused, "source-quantity")[0].textContent, "재사용");
     assert.equal(withClass(noise, "file-size").length, 0);
-    assert.equal(withClass(noise, "material-amount")[0].textContent, "30시간");
     assert.match(textOf(korean), /대화 10시간.*인터뷰 5시간|인터뷰 5시간.*대화 10시간/);
     assert.match(textOf(korean), /낭독 3시간/);
     assert.equal(withClass(korean, "file-size").filter(node => node.textContent.includes("2.59 GB")).length, 1);
@@ -1400,7 +1393,7 @@ function pendingHardStorageRecipe() {
     assert.equal(rows.length, 3);
     const audio = rows.find(row => /AudioSet/.test(withClass(row, "source-name")[0].textContent));
     assert.ok(audio);
-    assert.equal(withClass(audio, "source-name")[0].textContent, "AudioSet (09)");
+    assert.equal(withClass(audio, "source-name")[0].textContent, "AudioSet 09번 묶음 (685개)");
     assert.equal(withClass(audio, "source-quantity")[0].textContent, "685개");
     assert.match(textOf(audio), /bal_train09\.tar/);
     assert.equal(/시간|분|초/.test(withClass(audio, "source-quantity")[0].textContent), false);
@@ -1885,23 +1878,7 @@ function pendingHardStorageRecipe() {
     assert.equal(b.elements.get("progress-section").hidden, true); assert.equal(b.elements.get("progress-percent").textContent, "");
     assert.equal(b.elements.get("progress-label").textContent, "");
     assert.equal(b.elements.get("elapsed").textContent, "이 작업 경과 30초 · 전체 경과 1시간");
-    assert.equal(b.elements.get("eta").textContent, "");
-  });
-  await test("chapters ignore time estimates and still render measured progress", async () => {
-    const project = { id: "bora", wakeword: "보라야", status: "running", stage_id: "frontend",
-      progress: { done: 25, total: 100, unit: "개" }, current_stage_elapsed_seconds: 30 };
-    const b = browser({ initialState: { projects: [project] } }); await flush();
-    for (const stage of ["frontend", "data_download", "data_review", "data_connect", "references",
-      "references_review", "pilot", "pilot_review", "positives", "positive_review", "hard_phrases", "hard_pilot",
-      "hard_generation", "hard_review", "hard_connect", "features", "training", "package", "development", "evaluation", "results"]) {
-      Object.assign(project, { stage_id: stage, eta_seconds: null }); await b.tick();
-      const activity = b.elements.get("eta").textContent;
-      assert.doesNotMatch(activity, /예상 시간|예상 남은 시간|속도를 측정/);
-      project.eta_seconds = 123; await b.tick();
-      assert.equal(b.elements.get("eta").textContent, activity, stage);
-      assert.equal(b.elements.get("progress").value, 25, stage);
-      assert.match(b.elements.get("elapsed").textContent, /경과 30초/);
-    }
+    assert.match(b.elements.get("eta").textContent, /측정한 뒤/);
   });
   await test("nine visible groups separate positive generation and hard-negative preparation while keeping all nineteen workflow stages", async () => {
     const workflow = ["frontend", "data_download", "data_review", "data_connect", "references", "references_review",
@@ -1959,29 +1936,25 @@ function pendingHardStorageRecipe() {
     assert.equal(groups.length, 9);
     assert.equal(groups.filter(group => /\bcurrent\b|\bdone\b/.test(group.className)).length, 0);
   });
-  await test("dependency setup always confirms GPU without starting installation", async () => {
+  await test("dependency setup displays the fixed GPU route and saves without starting installation", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "waiting_input", stage: "frontend", error: null,
-      input: { kind: "dependency_setup", recommended_backend: "cpu" } };
+      input: { kind: "dependency_setup", recommended_backend: "cu128" } };
     const b = browser({ initialState: { projects: [project] } }); await flush();
-    const radios = [...html.matchAll(/<input\b(?=[^>]*\bname="dependency_backend")[^>]*>/g)].map(([input]) => input);
-    assert.equal(radios.length, 0);
+    assert.doesNotMatch(html, /name="dependency_backend"/);
+    assert.match(html, /id="dependency-backend"[^>]*>\s*<p>NVIDIA GPU · CUDA 12\.8/);
     assert.equal(b.elements.get("connection").hidden, true);
     assert.equal(b.elements.get("project-error").hidden, true);
     assert.equal(b.elements.get("input-section").hidden, false);
     assert.equal(b.elements.get("input-form").hidden, false);
-    assert.equal(b.elements.get("input-value").hidden, true); assert.equal(b.elements.get("input-value").required, false);
+    assert.equal(b.elements.get("input-value").hidden, true);
+    assert.equal(b.elements.get("input-value").required, false);
+    assert.equal(b.elements.get("dependency-backend").hidden, false);
     assert.equal(b.elements.get("input-hint").hidden, true);
-    assert.equal(b.elements.get("input-hint").textContent, "");
-    assert.match(b.elements.get("input-description").textContent, /NVIDIA GPU/);
     await b.submit("input-form");
-
     await b.tick();
-    assert.equal(await b.storyBridge.input(), true);
     const payloads = b.calls.filter(call => call.url.endsWith("/input")).map(call => JSON.parse(call.options.body));
-    assert.deepEqual(payloads, [{ dependency_backend: "cu128", defer_dependency_install: true },
-      { dependency_backend: "cu128", defer_dependency_install: true }]);
+    assert.deepEqual(payloads, [{ dependency_backend: "cu128", defer_dependency_install: true }]);
     assert.equal(b.calls.some(call => /\/(start|resume)$/.test(call.url)), false);
-
   });
   await test("compute input and launch remain scoped to the selected project and preserve payloads", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "ready", stage_id: "frontend", dependency_backend: "cu128" };
@@ -2013,7 +1986,7 @@ function pendingHardStorageRecipe() {
       assert.equal(b.elements.get("project-error").hidden, !entry.visible);
       assert.equal(b.elements.get("project-error").textContent, entry.text);
       assert.equal(b.elements.get("input-section").hidden, false);
-      assert.match(b.elements.get("input-description").textContent, /NVIDIA GPU/);
+      assert.equal(b.elements.get("dependency-backend").hidden, false);
     }
   });
   await test("a null current stage does not prevent rendering dependency input", async () => {
@@ -2023,7 +1996,7 @@ function pendingHardStorageRecipe() {
     assert.equal(b.elements.get("project-title").textContent, "‘보라야’");
     assert.ok(b.elements.get("stages").children.length > 0);
     assert.equal(b.elements.get("input-section").hidden, false);
-    assert.match(b.elements.get("input-description").textContent, /NVIDIA GPU/);
+    assert.equal(b.elements.get("dependency-backend").hidden, false);
   });
   await test("fetch failures are connection errors and recover on the next successful poll", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "ready", stage: "data", error: null };
@@ -2053,49 +2026,6 @@ function pendingHardStorageRecipe() {
     const b=browser({withStory:true,initialState:{projects:[{id:'bora',wakeword:'보라야',status:'paused',stage:'pilot_review'}],active_project_id:'bora'}});await flush();
     assert.equal(await b.storyBridge.action('resume'),true);assert.equal(await b.storyBridge.action('unknown-review-action'),false);
     assert.equal(b.calls.filter(call=>call.url.startsWith('/api/state?')).length,3);
-  });
-  await test("training uses the accepted start result when a pre-start poll and the follow-up read are delayed", async () => {
-    const ready = { id: "bora", status: "ready", stage_id: "training", process_alive: false,
-      navigation_checkpoint: { policy: "explicit_story_v1", step: "training", state: "awaiting_start" } };
-    const running = { ...ready, status: "running", process_alive: true,
-      navigation_checkpoint: { ...ready.navigation_checkpoint, state: "running" },
-      progress: { done: 0, total: 30000, unit: "학습 업데이트" } };
-    const reply = value => ({ ok: true, status: 200, text: async () => JSON.stringify(value) });
-    let holdRead = false, finishRead, finishStart;
-    const renders = [];
-    const b = browser({ initialState: { projects: [ready], active_project_id: "bora" },
-      stateResponse: value => holdRead ? new Promise(resolve => { finishRead = () => resolve(reply(value)); }) : reply(value),
-      actionResponse: (action, payload) => {
-        assert.equal(action, "start");
-        assert.deepEqual(payload, { expected_start_step: "training" });
-        return new Promise(resolve => { finishStart = () => resolve(reply(running)); });
-      },
-      onStoryRender: bridge => renders.push(bridge.state().project?.status),
-    });
-    await flush();
-    holdRead = true;
-    const oldPoll = b.tick();
-    const starting = b.storyBridge.action("start", { expected_start_step: "training" });
-    assert.equal(await b.storyBridge.action("start", { expected_start_step: "training" }), false);
-    const beforeAcceptance = renders.length;
-    finishStart();
-    await flush();
-    const acceptedStatus = b.storyBridge.state().project.status;
-
-    b.state.httpError = { status: 503, body: { code: "progress_read_pending", error: "read pending" } };
-    finishRead();
-    assert.equal(await starting, true);
-    await oldPoll;
-    assert.equal(acceptedStatus, "running", "use the POST before the old poll returns");
-    assert.ok(renders.slice(beforeAcceptance).every(status => status === "running"), "an old poll must never restore the start button");
-    assert.equal(b.storyBridge.state().busy, false);
-    assert.equal(b.elements.get("connection").hidden, true);
-    b.state.httpError = null;
-    holdRead = false;
-    b.state.value.projects = [{ ...running, progress: { ...running.progress, done: 12 } }];
-    await b.tick();
-    assert.equal(b.storyBridge.state().project.progress.done, 12);
-    assert.equal(b.calls.filter(call => call.options.method === "POST").length, 1);
   });
   await test("a timed-out state poll quietly keeps the last project and iframe while polling recovers", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "waiting_review", stage: "pilot", error: null,
@@ -2587,7 +2517,7 @@ function pendingHardStorageRecipe() {
   });
   await test("download speed and retry information describe the current operation", async () => {
     const project={id:"bora",status:"running",stage:{id:"data_download"},progress:{done:100,total:1000,unit:"bytes",phase:"download",bytes_per_second:1048576},eta_seconds:90};
-    const b=browser({initialState:{projects:[project]}});await flush();assert.equal(b.elements.get("eta").textContent,"1 MiB/초");
+    const b=browser({initialState:{projects:[project]}});await flush();assert.match(b.elements.get("eta").textContent,/1 MiB\/초/);assert.match(b.elements.get("eta").textContent,/이 작업 예상 남은 시간/);
     project.progress={done:100,total:1000,unit:"bytes",phase:"retry",attempt:2,retry_limit:3};await b.tick();assert.match(b.elements.get("eta").textContent,/연결 재시도 2 \/ 3/);
   });
   await test("the evaluation RIR archive uses its purpose label without renaming source records", async () => {

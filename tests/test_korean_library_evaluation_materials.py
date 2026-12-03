@@ -148,6 +148,68 @@ def test_publisher_md5_bad_checksum_preserves_original_partial(tmp_path, monkeyp
     assert partial.read_bytes() == b"changed" and not (tmp_path / "fixture.zip").exists()
 
 
+def test_publisher_md5_reuses_verified_archive_copy_without_rewriting_receipts(tmp_path, monkeypatch):
+    payload = b"verified publisher archive"
+    asset = {"id": "fixture", "filename": "fixture.zip", "size_bytes": len(payload),
+             "checksum_algorithm": "md5", "md5": hashlib.md5(payload).hexdigest(),
+             "source_url": "https://example.org/original.zip"}
+    monkeypatch.setattr("korean_openwakeword.downloads.requests.get", lambda *a, **k: pytest.fail("Local copies should be verified"))
+    original_dir, copy_dir = tmp_path / "original", tmp_path / "copy"
+    original_dir.mkdir()
+    copy_dir.mkdir()
+    original = original_dir / asset["filename"]
+    copied = copy_dir / original.name
+    original.write_bytes(payload)
+    assert module._download_archive(asset, original_dir) == original
+    original_receipt = original.with_name(original.name + ".receipt.json")
+    copied_receipt = copied.with_name(copied.name + ".receipt.json")
+    original_receipt_bytes = original_receipt.read_bytes()
+    copied.write_bytes(payload)
+    copied_receipt.write_bytes(original_receipt_bytes)
+
+    assert module._download_archive(asset, copy_dir) == copied
+    assert original_receipt.read_bytes() == copied_receipt.read_bytes() == original_receipt_bytes
+
+    verified = read_json(copied_receipt)
+    for field, changed in {"path": "/other/name.zip", "bytes": len(payload) + 1, "publisher_md5": "0" * 32,
+                           "sha256": "0" * 64, "source_url": "https://example.org/different.zip"}.items():
+        write_json(copied_receipt, {**verified, field: changed})
+        changed_receipt_bytes = copied_receipt.read_bytes()
+        with pytest.raises(ValueError, match="receipt differs"):
+            module._download_archive(asset, copy_dir)
+        assert copied_receipt.read_bytes() == changed_receipt_bytes
+    copied_receipt.write_bytes(original_receipt_bytes)
+    copied.write_bytes(b"x" * len(payload))
+    with pytest.raises(ValueError, match="archive changed"):
+        module._download_archive(asset, copy_dir)
+    assert original_receipt.read_bytes() == copied_receipt.read_bytes() == original_receipt_bytes
+
+    from korean_openwakeword.material_policy import _asset_receipt
+
+    copied.write_bytes(payload)
+    lineage = {}
+    receipt = _asset_receipt(asset, copy_dir, lineage)
+    assert receipt["path"] == str(copied)
+    assert receipt["sha256"] == hashlib.sha256(payload).hexdigest()
+    local_receipt = copied.with_name(copied.name + ".reused.receipt.json")
+    assert lineage[str(copied_receipt)]["sha256"] == hashlib.sha256(original_receipt_bytes).hexdigest()
+    assert lineage[str(local_receipt)]["fields"]["original_receipt_sha256"] == lineage[str(copied_receipt)]["sha256"]
+    assert original_receipt.read_bytes() == copied_receipt.read_bytes() == original_receipt_bytes
+
+    local_record = read_json(local_receipt)
+    write_json(local_receipt, {**local_record, "original_receipt_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="local publisher receipt differs"):
+        _asset_receipt(asset, copy_dir, {})
+    with pytest.raises(ValueError, match="Existing local publisher archive receipt differs"):
+        module._download_archive(asset, copy_dir)
+
+    local_receipt.unlink()
+    recovered_lineage = {}
+    assert _asset_receipt(asset, copy_dir, recovered_lineage)["path"] == str(copied)
+    assert recovered_lineage == lineage
+    assert original_receipt.read_bytes() == copied_receipt.read_bytes() == original_receipt_bytes
+
+
 def test_common_zeroth_bootstraps_without_training_import_and_reserves_speakers(tmp_path, monkeypatch):
     from korean_openwakeword.project import create_project
     project = create_project(tmp_path / "word", "보라야", "bora")
@@ -420,6 +482,8 @@ def test_unified_pool_adds_only_genuine_same_catalog_context_and_keeps_legacy_se
     from korean_openwakeword.negative_streams import negative_scoring_budget
     project = create_project(tmp_path / "word", "보라야", "bora")
     _legacy_project(project)
+    second_project = create_project(tmp_path / "second", "보라야", "bora")
+    _legacy_project(second_project)
     # Small real WAVs exercise the exact two-second runtime exclusion without
     # downloading a corpus or claiming that these fixture files were heard.
     monkeypatch.setattr(module, "BUCKET_HOURS", {key: 3/3600 for key in module.BUCKET_HOURS})
@@ -437,7 +501,7 @@ def test_unified_pool_adds_only_genuine_same_catalog_context_and_keeps_legacy_se
                  "canonical_recording_id": "fixture:unused", "selection_duration_s": 30})
     monkeypatch.setattr(module, "evaluation_material_catalog", lambda: {"archives": [], "known_download_bytes": 0,
         "working_bytes": 0, "target_hours_by_bucket": module.BUCKET_HOURS, "limitations": ["fixture"]})
-    monkeypatch.setattr(module, "_known_train", lambda *a: [])
+    monkeypatch.setattr(module, "_known_train", lambda current, _: [{"fixture_project": str(current)}])
     monkeypatch.setattr(module, "_candidate_rows", lambda *a: rows)
     legacy = module.prepare_common_sources(project, tmp_path / "workspace")
     strict = module.prepare_common_sources(project, tmp_path / "workspace", strict_common_pool=True)
@@ -458,6 +522,12 @@ def test_unified_pool_adds_only_genuine_same_catalog_context_and_keeps_legacy_se
     assert coverage["initialization_margin_hours"] == pytest.approx(strict["initialization_margin_seconds"]/3600)
     again = module.prepare_common_sources(project, tmp_path / "workspace", strict_common_pool=True)
     assert again["resumed"] and again["source_rows"] == strict["source_rows"]
+    separate = module.prepare_common_sources(second_project, tmp_path / "workspace", strict_common_pool=True)
+    assert separate["request"] != strict["request"] and not separate["resumed"]
+    assert strict["normalized_audio_cache"] == {"prepared": 8, "reused": 0}
+    assert separate["normalized_audio_cache"] == {"prepared": 0, "reused": 8}
+    assert separate["source_rows"] == strict["source_rows"]
+    assert separate["duration_budget"] == strict["duration_budget"]
     with pytest.raises(ValueError, match="outside its pinned"):
         module.evaluation_material_coverage(strict["source_rows"] + [{"duration_s": 100000}], strict_common_pool=True)
 

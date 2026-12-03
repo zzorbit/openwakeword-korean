@@ -5,21 +5,32 @@ separate processes; the lock prevents overlapping environment changes here.
 """
 from contextlib import contextmanager
 from functools import wraps
+from importlib import import_module
 import os
 from pathlib import Path
-import sys
 import tempfile
 import threading
 
 _LOCK = threading.RLock()
 
 
+def _checked_cache_path(path):
+    target = path.resolve()
+    if any(part.lower() == ".codex" for part in target.parts):
+        raise ValueError("Wakeword bulk cache must not be stored inside .codex")
+    # A dangling Windows junction can exist as a directory entry while the
+    # directory it refers to is unreachable. Keep the entry for diagnosis.
+    if os.path.lexists(path) and not target.is_dir():
+        raise ValueError(f"Wakeword cache path is not a reachable directory: {path}")
+    return target
+
+
 def storage_paths(project_root):
     project_root = Path(project_root).resolve()
     selected = os.environ.get("KOWW_CACHE_ROOT")
-    cache = Path(selected).expanduser().resolve() if selected else project_root / "cache"
-    if any(part.lower() == ".codex" for part in cache.parts):
-        raise ValueError("Wakeword bulk cache must not be stored inside .codex")
+    cache = _checked_cache_path(Path(selected).expanduser()) if selected else project_root / "cache"
+    if not selected:
+        _checked_cache_path(cache)
     return {"root": cache, "hf_home": cache / "huggingface", "hf_hub": cache / "huggingface" / "hub",
         "hf_xet": cache / "huggingface" / "xet", "torch": cache / "torch",
         "temp": cache / "tmp", "pip": cache / "pip", "xdg": cache / "xdg",
@@ -37,13 +48,19 @@ def storage_environment(project_root):
         "TORCHINDUCTOR_CACHE_DIR": paths["torchinductor"], "TRITON_CACHE_DIR": paths["triton"],
         "CUDA_CACHE_PATH": paths["cuda"], "TORCH_EXTENSIONS_DIR": paths["torch_extensions"], "NUMBA_CACHE_DIR": paths["numba"]}
     with _LOCK:
+        # Check every configured directory before creating any descendants.
+        for directory in paths.values():
+            _checked_cache_path(directory)
         for directory in paths.values():
             directory.mkdir(parents=True, exist_ok=True)
         previous = {key: os.environ.get(key) for key in environment}
         previous_temp = tempfile.tempdir
-        # HF constants may already have been imported by a caller. Preserve
-        # and scope them too, so xet chunk caching cannot use an old C path.
-        hf_constants = sys.modules.get("huggingface_hub.constants")
+        # Hugging Face snapshots these paths at import. Load its optional
+        # constants before switching the environment, even on first use.
+        try:
+            hf_constants = import_module("huggingface_hub.constants")
+        except ImportError:
+            hf_constants = None
         previous_hf = {key: getattr(hf_constants, key) for key in environment
                        if hf_constants is not None and hasattr(hf_constants, key)}
         try:
@@ -86,6 +103,7 @@ complete pinned local snapshot keeps all sub-loaders out of the user cache.
         raise ValueError("Remote TTS model needs a pinned revision")
     from huggingface_hub import snapshot_download
     cache = storage_paths(project_root)["hf_hub"]
+    _checked_cache_path(cache)
     _prepare_hub_cache(model_path, cache)
     return snapshot_download(repo_id=model_path, revision=revision,
         cache_dir=str(cache))
@@ -102,10 +120,3 @@ def _prepare_hub_cache(repo_id, cache):
     from huggingface_hub.file_download import are_symlinks_supported, repo_folder_name
     with _LOCK:
         are_symlinks_supported(str(Path(cache) / repo_folder_name(repo_id=repo_id, repo_type="model")))
-
-
-def describe_storage(project):
-    root = Path(project).resolve().parent
-    return {"project_root": str(root), "paths": {k: str(v) for k, v in storage_paths(root).items()},
-        "override": os.environ.get("KOWW_CACHE_ROOT"),
-        "scope": "Project defaults; optional explicit shared cache. Windows/Codex global settings unchanged."}

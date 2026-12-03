@@ -5,6 +5,8 @@ Runtime qualification clips are never added to training or counted as listening.
 """
 from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -23,12 +25,50 @@ _BATCH_GRAPH_BACKEND = "exact_shape_predictor_and_talker_cuda_graph_batch4"
 _EAGER_BATCH_BACKEND = "eager_cuda_same_voice_batch4"
 MIXED_VOICE_BATCH_SIZE = _CLONE_BATCH_SIZE
 _MIXED_VOICE_BATCH_BACKEND = "eager_cuda_mixed_voice_batch4"
+_MIXED_PREDICTOR_BACKEND = "padded_talker_exact_predictor_cuda_graph_batch4"
 _PROMPT_CACHE_LIMIT = 544  # Covers a complete Studio Train and Validation voice bank.
 _MIN_WARM_GAIN = .05
+# A four-row graph capture reserved 800 MiB above the eager batch in testing.
+# Keep extra space for graph captures and the eager decoder across prompts.
+_BATCH_GRAPH_CAPTURE_HEADROOM = 1024**3
+_EXECUTION_REPORTS = ContextVar("studio_tts_execution_reports", default=None)
+
+
+@contextmanager
+def capture_tts_execution():
+    """Keep each runtime's last saved report local to one calling job."""
+    reports = {}
+    token = _EXECUTION_REPORTS.set(reports)
+    try:
+        yield reports
+    finally:
+        _EXECUTION_REPORTS.reset(token)
+
+
+def _cuda_memory_headroom(cuda, device):
+    free, total = cuda.mem_get_info(device)
+    budgets = {"available_vram": free}
+    get_fraction = getattr(cuda, "get_per_process_memory_fraction", None)
+    if get_fraction is not None:
+        allocator_limit = int(total * get_fraction(device))
+        budgets["pytorch_allocator"] = max(0, allocator_limit - cuda.memory_reserved(device))
+    return budgets
+
+
+def _batch_graph_capture_budget(cuda, device):
+    budgets = _cuda_memory_headroom(cuda, device)
+    limiting = min(budgets, key=budgets.__getitem__)
+    return {"limits_bytes": budgets, "available_bytes": budgets[limiting], "limiting_factor": limiting,
+            "required_headroom_bytes": _BATCH_GRAPH_CAPTURE_HEADROOM}
 
 
 def _graph_capacity_exceeded(error):
     return isinstance(error, ValueError) and str(error) == "Graph capacity exceeded"
+
+
+def _cuda_out_of_memory(cuda, error):
+    return isinstance(error, cuda.OutOfMemoryError) or (
+        isinstance(error, RuntimeError) and str(error).startswith(("CUDA error: out of memory", "CUDA out of memory")))
 
 
 @contextmanager
@@ -135,15 +175,17 @@ class CloneRuntime:
         self.disabled = backend == "eager" or expected_reuses == 1
         self._cuda_graph_capable = False
         self._batch_disabled = backend == "eager"
-        self._batch_graphs = {}
-        self._disabled_batch_sizes = set()
+        self._batch_graph = None
         self._batch_checked = {}
         self._batch_rejected = {}
         self._mixed_voice_batch_capable = False
         self._mixed_voice_batch_disabled = False
         self._mixed_voice_pair_disabled = False
-        self._mixed_voice_wide_disabled = False
+        self._mixed_predictor_graph = None
+        self._mixed_predictor_qualified = False
+        self._mixed_predictor_disabled = backend == "eager"
         self._eager_same_voice_disabled = False
+        self._execution_report_key = object()
         self.report = {"requested_backend": backend, "created_at": now(), "qualifications": [],
                        "actual_backend": "eager", "expected_utterances_per_prompt": expected_reuses,
                        "minimum_warm_speedup_fraction": _MIN_WARM_GAIN,
@@ -181,6 +223,9 @@ class CloneRuntime:
 
     def _save(self):
         write_json(self.root / "runtime" / "tts_execution.json", self.report)
+        reports = _EXECUTION_REPORTS.get()
+        if reports is not None:
+            reports[self._execution_report_key] = deepcopy(self.report)
 
     def create_voice_clone_prompt(self, **kwargs):
         self._load()
@@ -264,6 +309,36 @@ class CloneRuntime:
         self.disabled = True
         self.report["actual_backend"] = "eager"
 
+    def _release_cuda_graphs(self, cuda, reason, budget=None):
+        # Batch methods are uninstalled before this call. Drop both graph pools
+        # before evicting allocator cache so an eager decoder can use the space.
+        self._batch_graph = None
+        self._batch_checked.clear()
+        self._batch_disabled = True
+        self._mixed_predictor_graph = None
+        self._mixed_predictor_qualified = False
+        self._mixed_predictor_disabled = True
+        self._disable_graph()
+        with cuda.device(self.cuda_device):
+            cuda.empty_cache()
+        self.report["cuda_graph_memory_fallback"] = {"at": now(), "reason": reason}
+        if budget is not None:
+            self.report["cuda_graph_memory_fallback"]["capture_budget"] = budget
+        self._save()
+
+    def _batch_graph_has_headroom(self, cuda, report):
+        budget = _batch_graph_capture_budget(cuda, self.cuda_device)
+        report["capture_budget"] = budget
+        if budget["available_bytes"] >= budget["required_headroom_bytes"]:
+            return True
+        if self._batch_graph is not None or self.predictor is not None or self._mixed_predictor_graph is not None:
+            reason = "Insufficient CUDA memory headroom with retained synthesis graphs"
+            self._release_cuda_graphs(cuda, reason, budget)
+        else:
+            reason = "Insufficient CUDA memory headroom for the first batch graph capture"
+        report["reason"] = reason
+        return False
+
     def _short_clone_limit(self, configured_limit, text, retry):
         from .tts import _short_clone_token_limit
         key = configured_limit, text, retry
@@ -281,8 +356,8 @@ class CloneRuntime:
         return wavs, rate, limit
 
     @contextmanager
-    def _use_batch_graph(self, batch_size):
-        """Temporarily install the graph for the requested Qwen batch shape."""
+    def _use_batch_graph(self, *, predictor_only=False):
+        """Temporarily install the four-row graph around Qwen's batch call."""
         import torch
         from .tts_cuda_graph import enable_exact_talker_graph, enable_predictor_graph
 
@@ -290,16 +365,28 @@ class CloneRuntime:
         predictor, inner = talker.code_predictor, talker.model
         previous = predictor.generate, inner.forward
         try:
-            if batch_size not in self._batch_graphs:
+            if predictor_only:
+                # Mixed reference codes use Qwen's padded talker. Only its
+                # predictor sees a fixed two-token by four-row input shape.
+                if self.predictor is not None:
+                    predictor.generate = self.predictor["original_generate"]
+                    inner.forward = self.talker["original_forward"]
+                if self._mixed_predictor_graph is None:
+                    with torch.random.fork_rng(devices=[self.cuda_device]):
+                        enable_predictor_graph(self.model, exact_shapes=True, batch_size=_CLONE_BATCH_SIZE)
+                    self._mixed_predictor_graph = predictor.generate
+                else:
+                    predictor.generate = self._mixed_predictor_graph
+            elif self._batch_graph is None:
                 if self.predictor is not None:
                     predictor.generate = self.predictor["original_generate"]
                     inner.forward = self.talker["original_forward"]
                 with torch.random.fork_rng(devices=[self.cuda_device]):
-                    enable_predictor_graph(self.model, exact_shapes=True, batch_size=batch_size)
-                    graph = enable_exact_talker_graph(self.model, batch_size=batch_size)
-                self._batch_graphs[batch_size] = predictor.generate, inner.forward, graph["graphs"]
+                    enable_predictor_graph(self.model, exact_shapes=True, batch_size=_CLONE_BATCH_SIZE)
+                    graph = enable_exact_talker_graph(self.model, batch_size=_CLONE_BATCH_SIZE)
+                self._batch_graph = predictor.generate, inner.forward, graph["graphs"]
             else:
-                predictor.generate, inner.forward = self._batch_graphs[batch_size][:2]
+                predictor.generate, inner.forward = self._batch_graph[:2]
             yield
         finally:
             predictor.generate, inner.forward = previous
@@ -310,7 +397,7 @@ class CloneRuntime:
         batch_size = len(kwargs["text"])
         with _capture_batch_termination(self.model, limit, batch_size) as endings:
             if accelerated:
-                with torch.inference_mode(), self._use_batch_graph(batch_size):
+                with torch.inference_mode(), self._use_batch_graph(predictor_only=accelerated == _MIXED_PREDICTOR_BACKEND):
                     wavs, rate = self.model.generate_voice_clone(**kwargs)
             else:
                 wavs, rate = self._eager(kwargs)
@@ -318,7 +405,7 @@ class CloneRuntime:
             raise ValueError("Batch generation returned an unexpected number of audio clips")
         return wavs, rate, endings
 
-    def _qualify_batch(self, kwargs, limit, expected_reuses, report, eager_reference):
+    def _qualify_batch(self, kwargs, limit, expected_reuses, report, eager_reference, *, predictor_only=False):
         import torch
 
         device = self.cuda_device
@@ -338,10 +425,17 @@ class CloneRuntime:
             eager_reference.append(expected)
         expected_cpu, expected_cuda = torch.get_rng_state(), torch.cuda.get_rng_state(device)
         report["eager_seconds"] = eager_seconds
-        batch_size = len(kwargs["text"])
-        prior_graph = self._batch_graphs.get(batch_size)
-        buckets = len(prior_graph[2]) if prior_graph is not None else None
-        actual, cold_seconds = measure(True)
+        if not self._batch_graph_has_headroom(torch.cuda, report):
+            return None
+        accelerated = _MIXED_PREDICTOR_BACKEND if predictor_only else True
+
+        def bucket_count():
+            if predictor_only:
+                return 1 if self._mixed_predictor_graph is not None else None
+            return len(self._batch_graph[2]) if self._batch_graph is not None else None
+
+        buckets = bucket_count()
+        actual, cold_seconds = measure(accelerated)
 
         def parity(result):
             return (_same_batch_audio(expected, result, limit)
@@ -351,10 +445,10 @@ class CloneRuntime:
         report.update(graph_cold_seconds=cold_seconds, cold_parity=parity(actual))
         if not report["cold_parity"]:
             raise ValueError("Eager/cold batch graph PCM, QC, termination or RNG differs")
-        reused_buckets = buckets == len(self._batch_graphs[batch_size][2])
+        reused_buckets = buckets == bucket_count()
         warm_seconds = cold_seconds
         if not reused_buckets:
-            warm, warm_seconds = measure(True)
+            warm, warm_seconds = measure(accelerated)
             if not parity(warm):
                 report["warm_parity"] = False
                 raise ValueError("Eager/warm batch graph PCM, QC, termination or RNG differs")
@@ -369,22 +463,61 @@ class CloneRuntime:
             return None
         return actual
 
-    def generate_short_clone_wide_batch(self, **kwargs):
-        from .tts import PRODUCTION_BATCH_SIZE
+    def _run_mixed_voice_batch(self, torch, kwargs, limit, batch_seed, expected_batches):
+        device = self.cuda_device
+        with torch.cuda.device(device), torch.random.fork_rng(devices=[device]):
+            torch.default_generator.manual_seed(batch_seed)
+            torch.cuda.manual_seed(batch_seed)
+            enabled = (len(kwargs["text"]) == MIXED_VOICE_BATCH_SIZE and self._cuda_graph_capable
+                       and not self._mixed_predictor_disabled)
+            if not enabled or not (self._mixed_predictor_qualified or (expected_batches or 0) >= 3):
+                if self._mixed_predictor_graph is not None:
+                    self._batch_graph_has_headroom(torch.cuda, {})
+                return self._run_batch(kwargs, limit, accelerated=False), False
+            report = {"at": now(), "backend": _MIXED_PREDICTOR_BACKEND, "batch_size": MIXED_VOICE_BATCH_SIZE,
+                      "expected_batches": expected_batches, "accepted": False}
+            eager_reference = []
+            memory_error = False
+            try:
+                if not self._mixed_predictor_qualified:
+                    emit("tts_qualification", "코드 예측기 CUDA 가속 확인", eta_eligible=False)
+                    result = self._qualify_batch(kwargs, limit, expected_batches, report, eager_reference,
+                                                 predictor_only=True)
+                elif self._batch_graph_has_headroom(torch.cuda, report):
+                    result = self._run_batch(kwargs, limit, accelerated=_MIXED_PREDICTOR_BACKEND)
+                else:
+                    result = None
+            except (ValueError, RuntimeError, TypeError, AttributeError) as error:
+                report["reason"] = str(error)
+                memory_error = _cuda_out_of_memory(torch.cuda, error)
+                result = None
+            if result is not None:
+                if not self._mixed_predictor_qualified:
+                    self._mixed_predictor_qualified = report["accepted"] = True
+                    self.report.setdefault("mixed_predictor_qualifications", []).append(report)
+                return result, True
+            if not eager_reference:
+                # A failed replay can consume RNG before its failure is seen.
+                # Restore the batch seed before the native CUDA talker retries.
+                torch.default_generator.manual_seed(batch_seed)
+                torch.cuda.manual_seed(batch_seed)
+            self._mixed_predictor_graph = None
+            self._mixed_predictor_qualified = False
+            self._mixed_predictor_disabled = True
+            if memory_error:
+                self._release_cuda_graphs(torch.cuda, report["reason"], report.get("capture_budget"))
+            self.report.setdefault("mixed_predictor_qualifications", []).append(report)
+            self._save()
+            return (eager_reference[0] if eager_reference else self._run_batch(kwargs, limit, accelerated=False)), False
 
-        return self.generate_short_clone_batch(batch_size=PRODUCTION_BATCH_SIZE, **kwargs)
-
-    def generate_short_clone_batch(self, *, batch_seed, expected_reuses=None, retry=False, allow_eager=False,
-                                   batch_size=_CLONE_BATCH_SIZE, **kwargs):
-        """Synthesize one prompt, returning EOS evidence for every clip."""
+    def generate_short_clone_batch(self, *, batch_seed, expected_reuses=None, retry=False, allow_eager=False, **kwargs):
+        """Synthesize four clips for one prompt, returning each clip's EOS evidence."""
         if type(batch_seed) is not int or not 0 <= batch_seed < 2**32:
             raise ValueError("A batch seed must be a 32-bit unsigned integer")
         self._load()
         prompt = kwargs.get("voice_clone_prompt")
         text, language = kwargs.get("text"), kwargs.get("language")
-        wide = batch_size != _CLONE_BATCH_SIZE
-        graph = (not self._batch_disabled and batch_size not in self._disabled_batch_sizes
-                 and self._cuda_graph_capable)
+        graph = not self._batch_disabled and self._cuda_graph_capable
         eager = allow_eager and self._mixed_voice_batch_capable and not self._eager_same_voice_disabled
         if ((not graph and not eager) or not isinstance(prompt, list) or len(prompt) != 1
                 or not isinstance(text, str) or not isinstance(language, str)):
@@ -395,16 +528,13 @@ class CloneRuntime:
         limit = _short_clone_token_limit(self.model, kwargs.get("max_new_tokens"), text=text, retry=retry)
         if not limit:
             return None
-        kwargs.update(max_new_tokens=limit, text=[text] * batch_size)
+        kwargs.update(max_new_tokens=limit, text=[text] * _CLONE_BATCH_SIZE)
         key = (id(prompt), identity({name: value for name, value in kwargs.items() if name != "voice_clone_prompt"}))
         graph = graph and key not in self._batch_rejected
         if not graph and not eager:
             return None
         qualified = key in self._batch_checked
-        if wide and not qualified and expected_reuses == 1:
-            return None
-        graph_backend = (f"{_GRAPH_BACKEND}_batch{batch_size}" if wide else _BATCH_GRAPH_BACKEND)
-        report = {"at": now(), "batch_size": batch_size, "accepted": False,
+        report = {"at": now(), "batch_size": _CLONE_BATCH_SIZE, "accepted": False,
                   "expected_batches_per_prompt": expected_reuses, "requalified_replay": qualified}
         device = self.cuda_device
 
@@ -417,28 +547,29 @@ class CloneRuntime:
         result = None
         eager_reference = [] if eager else None
         if graph and (not eager or qualified or expected_reuses != 1):
-            oom = False
+            memory_error = None
             try:
-                if not qualified:
-                    emit("tts_qualification", f"{batch_size}개 동시 합성의 CUDA 가속 확인", eta_eligible=False)
-                result = run_seeded(lambda: self._run_batch(kwargs, limit, accelerated=True) if qualified
-                                    else self._qualify_batch(kwargs, limit, expected_reuses, report, eager_reference))
+                if self._batch_graph is None or self._batch_graph_has_headroom(torch.cuda, report):
+                    if not qualified:
+                        emit("tts_qualification", "4개 동시 합성의 CUDA 가속 확인", eta_eligible=False)
+                    result = run_seeded(lambda: self._run_batch(kwargs, limit, accelerated=True) if qualified
+                                        else self._qualify_batch(kwargs, limit, expected_reuses, report, eager_reference))
             except (ValueError, RuntimeError, TypeError, AttributeError) as error:
                 report["reason"] = str(error)
-                oom = isinstance(error, torch.cuda.OutOfMemoryError)
-                if oom or batch_size not in self._batch_graphs:
-                    self._batch_graphs.pop(batch_size, None)
-                    self._disabled_batch_sizes.add(batch_size)
-            if oom:
-                with torch.cuda.device(device):
-                    torch.cuda.empty_cache()
+                if _cuda_out_of_memory(torch.cuda, error):
+                    memory_error = str(error)
+                elif self._batch_graph is None:
+                    self._batch_disabled = True
+            if memory_error is not None:
+                # The traceback can retain capture tensors until the handler exits.
+                self._release_cuda_graphs(torch.cuda, memory_error, report.get("capture_budget"))
             if result is None:
                 self._batch_checked.pop(key, None)
                 self._batch_rejected[key] = prompt
             elif not qualified:
                 self._batch_checked[key] = prompt
-                report.update(accepted=True, backend=graph_backend)
-                self.report["batch_backend"] = graph_backend
+                report.update(accepted=True, backend=_BATCH_GRAPH_BACKEND)
+                self.report["batch_backend"] = _BATCH_GRAPH_BACKEND
             if not qualified or result is None:
                 self.report.setdefault("batch_qualifications", []).append(report)
                 self._save()
@@ -450,10 +581,22 @@ class CloneRuntime:
             except (ValueError, RuntimeError, TypeError, AttributeError) as error:
                 self._eager_same_voice_disabled = True
                 self.report["same_voice_eager_batch_fallback"] = str(error)
-                oom = isinstance(error, torch.cuda.OutOfMemoryError)
+                oom = _cuda_out_of_memory(torch.cuda, error)
             if oom:
-                with torch.cuda.device(device):
-                    torch.cuda.empty_cache()
+                if self._batch_graph is not None or self.predictor is not None or self._mixed_predictor_graph is not None:
+                    self._release_cuda_graphs(torch.cuda, self.report["same_voice_eager_batch_fallback"])
+                    # Try the same four seeded outputs with the graph pools gone.
+                    try:
+                        result = run_seeded(lambda: self._run_batch(kwargs, limit, accelerated=False))
+                    except (ValueError, RuntimeError, TypeError, AttributeError) as error:
+                        self.report["same_voice_eager_batch_fallback"] = str(error)
+                        oom = _cuda_out_of_memory(torch.cuda, error)
+                    else:
+                        self._eager_same_voice_disabled = False
+                        oom = False
+                if oom:
+                    with torch.cuda.device(device):
+                        torch.cuda.empty_cache()
             if result is None or self.report.get("same_voice_eager_batch_backend") != _EAGER_BATCH_BACKEND:
                 if result is not None:
                     self.report["same_voice_eager_batch_backend"] = _EAGER_BATCH_BACKEND
@@ -473,29 +616,20 @@ class CloneRuntime:
         self._load()
         return self._mixed_voice_batch_capable and not self._mixed_voice_pair_disabled
 
-    def generate_short_clone_wide_mixed_voice_batch(self, **kwargs):
-        from .tts import PREFLIGHT_BATCH_SIZE
-
-        self._load()
-        if not self._mixed_voice_batch_capable or self._mixed_voice_wide_disabled:
-            return None
-        return self.generate_short_clone_mixed_voice_batch(wide_size=PREFLIGHT_BATCH_SIZE, **kwargs)
-
-    def generate_short_clone_mixed_voice_batch(self, *, batch_seed, voice_clone_prompts, wide_size=None, **kwargs):
+    def generate_short_clone_mixed_voice_batch(self, *, batch_seed, voice_clone_prompts, expected_batches=None, **kwargs):
         """Generate one copy of the same phrase for each prompt, in slot order."""
         if type(batch_seed) is not int or not 0 <= batch_seed < 2**32:
             raise ValueError("A batch seed must be a 32-bit unsigned integer")
         text, language = kwargs.get("text"), kwargs.get("language")
         if (not isinstance(text, str) or not isinstance(language, str)
                 or not isinstance(voice_clone_prompts, (list, tuple))
-                or len(voice_clone_prompts) not in (2, MIXED_VOICE_BATCH_SIZE, wide_size)
+                or len(voice_clone_prompts) not in (2, MIXED_VOICE_BATCH_SIZE)
                 or any(not isinstance(prompt, list) or len(prompt) != 1 for prompt in voice_clone_prompts)):
             return None
         prompts = [prompt[0] for prompt in voice_clone_prompts]
         size = len(prompts)
         available = self.mixed_voice_pair_available if size == 2 else self.mixed_voice_batch_available
-        wide = size == wide_size
-        if len({id(prompt) for prompt in prompts}) != size or (not wide and not available()):
+        if len({id(prompt) for prompt in prompts}) != size or not available():
             return None
         limit = self._short_clone_limit(kwargs.get("max_new_tokens"), text, False)
         if limit is None:
@@ -506,22 +640,18 @@ class CloneRuntime:
         kwargs.update(text=[text] * size, voice_clone_prompt=prompts, max_new_tokens=limit)
         device = self.cuda_device
         try:
-            with torch.cuda.device(device), torch.random.fork_rng(devices=[device]):
-                torch.default_generator.manual_seed(batch_seed)
-                torch.cuda.manual_seed(batch_seed)
-                wavs, rate, endings = self._run_batch(kwargs, limit, accelerated=False)
+            (wavs, rate, endings), predictor_graph = self._run_mixed_voice_batch(
+                torch, kwargs, limit, batch_seed, expected_batches)
         except (ValueError, RuntimeError, TypeError, AttributeError) as error:
-            oom = isinstance(error, torch.cuda.OutOfMemoryError)
-            if wide:
-                self._mixed_voice_wide_disabled = True
-            else:
-                if size == MIXED_VOICE_BATCH_SIZE:
-                    self._mixed_voice_batch_disabled = True
-                if size == 2 or not oom:
-                    self._mixed_voice_pair_disabled = True
+            oom = _cuda_out_of_memory(torch.cuda, error)
+            if size == MIXED_VOICE_BATCH_SIZE:
+                self._mixed_voice_batch_disabled = True
+            if size == 2 or not oom:
+                self._mixed_voice_pair_disabled = True
             self.report["mixed_voice_batch_fallback"] = str(error)
         else:
-            backend = _MIXED_VOICE_BATCH_BACKEND if size == MIXED_VOICE_BATCH_SIZE else f"eager_cuda_mixed_voice_batch{size}"
+            backend = (_MIXED_PREDICTOR_BACKEND if predictor_graph else _MIXED_VOICE_BATCH_BACKEND
+                       if size == MIXED_VOICE_BATCH_SIZE else "eager_cuda_mixed_voice_batch2")
             if self.report.get("mixed_voice_batch_backend") != backend:
                 self.report["mixed_voice_batch_backend"] = backend
                 self._save()
@@ -565,6 +695,8 @@ class CloneRuntime:
 
         if expected_reuses is None:
             expected_reuses = self.expected_reuses
+        if self._batch_graph is not None:
+            self._batch_graph_has_headroom(torch.cuda, {})
         if self.disabled:
             emit("tts_generation", "호출어 음성 생성", eta_eligible=True)
             return observed(self._eager, kwargs)

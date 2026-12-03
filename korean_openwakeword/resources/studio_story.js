@@ -18,7 +18,7 @@
   }
   const definitions = [
     ["entry", "호출어 입력", "‘보라야’와 같은 한국어 호출어를 입력해 주세요."],
-    ["tools", "학습 도구 준비", "NVIDIA GPU(CUDA 12.8)에서 음성 생성·모델 학습·성능 평가를 실행할 도구를 준비합니다."],
+    ["tools", "학습 도구 준비", "NVIDIA GPU에서 음성 생성, 모델 학습, 성능 평가를 실행할 도구를 준비합니다."],
     ["scale", "학습 규모 선택", "사용 목적과 환경에 맞는 학습 규모를 선택하세요."],
     ["materials", "준비 자료", "학습과 평가에 사용할 자료의 종류와 용량을 확인하세요."],
     ["downloads", "자료 다운로드", "학습과 평가에 필요한 자료를 내려받고 검사합니다."],
@@ -170,7 +170,6 @@
     const noise = reuse ? "비호출 자료 재사용" : `AudioSet 일부 + FMA ${officialMusicScale}`;
     return [shortDescriptions[preset], korean, noise].filter(Boolean).join(" · ");
   }
-  const materialPurposeLabels = { training: "학습용 자료", evaluation: "성능 평가용 자료" };
   const gpuBackend = "cu128";
   const toolDeviceNames = { cpu: "CPU", [gpuBackend]: "NVIDIA GPU" };
   const count = value => Number.isFinite(value) ? value.toLocaleString("ko-KR") : "—";
@@ -263,9 +262,12 @@
     const savedWord = node("input"); savedWord.id = "story-saved-wakeword";
     savedWord.type = "text"; savedWord.readOnly = true;
     savedWord.setAttribute("aria-label", "호출어"); savedEntry.append(savedWord);
+    const gpuInfo = node("div", undefined, "story-tool-options");
+    gpuInfo.id = "story-gpu-info";
+    const gpuCard = node("div", undefined, "dependency-option story-choice-card");
+    gpuCard.append(node("strong", "NVIDIA GPU"), node("span", "CUDA 12.8"));
+    gpuInfo.append(gpuCard);
     const scale = node("div", undefined, "story-scale"); scale.append($("presets"));
-    const callDurationSetting = $("call-duration-setting");
-    if (callDurationSetting) scale.append(callDurationSetting);
     const savedScale = node("div", undefined, "story-scale story-saved-scale");
     const savedPresets = node("div", undefined, "preset-grid"); savedPresets.id = "story-saved-presets";
     savedPresets.setAttribute("role", "group"); savedPresets.setAttribute("aria-label", "저장된 학습 규모"); savedScale.append(savedPresets);
@@ -276,7 +278,6 @@
       savedPresets.append(card);
     }
     const materials = node("div", undefined, "story-materials");
-    const materialsTabs = node("div", undefined, "story-material-tabs"); materialsTabs.setAttribute("role", "tablist"); materialsTabs.setAttribute("aria-label", "자료 구분");
     const materialColumns = node("div", undefined, "story-material-columns"); materialColumns.setAttribute("role", "group");
     materialColumns.setAttribute("aria-label", "준비 자료 목록");
     const toolMaterials = node("section", undefined, "story-tool-materials"); toolMaterials.id = "story-tool-materials"; toolMaterials.hidden = true;
@@ -285,7 +286,7 @@
     const locationFeedback = node("p"); locationFeedback.setAttribute("role", "status");
     const locationRetry = button("다시 확인", "story-secondary", () => bridge.retryLocation()); locationRetry.hidden = true;
     locationStatus.append(locationFeedback, locationRetry);
-    materials.append(materialsTabs, materialColumns, toolMaterials, locationStatus);
+    materials.append(materialColumns, toolMaterials, locationStatus);
     const live = node("div", undefined, "story-live");
     const statusCard = document.querySelector(".current-card");
     const liveSummary = node("div", undefined, "story-live-summary");
@@ -383,7 +384,7 @@
     live.append(migrationNote, voiceCounts, liveSummary, downloadActivity, downloads, review, input, results, historic, evaluationPlan, listenActions);
     // Core forms and event bindings retain their IDs when moved into chapters.
     // Inactive controls stay connected so their drafts survive navigation.
-    content.append(entry, savedEntry, scale, savedScale, materials, live, voiceListening);
+    content.append(entry, savedEntry, gpuInfo, scale, savedScale, materials, live, voiceListening);
     const footer = node("div", undefined, "story-actions");
     const back = button("이전", "story-button", () => {
       const project = bridge.state().project;
@@ -427,7 +428,7 @@
     let hardConnectionIntent = null;
     const connectingHard = project => current === "hard-review" && stageId(project) === "hard_connect"
       && running(project?.status) && !project.review && !project.input;
-    let materialTab = "training", materialKey = "", materialData = null, listening = null;
+    let materialKey = "", materialData = null, listening = null;
     let historyPage = 0, historyKey = "", historyReviewItems = [], historyReviewIndex = 0;
     let historyReviewPage = 0, historyReviewListKey = "", historyReviewQueueKey = "", historyReviewRows = [];
     let historyPlaybackWanted = false, historyPlaybackVersion = 0;
@@ -843,17 +844,6 @@
     index.addEventListener("pointerleave", () => { hoveredIndex = null; updateIndexDistances(); });
     window.addEventListener("blur", clearIndexMagnification);
     document.addEventListener?.("visibilitychange", () => { if (document.hidden) clearIndexMagnification(); });
-    for (const [id, label] of [["training", "학습용"], ["evaluation", "공통 평가용"]]) {
-      const tab = button(label, "story-material-tab", () => { materialTab = id; renderMaterials(); });
-      tab.addEventListener("keydown", event => {
-        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-        event.preventDefault();
-        materialTab = event.key === "Home" ? "training" : event.key === "End" ? "evaluation" : materialTab === "training" ? "evaluation" : "training";
-        renderMaterials();
-        [...materialsTabs.children].find(button => button.dataset.group === materialTab)?.focus();
-      });
-      tab.dataset.group = id; tab.setAttribute("role", "tab"); materialsTabs.append(tab);
-    }
     function makeDialog(title) {
       const dialog = node("dialog", undefined, "story-dialog");
       const top = node("div", undefined, "story-dialog-heading"), titleNode = node("h2", title);
@@ -1287,7 +1277,7 @@
       return project?.status === "waiting_input" && stageStep(project) === "tools"
         && project.input?.kind === "dependency_setup" && typeof bridge.input === "function";
     }
-    function startWithGpu(action, project) {
+    function startWithSelectedCompute(action, project) {
       const stage = stageId(project), payload = {};
       const checkpoint = navigationCheckpoint(project);
       if (action === "start" && checkpoint?.state === "awaiting_start" && checkpoint.step !== "downloads")
@@ -1343,7 +1333,7 @@
         const before = bridge.state();
         if (before.project?.id !== project.id || !releaseStep(before.project))
           throw Error("다음 단계가 시작되지 않았습니다. 상태를 확인한 뒤 다시 진행하세요.");
-        if (await startWithGpu("resume", before.project) === false)
+        if (await startWithSelectedCompute("resume", before.project) === false)
           throw Error("다음 단계가 시작되지 않았습니다. 상태를 확인한 뒤 다시 진행하세요.");
         if (!activeTransition(session)) return;
         const responseReady = next => failed(next) || advanced(next);
@@ -1450,7 +1440,7 @@
       hardConnectionIntent = null;
       if (action === "load_hard_review") { revealHardReview(true); return; }
       if (action === "load_review") { revealRepairReview(state.project, true); return; }
-      if (["start", "resume"].includes(action)) await startWithGpu(action, state.project);
+      if (["start", "resume"].includes(action)) await startWithSelectedCompute(action, state.project);
       else await bridge.action(action);
     }
     async function advance() {
@@ -1602,10 +1592,9 @@
     }
     function renderMaterials() {
       if (!materialData) return;
-      const small = matchMedia("(max-width:760px)").matches;
       const sections = [];
-      for (const [key, label] of Object.entries(materialPurposeLabels)) {
-        const section = node("section", undefined, "story-material-section"); section.hidden = small && key !== materialTab;
+      for (const [key, label] of [["training", "학습용 자료"], ["evaluation", "성능 평가용 자료"]]) {
+        const section = node("section", undefined, "story-material-section");
         const head = node("div", undefined, "story-material-heading");
         const total = materialData.downloadTotals?.[key];
         const totalLabel = node("span", total?.label || "용량 미정", "story-material-total");
@@ -1614,13 +1603,11 @@
         head.append(node("h2", label), totalLabel);
         const list = node("dl", undefined, "story-material-list"), rows = materialData[key] || [];
         for (const item of rows) {
-          const isNoise = item.id === "noise";
-          const reusedNoise = key === "evaluation" && isNoise && item.downloadBytes === 0;
-          const row = node("div", undefined, isNoise ? "story-material-row story-material-noise" : "story-material-row"), amount = node("dd");
+          const reusedNoise = key === "evaluation" && item.id === "noise" && item.downloadBytes === 0;
+          const row = node("div", undefined, reusedNoise ? "story-material-row story-material-reused-noise" : "story-material-row"), amount = node("dd");
           const names = [...new Set((item.sources || []).map(source => (source.name === "RIRS_NOISES" ? "OpenSLR RIR" : source.name) + (source.downloadReuse === "학습용 자료와 공유" ? "(공유)" : "")))];
-          const sourceLabel = names.join(" · ").replace(/AudioSet (?=\(\d+\))/g, "AudioSet\u00a0") || item.description;
           const title = node("dt");
-          title.append(node("span", item.name, "story-material-name"), node("span", sourceLabel, "story-material-source"));
+          title.append(node("span", item.name, "story-material-name"), node("span", names.join(" · ") || item.description, "story-material-source"));
           row.append(title);
           const capacity = node("span", reusedNoise ? "재사용" : item.downloadLabel || "다운로드 용량 미확정", "story-material-capacity");
           capacity.title = (item.sources || []).map(source => `${source.name}: ${source.downloadReuse || (Number.isFinite(source.downloadBytes) ? `${source.downloadEstimated ? "약 " : ""}${bridge.formatBytes(source.downloadBytes)}` : "용량 미확정")}`).join("\n");
@@ -1629,7 +1616,6 @@
         section.append(head, list); sections.push(section);
       }
       materialColumns.replaceChildren(...sections);
-      for (const tab of materialsTabs.children) { tab.setAttribute("aria-selected", String(tab.dataset.group === materialTab)); tab.tabIndex = tab.dataset.group === materialTab ? 0 : -1; }
     }
     function chapterWorkActive(project, historical) {
       if (current === "voices" && separateReferencePreparation(project)) return !historical && referencePreparationNeeded(project)
@@ -1673,8 +1659,7 @@
       const progressCounts = progress && !/단계/.test(progress.unit || "") ? progress : null;
       const done = (qualityHold ? project.input.accepted_count : null) ?? progressCounts?.done ?? progressCounts?.completed ?? progressCounts?.current;
       const total = (qualityHold ? project.input.target_count : null) ?? progressCounts?.total;
-      const activity = !active ? "" : progress?.rate_phase === "call_synthesis" ? "생성 중" : generationActivity(progress);
-      const detail = [synthesisPlan(project, total), activity].filter(Boolean).join(" · ");
+      const detail = [synthesisPlan(project, total), active ? generationActivity(progress) : ""].filter(Boolean).join(" · ");
       if (!Number.isFinite(done) || done < 0 || !Number.isFinite(total) || total <= 0) {
         const row = preparationRow(project, label, active);
         if (qualityHold) row.statusText = "기술 검사 미통과";
@@ -1683,7 +1668,7 @@
       const statusText = qualityHold ? `${progressAmount(done, total, "개")} 통과` : "";
       return { label, detail, done, total, active, completed, statusText };
     }
-    function workRows(project, historical, active, completed, jobAction) {
+    function workRows(project, historical, active, completed) {
       if (connectingHard(project)) return [{ label: "유사어 학습 자료 연결", statusText: "확인 중", indeterminate: true, active: true }];
       const stage = stageId(project);
       if (current === "evaluation" && (completed || done(project.status))) {
@@ -1747,14 +1732,12 @@
       }
       if (synthesisSteps.has(current) || current === "hard-review" && stage === "hard_pilot")
         return [synthesisProgress(project, label, active, completed)];
-      if (current === "training" && jobAction && jobAction === operationAction(project))
-        return [preparationRow(project, label, true, jobAction === "start" ? "시작 요청 중" : "재개 요청 중")];
-      // Prefer the worker's task-scoped preparation record. A genuine
-      // 0-update training snapshot remains numeric.
+      // Only an explicit, task-scoped backend preparation record identifies
+      // startup. A genuine 0-update training snapshot remains numeric.
       const preparation = project.training_preparation;
       if (current === "training" && ["training", "train"].includes(stage) && !completed
           && ["training_preparation_v1", "studio_task_progress_v1"].includes(preparation?.kind)
-          && ["feature_validation", "feature_cache_verification", "device_selection", "model_initialization", "gpu_cache_loading", "host_cache_loading",
+          && ["feature_validation", "feature_cache_verification", "device_selection", "model_initialization", "gpu_cache_loading",
             "training_finalizing"].includes(preparation.phase)) {
         const preparationLabel = preparation.label || "학습 자료 및 모델 준비";
         if (preparation.unit === "bytes" && Number.isFinite(preparation.done) && preparation.done >= 0
@@ -1764,8 +1747,7 @@
       }
       const progress = project.progress;
       const generation = generationSteps.has(current) || Boolean(sampleLabel);
-      const detail = current === "training" && project.status === "paused" ? "일시정지"
-        : generation && active && !completed && stageScreen(project, stage) === current ? generationActivity(progress) : "";
+      const detail = generation && active && !completed && stageScreen(project, stage) === current ? generationActivity(progress) : "";
       const processed = progress?.done ?? progress?.completed ?? progress?.current;
       if (evaluationRetryMessage(project))
         return [{ ...preparationRow(project, "성능 평가 준비", false), statusText: "재개 대기" }];
@@ -1775,8 +1757,7 @@
       if (!Number.isFinite(processed) || processed < 0 || !Number.isFinite(progress.total)
         || progress.total <= 0 || /단계/.test(progress.unit || "")) {
         if (current === "features" && stage === "features" && !completed) {
-          const phaseLabel = typeof progress?.phase === "string" && progress.phase.startsWith("feature_") && progress.label;
-          return [preparationRow(project, phaseLabel || "자료 확인 및 특징 추출 준비", active, "확인 중")];
+          return [preparationRow(project, "자료 확인 및 특징 추출 준비", active, "확인 중")];
         }
         if (current === "evaluation" && ["development", "evaluation"].includes(stage) && !completed) {
           const progressLabel = /단계/.test(progress?.unit || "") ? "" : progress?.label;
@@ -1785,11 +1766,8 @@
             preparation_finalizing: "등록·검증 중" }[progress?.phase] || "준비 중";
           return [preparationRow(project, evaluationPhaseLabel || progressLabel || (stage === "development" ? "평가 자료 준비" : "성능 평가 준비"), active, statusText)];
         }
-        if (current === "training" && !completed) {
-          if (stage === "package") return [preparationRow(project, "학습 모델 정리", active, "정리 중")];
-          if (active && ["training", "train"].includes(stage))
-            return [preparationRow(project, "학습 자료 및 모델 준비", active)];
-        }
+        if (current === "training" && stage === "package" && !completed)
+          return [preparationRow(project, "학습 모델 정리", active, "정리 중")];
         if (!completed && stageScreen(project, stage) === current && generation)
           return [{ ...preparationRow(project, sampleLabel || label, active), detail }];
         return [];
@@ -1914,19 +1892,19 @@
       const totalKnown = Number.isFinite(row.total) && row.total > 0, doneKnown = Number.isFinite(row.done) && row.done >= 0;
       const label = row.label || "자료";
       if (title.textContent !== label) title.textContent = label;
-      amount.textContent = row.preparing || row.indeterminate && !totalKnown && !doneKnown ? "" : totalKnown ? `${doneKnown ? row.unit === "bytes" ? quantity(row.done, row.unit) : count(row.done) : "—"} / ${quantity(row.total, row.unit)}` : doneKnown ? quantity(row.done, row.unit) : "수량 기록 없음";
+      amount.textContent = row.preparing ? "" : totalKnown ? `${doneKnown ? row.unit === "bytes" ? quantity(row.done, row.unit) : count(row.done) : "—"} / ${quantity(row.total, row.unit)}` : doneKnown ? quantity(row.done, row.unit) : "수량 기록 없음";
       const byBytes = Number.isFinite(row.bytes) && Number.isFinite(row.totalBytes) && row.totalBytes > 0;
-      const transferComplete = row.preparing && (row.transferComplete || row.completed);
+      const transferComplete = row.preparing && row.completed;
       const fraction = transferComplete ? 1 : row.verification ? Number.isFinite(row.verificationPercent) ? row.verificationPercent / 100 : null
         : byBytes ? row.bytes / row.totalBytes : totalKnown && doneKnown ? row.done / row.total : null;
       const percentage = Math.min(100, fraction * 100);
       percent.textContent = fraction === null || row.indeterminate || row.preparing ? ""
         : `${percentage.toLocaleString("ko-KR", { maximumFractionDigits: 1 })}%`;
-      bar.hidden = fraction === null && !row.verification && !row.indeterminate;
+      bar.hidden = fraction === null && !row.verification;
       bar.dataset.active = String(Boolean(row.active));
       bar.dataset.preparing = String(Boolean(row.preparing));
-      if (!bar.hidden) {
-        bar.max = transferComplete || row.verification ? 100 : byBytes ? row.totalBytes : totalKnown ? row.total : 100;
+      if (fraction !== null || row.verification) {
+        bar.max = transferComplete || row.verification ? 100 : byBytes ? row.totalBytes : row.total;
         if (transferComplete) bar.value = bar.max;
         else if (fraction === null || row.indeterminate) bar.removeAttribute("value");
         else bar.value = Math.min(bar.max, row.verification ? row.verificationPercent : byBytes ? row.bytes : row.done);
@@ -1934,54 +1912,7 @@
         bar.setAttribute("aria-label", label + progressLabel + (row.active && !row.preparing ? " · 진행 중" : ""));
       }
     }
-    const trainingDownloadOrder = ["generic_negative", "automatic:audioset_unbalanced", "automatic:mls",
-      "automatic:fma_full", "automatic:yodas2", "zeroth", "official_music", "audioset", "mit_rir"];
-    const evaluationDownloadOrder = ["musan", "fsd50k", "seoul", "zeroth", "evaluation_legacy", "common_rir"];
-    const downloadOrder = { training: trainingDownloadOrder, evaluation: evaluationDownloadOrder };
-    const automaticDownloadLabels = {
-      "automatic:audioset_unbalanced": "일반 비호출 · AudioSet",
-      "automatic:mls": "일반 비호출 · MLS",
-      "automatic:fma_full": "일반 비호출 · FMA",
-      "automatic:yodas2": "한국어 웹 음성",
-    };
-    function downloadPurpose(group, files) {
-      const ids = files.map(file => file.id);
-      if (group === "zeroth") return ids.includes("common:zeroth") && !ids.includes("base:zeroth") ? "evaluation" : "training";
-      if (evaluationDownloadOrder.includes(group) || ids.some(id => /^(?:common|evaluation):/.test(id))) return "evaluation";
-      if (trainingDownloadOrder.includes(group) || ids.some(id => /^(?:base|automatic|mit):/.test(id))) return "training";
-      return "other";
-    }
-    const evaluationDownloadHours = {
-      musan: ["other_speech", "music"],
-      fsd50k: ["environment", "electronic"],
-      seoul: ["korean_conversation", "korean_interview"],
-      zeroth: ["korean_read"],
-    };
-    function downloadMaterialScale(project, row, group) {
-      const hours = value => Number.isFinite(value) && value > 0 ? quantity(value, "hours") : "";
-      if (row.archiveBatch) return hours(row.targetHours);
-      if (row.unit === "hours") return hours(row.total);
-      if (group === "generic_negative") {
-        const nominal = project.training_materials?.generic_publisher_nominal_hours ?? 2000;
-        return hours(nominal) ? `약 ${hours(nominal)}` : "";
-      }
-      if (group === "zeroth" && row.purpose === "training") return hours(project.settings?.korean_hours);
-      if (group === "official_music") return officialMusicScale;
-      if (group === "audioset") return `음원 ${count(bridge.trainingDownloadInventory.audioset.clips)}개`;
-      if (group === "mit_rir") {
-        const { format, files } = bridge.trainingDownloadInventory.mit_rir;
-        return `${format} ${count(files)}개`;
-      }
-      if (row.purpose !== "evaluation") return "";
-      if (group === "common_rir") {
-        const rooms = project.evaluation_policy?.rir_rooms;
-        return Number.isSafeInteger(rooms) && rooms > 0 ? `공간 ${count(rooms)}개` : "";
-      }
-      const buckets = project.evaluation_policy?.negative_hours_by_bucket;
-      const durations = evaluationDownloadHours[group]?.map(key => buckets?.[key]);
-      return durations?.every(value => Number.isFinite(value) && value >= 0)
-        ? hours(durations.reduce((sum, value) => sum + value, 0)) : "";
-    }
+    const downloadGroupOrder = ["generic_negative", "zeroth", "audioset", "musan", "seoul", "fsd50k", "common_rir", "official_music", "mit_rir"];
     const downloadFileComplete = file => ["complete", "reused"].includes(file.state);
     const archivePreparationLabels = {
       extract_hash: "압축파일 검증 중",
@@ -2034,17 +1965,7 @@
       return null;
     }
     let downloadRowViews = new Map();
-    const downloadList = node("div", undefined, "story-history-rows story-download-list");
-    const downloadSections = Object.entries(materialPurposeLabels).map(([purpose, label]) => {
-      const section = node("section", undefined, "story-download-section");
-      const heading = node("div", undefined, "story-material-heading");
-      const title = node("h2", label);
-      title.id = `story-download-${purpose}-title`;
-      section.dataset.purpose = purpose;
-      section.setAttribute("aria-labelledby", title.id);
-      heading.append(title);
-      return { purpose, section, heading };
-    });
+    const downloadList = node("div", undefined, "story-history-rows");
     let verificationProject = null, verificationTask = null;
     const verificationByFile = new Map();
     function trackDownloadVerification(project, files) {
@@ -2171,54 +2092,25 @@
       const preparation = saved || progress.stage && progress.stage !== stage ? null : downloadPreparationWork(progress, files);
       const groups = new Map();
       const fileActive = file => activeDownload && ["downloading", "verifying", "retrying"].includes(file.state);
-      const sum = values => values.every(Number.isFinite) ? values.reduce((total, value) => total + value, 0) : null;
+      const sum = (files, key) => files.every(file => Number.isFinite(file[key])) ? files.reduce((value, file) => value + file[key], 0) : null;
+      const rank = key => downloadGroupOrder.includes(key) ? downloadGroupOrder.indexOf(key) : downloadGroupOrder.length;
       for (const file of files) {
         const key = file.group || file.id;
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(file);
       }
-      const grouped = [...groups].map(([key, files]) => {
-        const purpose = downloadPurpose(key, files);
-        const position = downloadOrder[purpose]?.indexOf(key) ?? -1;
-        return { key, files, purpose, rank: position < 0 ? Infinity : position };
-      });
-      const rows = grouped.sort((a, b) => a.rank - b.rank).flatMap(({ key, files: sourceFiles, purpose }) => {
-        // The pinned base and common Zeroth entries describe the same archive.
-        // The downloader schedules the base entry first for projects that use both.
-        const shared = key === "zeroth" && sourceFiles.some(file => file.id === "base:zeroth")
-          && (sourceFiles.some(file => file.id === "common:zeroth")
-            || project.evaluation_policy?.negative_hours_by_bucket?.korean_read > 0);
-        const group = shared ? sourceFiles.filter(file => file.id !== "common:zeroth") : sourceFiles;
+      const rows = [...groups].sort(([a], [b]) => rank(a) - rank(b)).flatMap(([key, group]) => {
         if (group.some(file => (file.unit || "bytes") !== "bytes")) {
-          return group.map(file => {
-            const label = (key === file.id && automaticDownloadLabels[key]) || file.label || file.group_label || "자료";
-            const batch = file.archive_batch;
-            if (activeDownload && batch) {
-              return { key: file.id, label, purpose, archiveBatch: true, active: true,
-                targetHours: file.target_hours ?? (file.unit === "hours" ? file.total : null),
-                done: batch.completed, total: batch.total, unit: "묶음",
-                bytes: batch.done_bytes, totalBytes: batch.total_bytes,
-                detail: `${progressAmount(batch.done_bytes, batch.total_bytes, "bytes")} · 일괄 다운로드 중 · ${progressAmount(batch.completed, batch.total, "묶음")}` };
-            }
-            return { ...file, key: file.id, label, purpose, active: fileActive(file),
-              completed: downloadFileComplete(file), failed: file.state === "failed" };
-          });
+          return group.map(file => ({ ...file, key: file.id, label: file.label || file.group_label || "자료",
+            active: fileActive(file), completed: downloadFileComplete(file),
+            failed: file.state === "failed" }));
         }
         const verifying = group.filter(file => file.state === "verifying");
-        const cached = file => file.cache_candidate === true && (file.state === "waiting"
-          || file.state === "downloading" && file.done === 0 && file.network_bytes === 0);
-        // The cache receipt and size are known before the worker starts checking the file.
-        const available = group.map(file => cached(file) ? file.total : file.done);
-        const transferComplete = group.every((file, index) => downloadFileComplete(file)
-          || ["waiting", "downloading", "verifying"].includes(file.state)
-            && Number.isFinite(file.total) && file.total > 0 && available[index] >= file.total);
-        return [{ key, label: group[0].group_label || group[0].label || "자료", purpose, shared, done: group.filter(downloadFileComplete).length,
-          total: group.length, unit: "files", bytes: sum(available), totalBytes: sum(group.map(file => file.total)),
+        return [{ key, label: group[0].group_label || group[0].label || "자료", done: group.filter(downloadFileComplete).length,
+          total: group.length, unit: "files", bytes: sum(group, "done"), totalBytes: sum(group, "total"),
           failed: group.some(file => file.state === "failed"),
-          connection_failed: group.some(file => file.connection_failed === true),
           active: group.some(fileActive),
           completed: group.every(downloadFileComplete),
-          transferComplete,
           verifying: verifying.length > 0,
           hashPercent: verifying.length === 1 ? verification?.get(verifying[0].id)?.percent : null,
           reused: group.filter(file => file.state === "reused").length,
@@ -2226,18 +2118,6 @@
       });
       const compute = computeDownloadRow(project, active && stage === "frontend", legacy);
       if (compute) rows.push(compute);
-      if (!saved && stage === "data_connect") {
-        const admission = progress.stage === stage && progress.phase === "material_admission";
-        const counted = admission && Number.isSafeInteger(progress.done) && Number.isSafeInteger(progress.total)
-          && progress.total > 0 && progress.done >= 0 && progress.done <= progress.total;
-        const failed = project.status === "error" || Boolean(project.error);
-        const measured = counted && progress.done < progress.total;
-        const detail = failed ? "자료 연결 실패" : active ? admission ? "검수 자료 확인·연결 중" : "학습·평가 자료 등록 중"
-          : project.status === "paused" ? "자료 연결 일시정지" : "자료 연결 대기";
-        rows.push({ key: "material-connection", label: "학습·평가 자료 연결", active, detail, failed,
-          done: counted ? progress.done : null, total: counted ? progress.total : null, unit: "묶음",
-          indeterminate: active && !measured });
-      }
       const nextViews = new Map(), items = rows.map(row => {
         let view = downloadList.dataset.project === project.id ? downloadRowViews.get(row.key) : null;
         if (!view) {
@@ -2246,105 +2126,67 @@
           view.note = node("p", undefined, "story-history-note");
           view.noteDetail = node("span", undefined, "story-history-note-detail");
           view.inspectionLabel = node("span", undefined, "story-quality-label");
-          view.connectionNote = node("span", undefined, "story-download-connection-error");
-          view.note.append(view.noteDetail, view.inspectionLabel, view.connectionNote);
+          view.note.append(view.noteDetail, view.inspectionLabel);
           view.item.append(view.note);
         }
         const group = row.group || row.key;
         const sourcePrepared = preparedGroups.has(group);
         const inspection = group === "generic_negative" && row.completed ? quality : null;
         const inspectionActive = activeDownload && inspection?.state === "checking";
-        const work = !row.archiveBatch && !sourcePrepared && group === preparation?.group ? preparation : null;
+        const work = !sourcePrepared && group === preparation?.group ? preparation : null;
         const preparing = row.key !== "compute-tools" && (Boolean(work) || inspectionActive
-          || waitingForPreparation && (row.completed || row.transferComplete) && !sourcePrepared && inspection?.state !== "complete");
+          || waitingForPreparation && row.completed && !sourcePrepared && inspection?.state !== "complete");
         const preparationActive = active && preparing && Boolean(work || inspectionActive);
         const rowActive = (row.active || preparationActive) && !row.failed;
         const verifying = row.verifying || row.state === "verifying";
-        const bytesMeasured = Number.isFinite(row.bytes) && Number.isFinite(row.totalBytes) && row.totalBytes > 0;
-        const label = group === "audioset" ? `${row.label} (${bridge.trainingDownloadInventory.audioset.shard})` : row.label;
-        updateHistoryRow(view, { ...row, label, preparing, active: rowActive,
-          verification: verifying && !bytesMeasured, verificationPercent: row.hashPercent });
-        if (row.key !== "compute-tools" && row.key !== "material-connection")
-          view.amount.textContent = downloadMaterialScale(project, row, group);
-        if (group === "audioset") view.amount.title = bridge.trainingDownloadInventory.audioset.archive;
+        updateHistoryRow(view, { ...row, preparing, active: rowActive,
+          verification: verifying, verificationPercent: row.hashPercent });
+        if (group === "official_music") view.amount.textContent = officialMusicScale;
+        if (group === "audioset") {
+          const { archive, scope, clips } = bridge.trainingDownloadInventory.audioset;
+          view.amount.textContent = `${scope} · 음원 ${count(clips)}개`;
+          view.amount.title = archive;
+        }
+        if (group === "mit_rir") {
+          const { format, files } = bridge.trainingDownloadInventory.mit_rir;
+          view.amount.textContent = `${format} ${count(files)}개`;
+        }
         view.item.dataset.failed = String(Boolean(row.failed));
-        view.item.dataset.connectionFailed = String(row.connection_failed === true);
         if (view.titleIndicator.parentElement !== view.title) view.title.append(view.titleIndicator);
         updateProgressIndicator(view.titleIndicator, progressStatus(rowActive, row.completed && !preparing));
-        const sizeNote = row.connection_failed && row.archive_batch
-          ? progressAmount(row.archive_batch.done_bytes, row.archive_batch.total_bytes, "bytes")
-          : row.failed && !row.connection_failed ? "다운로드 실패"
+        const sizeNote = row.failed ? "다운로드 실패"
           : Number.isFinite(row.totalBytes) ? progressAmount(row.bytes, row.totalBytes, "bytes")
             : row.unit === "files" && Object.hasOwn(row, "totalBytes")
               ? Number.isFinite(row.bytes) && row.bytes > 0 ? `${quantity(row.bytes, "bytes")} / —` : "전체 용량 확인 전"
               : "";
-        const transfer = row.archive_transfer;
-        const verifiedBytes = row.verified_archive_bytes;
-        const accumulatedBytes = Number.isFinite(verifiedBytes) && verifiedBytes >= 0
-          ? verifiedBytes + (!row.completed && Number.isFinite(transfer?.done) && transfer.done >= 0 ? transfer.done : 0) : null;
-        const receivedBytes = Number.isFinite(row.batch_acquired_bytes)
-          ? Math.max(row.batch_acquired_bytes, accumulatedBytes ?? 0) : accumulatedBytes;
-        const observedEstimate = Number.isFinite(verifiedBytes) && verifiedBytes > 0 && row.done > 0 && row.total > 0
-          ? verifiedBytes * row.total / row.done : 0;
-        const estimate = Math.max(row.estimated_download_bytes || 0, observedEstimate, receivedBytes || 0);
-        const estimatedSize = Number.isFinite(estimate) && estimate > 0 ? `약 ${quantity(estimate, "bytes")}` : "";
-        const archiveSize = row.completed && receivedBytes > 0 ? progressAmount(receivedBytes, receivedBytes, "bytes")
-          : receivedBytes !== null || estimatedSize ? `${quantity(receivedBytes, "bytes")} / ${estimatedSize || "—"}` : "";
-        const availableHours = row.key !== "automatic:yodas2" && row.unit === "hours" && Number.isFinite(row.done) && row.done >= 0
-          ? `확보 ${quantity(row.done, "hours")}` : "";
-        const archiveStatus = !rowActive ? "" : ({
-          checking_archive: "압축 파일 검증 중", extracting: "압축 해제 중", checking_extracted: "압축 해제 자료 검증 중",
-          converting: "음원 변환 중", checking_audio: "음원 품질 검사 중", preparing_ahead: "다음 묶음 준비 중",
-        }[row.archive_preparation_status] || {
-          checking: "파일 확인 중", retrying: "연결 재시도 중", preparing: "검증·전처리 중", downloading: "다운로드 중",
-        }[transfer?.status] || "");
-        const archiveRate = rowActive && !row.archive_preparation_status && transfer?.status === "downloading" && Number.isFinite(transfer.bytes_per_second)
-          && transfer.bytes_per_second > 0 ? `${quantity(transfer.bytes_per_second, "bytes")}/초` : "";
         const checkPercent = Number.isFinite(row.hashPercent) ? ` · ${row.hashPercent}%` : "";
         const reuseNote = verifying ? "파일 무결성 확인 중" + checkPercent
           : row.state === "reused" || (row.reused > 0 && row.reused === row.total) ? "기존 자료 재사용"
           : row.reused > 0 ? `기존 자료 ${count(row.reused)}개 재사용` : row.cacheCandidate ? "기존 파일 확인 대기" : "";
         const workPercent = Number.isFinite(work?.percent) ? ` · ${work.percent}%` : "";
         const preparationNote = work ? preparationActive ? work.label + workPercent
-          : project.status === "paused" ? "자료 준비 일시정지" : "자료 준비 미완료" : preparing && !inspection && !verifying ? "자료 준비 대기" : "";
-        const detail = row.detail || [sizeNote || archiveSize, availableHours, archiveStatus, archiveRate, preparationNote || reuseNote,
-          row.shared ? "학습·평가 공용" : ""].filter(Boolean).join(" · ");
+          : project.status === "paused" ? "자료 준비 일시정지" : "자료 준비 미완료" : preparing && !inspection ? "자료 준비 대기" : "";
+        const detail = row.detail || [sizeNote, preparationNote || reuseNote].filter(Boolean).join(" · ");
         const inspectionPercent = inspectionActive ? preparationPercent(inspection) : null;
         const inspectionLabel = {
           waiting: "품질 검사 대기",
           checking: inspectionActive ? ["품질 검사 중", inspectionPercent === null ? "" : `${inspectionPercent}%`].filter(Boolean).join(" · ") : "품질 검사 미완료",
         }[inspection?.state] || "";
-        const connectionNote = row.connection_failed ? "다운로드 서버에 연결할 수 없습니다. 서버 주소나 연결 상태를 확인해 주세요." : "";
-        view.noteDetail.textContent = detail && (inspectionLabel || connectionNote) ? detail + " · " : detail;
+        view.noteDetail.textContent = detail && inspectionLabel ? detail + " · " : detail;
         view.inspectionLabel.textContent = inspectionLabel;
         view.inspectionLabel.hidden = !inspectionLabel;
-        view.connectionNote.textContent = connectionNote;
-        view.connectionNote.hidden = !connectionNote;
-        view.note.hidden = !detail && !inspectionLabel && !connectionNote;
+        view.note.hidden = !detail && !inspectionLabel;
         view.item.hidden = false;
         nextViews.set(row.key, view);
         return view.item;
       });
       downloadRowViews = nextViews;
       downloadList.dataset.project = project.id;
-      const itemsByPurpose = { training: [], evaluation: [], other: [] };
-      rows.forEach((row, i) => itemsByPurpose[row.purpose || "other"].push(items[i]));
-      const elements = [];
-      for (const { purpose, section, heading } of downloadSections) {
-        const members = itemsByPurpose[purpose];
-        if (!members.length) continue;
-        const children = [heading, ...members];
-        if (children.length !== section.children.length || children.some((child, i) => section.children[i] !== child))
-          section.replaceChildren(...children);
-        elements.push(section);
-      }
-      elements.push(...itemsByPurpose.other);
       if (historyContent.firstElementChild !== downloadList) historyContent.replaceChildren(downloadList);
-      if (downloadList.children.length !== elements.length || elements.some((item, i) => downloadList.children[i] !== item))
-        downloadList.replaceChildren(...elements);
-      const trainingCount = itemsByPurpose.training.length, evaluationCount = itemsByPurpose.evaluation.length;
-      const lines = innerWidth > 760 ? Math.max(trainingCount, evaluationCount) : trainingCount + evaluationCount;
-      fitDownloadRows(downloadList, items, lines + itemsByPurpose.other.length);
+      if (downloadList.children.length !== items.length || items.some((item, i) => downloadList.children[i] !== item)) {
+        downloadList.replaceChildren(...items);
+      }
+      paginateHistoryRows(downloadList, items, 2);
     }
     function historyPlayerActive() {
       return !savedReview.hidden && !historic.hidden && !live.hidden && !transitioning
@@ -2505,8 +2347,7 @@
       const downloadState = current === "downloads"
         ? [project.status, stageId(project), project.stages, project.error, project.download_setup_items, progress?.setup_items,
           downloadCheckpoint(project)?.state, project.dependency_download_bytes, project.dependency_packages, legacy,
-          project.download_prepared_groups, project.evaluation_policy?.negative_hours_by_bucket, project.evaluation_policy?.rir_rooms,
-          project.training_materials?.generic_publisher_nominal_hours, project.settings?.korean_hours,
+          project.download_prepared_groups,
           progress?.phase, progress?.label, progress?.done, progress?.total, progress?.unit, progress?.verification_reused,
           stageId(project) === "frontend" ? phaseElapsed(progress) : ""]
         : null;
@@ -2565,7 +2406,7 @@
       if (current === "phrases") {
         const phrases = Array.isArray(view.phrases) ? view.phrases.filter(value => typeof value === "string") : [];
         if (!phrases.length) { unknown(); return; }
-        const size = pageCapacity(phrases.length, historyHeight(), 44, innerWidth > 600 ? 2 : 1, 10), pages = Math.ceil(phrases.length / size);
+        const size = pageCapacity(phrases.length, historyHeight(), 44, 2, 10), pages = Math.ceil(phrases.length / size);
         historyPage = Math.min(historyPage, pages - 1);
         const grid = node("div", undefined, "story-saved-phrases story-phrase-grid");
         phrases.slice(historyPage * size, (historyPage + 1) * size).forEach((text, i) => {
@@ -2594,25 +2435,26 @@
       list.append(...allItems); historyContent.replaceChildren(list);
       paginateHistoryRows(list, allItems);
     }
-    function fitDownloadRows(list, allItems, rowCount) {
-      const available = historyHeight();
-      const budget = rowCount ? available / rowCount : available;
-      const densities = budget >= 82 ? ["normal", "compact", "tight"] : budget >= 64 ? ["compact", "tight"] : ["tight"];
-      historyPage = 0; historyPages.hidden = true;
-      allItems.forEach(item => { item.hidden = false; });
-      list.style.setProperty("--download-list-height", `${Math.floor(available)}px`);
-      let required = 0;
-      for (const density of densities) {
-        list.dataset.density = density;
-        const style = typeof getComputedStyle === "function" ? getComputedStyle(list) : null;
-        const gap = style ? parseFloat(style.rowGap) || 0 : 4;
-        const rowHeight = Math.max(0, ...allItems.map(item => item.getBoundingClientRect?.().height || 70));
-        required = list.scrollHeight || rowCount * rowHeight + Math.max(0, rowCount - 1) * gap;
-        if (required <= available) break;
-      }
-      list.dataset.overflow = String(required > available);
-    }
     function paginateHistoryRows(list, allItems, columns = 1) {
+      if (current === "downloads") {
+        const available = historyHeight(), rowCount = Math.ceil(allItems.length / columns);
+        const budget = rowCount ? available / rowCount : available;
+        const densities = budget >= 82 ? ["normal", "compact", "tight"] : budget >= 64 ? ["compact", "tight"] : ["tight"];
+        historyPage = 0; historyPages.hidden = true;
+        allItems.forEach(item => { item.hidden = false; });
+        list.style.setProperty("--download-list-height", `${Math.floor(available)}px`);
+        let required = 0;
+        for (const density of densities) {
+          list.dataset.density = density;
+          const style = typeof getComputedStyle === "function" ? getComputedStyle(list) : null;
+          const gap = style ? parseFloat(style.rowGap) || 0 : 4;
+          const rowHeight = Math.max(0, ...allItems.map(item => item.getBoundingClientRect?.().height || 70));
+          required = list.scrollHeight || rowCount * rowHeight + Math.max(0, rowCount - 1) * gap;
+          if (required <= available) break;
+        }
+        list.dataset.overflow = String(required > available);
+        return;
+      }
       const style = typeof getComputedStyle === "function" ? getComputedStyle(list) : null;
       const gap = style ? parseFloat(style.rowGap) || 0 : 18;
       const rowHeight = Math.max(...allItems.map(item => item.getBoundingClientRect?.().height || 70));
@@ -2727,14 +2569,11 @@
       shell.classList.toggle("hard-connecting", connectingHard(project));
       const preparingResults = current === "evaluation" && reviewStage === "results" && !done(project?.status);
       const definition = definitions.find(([id]) => id === current);
-      const [, defaultTitle = "학습 상태", description = "현재 작업 상태를 확인해 주세요."] = definition || [];
-      const regeneratingCallSamples = current === "call-pilot-generation" && project?.call_pilot_regeneration === true;
-      const title = regeneratingCallSamples ? "호출어 샘플 부적합 재생성" : defaultTitle;
+      const [, title = "학습 상태", description = "현재 작업 상태를 확인해 주세요."] = definition || [];
       const needsToolChoice = waitingToolChoice(project);
       heading.textContent = title;
       const savedReviewDescription = historical && pronunciationSteps.has(current);
       subtitle.textContent = savedReviewDescription ? "대표 음원과 저장된 판정을 확인합니다." : description;
-      if (regeneratingCallSamples) subtitle.textContent = "사전 검수에서 부적합으로 판정한 호출어 샘플을 다시 만듭니다.";
       if (current === "voices" && separateReferencePreparation(project)) subtitle.textContent = "성별·연령별로 검수할 기준 목소리 후보를 미리 생성합니다.";
       if (current === "voice-listening" && !project?.reference_preview?.review_required) {
         subtitle.textContent = "생성 설정이 비슷한 목소리를 묶음별로 들어보세요.";
@@ -2809,16 +2648,16 @@
       migrationNote.hidden = !project?.migration || project.process_alive === true;
       // Hidden panels stay connected; polling never rebuilds their inputs or
       // embedded documents, and never resets a review's listening position.
-      const wanted = current === "entry" ? (project ? savedEntry : entry) : current === "scale" ? (project ? savedScale : scale)
+      const toolBackend = needsToolChoice ? gpuBackend : project?.dependency_backend || gpuBackend;
+      const showGpuInfo = current === "tools" && !liveTools;
+      const wanted = showGpuInfo ? gpuInfo : current === "entry" ? (project ? savedEntry : entry) : current === "scale" ? (project ? savedScale : scale)
         : current === "materials" ? materials : current === "voice-listening" ? voiceListening : live;
-      for (const unit of [entry, savedEntry, scale, savedScale, materials, live, voiceListening]) unit.hidden = unit !== wanted;
+      for (const unit of [entry, savedEntry, gpuInfo, scale, savedScale, materials, live, voiceListening]) unit.hidden = unit !== wanted;
       if (project && savedWord.value !== (project.wakeword || "")) savedWord.value = project.wakeword || "";
       const presetDescription = preset => {
         const recipe = state.recipes.find(recipe => recipe.id === preset);
         const selected = preset === project?.preset ? project.settings : recipe;
-        const description = scaleDescription(preset, selected?.korean_hours, selected?.noise_material_policy);
-        return Number.isFinite(selected?.call_duration_s)
-          ? `${description} · 최대 발음 ${count(selected.call_duration_s)}초` : description;
+        return scaleDescription(preset, selected?.korean_hours, selected?.noise_material_policy);
       };
       if (project) for (const card of savedPresets.children) {
         const radio = card.querySelector("input"); radio.checked = radio.value === project.preset;
@@ -2827,12 +2666,9 @@
       }
       if (!project) {
         for (const preset of $("presets").children) {
-          const radio = preset.querySelector("input");
+          const radio = preset.querySelector('input[name="preset"]');
           const description = preset.querySelector(".preset-description");
-          if (radio) {
-            preset.setAttribute("data-selected", String(radio.checked));
-            if (description) description.textContent = presetDescription(radio.value) || description.textContent;
-          }
+          if (radio) { preset.setAttribute("data-selected", String(radio.checked)); if (description) description.textContent = presetDescription(radio.value) || description.textContent; }
         }
       } else {
         referencePreview.open = current === "voice-listening" && Boolean(project.reference_preview?.url);
@@ -2872,7 +2708,12 @@
         $("progress").dataset.active = String(chapterActive);
         $("progress-label").dataset.status = progressStatus(chapterActive, chapterComplete);
         $("progress").setAttribute("aria-label", chapterComplete ? "현재 작업 진행률 · 완료" : "현재 작업 진행률");
-        const rows = workRows(project, historical, chapterActive, chapterComplete, state.jobAction);
+        const rows = workRows(project, historical, chapterActive, chapterComplete);
+        const generation = generationSteps.has(current) || current === "hard-review" && stageId(project) === "hard_pilot"
+          || current === "pronunciation" && stageId(project) === "pilot";
+        $("eta").hidden = chapterActive && project.status !== "pausing" && (generation && (project.progress?.eta_eligible === false
+          || current === "voices" && separateReferencePreparation(project) && rows.every(row => row.completed))
+          || current === "training" && Boolean(project.training_preparation));
         voiceCounts.hidden = rows.length === 0;
         shell.dataset.workRows = String(!voiceCounts.hidden);
         historic.hidden = !(historical || hasDownloadRows) || frameStep || !voiceCounts.hidden || ["tools", "voices", "entry", "scale", "materials"].includes(current);
@@ -2906,11 +2747,8 @@
         const recipe = state.recipes.find(recipe => recipe.id === (project?.preset || state.selectedPreset));
         const values = project ? { ...recipe, ...project.settings, evaluation_policy: project.evaluation_policy || recipe?.evaluation_policy } : recipe;
         const toolPlan = project?.dependency_setup ?? state.dependencySetup;
-        const toolBackend = needsToolChoice ? gpuBackend : project?.dependency_backend || gpuBackend;
-        const toolPackages = needsToolChoice ? toolPlan?.packages?.[gpuBackend]
-          : project?.dependency_packages ?? toolPlan?.packages?.[toolBackend];
-        const toolDownloadBytes = needsToolChoice ? toolPlan?.download_bytes?.[gpuBackend]
-          : project?.dependency_download_bytes ?? toolPlan?.download_bytes?.[toolBackend];
+        const toolPackages = project?.dependency_packages ?? toolPlan?.packages?.[toolBackend];
+        const toolDownloadBytes = project?.dependency_download_bytes ?? toolPlan?.download_bytes?.[toolBackend];
         const fingerprint = JSON.stringify([values, toolBackend, toolPackages, toolDownloadBytes,
           !project ? [$("adv-originals").value, $("adv-generic").value, $("adv-korean").value] : null]);
         if (fingerprint !== materialKey) {
@@ -2957,7 +2795,7 @@
     wakeword.addEventListener("keydown", event => {
       if (event.key === "Enter" && !composingWakeword && !event.isComposing && current === "entry") { event.preventDefault(); advance(); }
     });
-    window.addEventListener("resize", () => { if (current === "materials") renderMaterials(); if (lastProject && !historic.hidden) renderHistory(lastProject); if (preflightPickerRequest) expandPreflightPicker(preflightPickerRequest); });
+    window.addEventListener("resize", () => { if (lastProject && !historic.hidden) renderHistory(lastProject); if (preflightPickerRequest) expandPreflightPicker(preflightPickerRequest); });
     window.addEventListener("pointerdown", () => {
       if (!voiceListening.classList.contains("is-selecting")) return;
       voiceListening.classList.remove("is-selecting");

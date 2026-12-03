@@ -31,7 +31,7 @@ def test_vectorized_events_equal_scalar_detector(warmup, cooldown, count):
     rng = np.random.default_rng(305)
     lengths = [0, 3, 52, 89, 2, 45]
     offsets = np.r_[0, np.cumsum(lengths)]
-    values = rng.choice(np.asarray([0, .01, .2, .5, .98625, .98625004, .99, 1], np.float32), offsets[-1])
+    values = rng.choice(np.asarray([0, .2, .5, .98625, .98625004, 1], np.float32), offsets[-1])
     # Sustained highs across boundaries and a pre-warmup qualified run exercise
     # the eligibility edge and ensure cooldown cannot leak between sessions.
     values[40:81] = 1
@@ -48,11 +48,6 @@ def test_vectorized_events_equal_scalar_detector(warmup, cooldown, count):
                     expected.append(start + local)
         actual = prepared.events(prepared.rolling_scores(values, count), threshold)
         assert actual.tolist() == expected
-    rolling = prepared.rolling_scores(values, count)
-    positions, lower, upper = prepared.grid_events(values)[count]
-    for rank, threshold in enumerate(calibration.COARSE_THRESHOLDS, 1):
-        actual = prepared._apply_cooldown(positions[(lower < rank) & (rank <= upper)])
-        np.testing.assert_array_equal(actual, prepared.events(rolling, threshold))
 
 
 @pytest.mark.parametrize("count", [1, 2, 4])
@@ -311,25 +306,47 @@ def test_recommendation_preserves_a_receipt_published_before_lock(experiment, tm
 
 
 def test_resume_partway_through_fixed_grid_reconstructs_the_same_search(experiment, tmp_path):
-    from korean_openwakeword.evaluate import EvaluationPaused
-
     project, bundle, evaluation, _ = experiment
     complete = tmp_path / "complete"
     expected = recommend(project, bundle, evaluation, complete)
     resumed = tmp_path / "partly_searched"
-    completed = 0
-
-    def update(progress):
-        nonlocal completed
-        completed = progress["completed"]
-
-    with pytest.raises(EvaluationPaused):
-        recommend(project, bundle, evaluation, resumed, update, pause_requested=lambda: completed == 10)
-    assert len(list(iter_rows(resumed / "comparisons.jsonl"))) == 10
+    def interrupt(progress):
+        if progress["completed"] == 10:
+            raise InterruptedError("pause partway through the fixed grid")
+    with pytest.raises(InterruptedError):
+        recommend(project, bundle, evaluation, resumed, interrupt)
     actual = recommend(project, bundle, evaluation, resumed)
     assert actual["candidates"] == expected["candidates"]
     assert list(iter_rows(resumed / "comparisons.jsonl")) == list(iter_rows(complete / "comparisons.jsonl"))
     assert read_json(resumed / "recommendation.json")["search_policy"] == calibration.SEARCH_POLICY
+
+
+def test_explicit_recommendation_pause_flushes_partial_group_and_keeps_absolute_commit_boundaries(
+        experiment, tmp_path, monkeypatch):
+    project, bundle, evaluation, _ = experiment
+    output, progress = tmp_path / "paused-grid", []
+    journal = output / "comparisons.jsonl"
+    monkeypatch.setattr(calibration, "COMPARISON_COMMIT_ROWS", 5)
+
+    with pytest.raises(calibration.EvaluationPaused):
+        recommend(project, bundle, evaluation, output, progress.append, pause_requested=lambda: len(progress) == 3)
+    assert [row["completed"] for row in progress] == [1, 2, 3]
+    assert not (output / "receipt.json").exists()
+    prefix = journal.read_bytes()
+    assert len(prefix.splitlines()) == 3
+
+    durable_at_boundaries = []
+    def check_progress(row):
+        if row["completed"] % calibration.COMPARISON_COMMIT_ROWS == 0 or row["completed"] == row["total"]:
+            durable_at_boundaries.append((row["completed"], len(journal.read_bytes().splitlines())))
+
+    resumed = recommend(project, bundle, evaluation, output, check_progress)
+    reference_dir = tmp_path / "complete-grid"
+    complete = recommend(project, bundle, evaluation, reference_dir)
+    assert durable_at_boundaries == [(5, 5), (10, 10), (15, 15), (16, 16)]
+    assert resumed["candidates"] == complete["candidates"]
+    assert journal.read_bytes().startswith(prefix)
+    assert journal.read_bytes() == (reference_dir / "comparisons.jsonl").read_bytes()
 
 
 @pytest.mark.parametrize("tail", [b'{"candidate":"unfinished",', b'{"note":"\xe3'])

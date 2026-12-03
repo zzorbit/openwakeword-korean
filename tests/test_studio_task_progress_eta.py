@@ -136,31 +136,6 @@ def test_scoped_download_caption_retains_file_rows_and_the_current_hash_event(tm
     assert view["eta_seconds"] is None
 
 
-def test_evaluation_gpu_probe_shows_startup_before_audio_validation(tmp_path, monkeypatch):
-    manager, state, record, path = _owned(tmp_path, monkeypatch, stage="evaluation")
-    record.update(phase="evaluation_gpu_probe", label="GPU 실행 확인", done=None, total=None, unit=None)
-    studio.write_json(path, record)
-    view = manager.describe(state)
-    assert view["progress"]["phase"] == "evaluation_gpu_probe"
-    assert view["progress"]["total"] is None and view["eta_seconds"] is None
-    assert view["next_action"] == "GPU에서 평가 모델을 시험 실행하고 있습니다."
-
-    record.update(phase="evaluation_input_validation", label="평가 음원 검증 중")
-    studio.write_json(path, record)
-    view = manager.describe(state)
-    assert view["progress"]["phase"] == "validation"
-
-    record.update(label="평가 음원 검증", done=256, total=1000, unit="개 음원", eta_eligible=False)
-    studio.write_json(path, record)
-    view = manager.describe(state)
-    assert view["progress"] == record and view["eta_seconds"] is None
-    assert view["progress_note"] == "" and view["status"] == "running"
-
-    Path(state["job"]["log"]).write_text("Evaluate development: 0/1000 (CUDA batch=128)\n")
-    view = manager.describe(state)
-    assert view["progress"]["phase"] == "scoring" and view["progress"]["done"] == 0
-
-
 @pytest.mark.parametrize("committed", [0, 48000])
 def test_long_audio_activity_works_before_first_or_resumed_completion_without_inflating_counts(tmp_path, monkeypatch, committed):
     manager, state, record, path = _owned(tmp_path, monkeypatch, stage="evaluation",
@@ -211,34 +186,6 @@ def _eta_manager(monkeypatch):
     state = {"id": "word", "status": "running"}
     job = {"task_id": "first", "stage": "positives"}
     return manager, state, job, clock
-
-
-def test_call_synthesis_eta_uses_saved_audio_through_repeated_gpu_checks(tmp_path, monkeypatch):
-    manager, state, record, path = _owned(tmp_path, monkeypatch, stage="positives")
-    state["settings"].update(originals=100, validation_originals=20)
-    clock, accepted = [0.0], [51]
-    monkeypatch.setattr(studio.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(manager, "_journal_counts", lambda journal: {
-        "passed": accepted[0] if journal.parent.name == "train" else 0, "attempts": accepted[0]})
-
-    def observe(stamp, count, phase, *, live_rate=999):
-        clock[0], accepted[0] = stamp, count
-        record.update(phase=phase, label="세부 활동", eta_eligible=phase == "tts_generation",
-                      worker_rate={"per_second": live_rate, "measured_at": studio.time.time()})
-        studio.write_json(path, record)
-        return manager.describe(state)
-
-    for values in ((0, 51, "tts_qualification"), (5, 61, "tts_generation")):
-        assert observe(*values)["eta_seconds"] is None
-    view = observe(15, 71, "tts_generation")
-    assert view["eta_seconds"] == pytest.approx(49 * 15 / 20)
-    for stamp, phase in ((17, "tts_prompt_preparation"), (21, "tts_qualification"), (24, "tts_finalizing")):
-        check = observe(stamp, 71, phase)
-        assert check["eta_seconds"] == view["eta_seconds"]
-        assert check["progress"] == view["progress"]
-    assert observe(25, 81, "tts_generation")["eta_seconds"] == pytest.approx(39 * 25 / 30)
-    stalled = observe(86, 81, "tts_qualification")
-    assert stalled["eta_seconds"] is None and stalled["progress"]["eta_eligible"] is True
 
 
 def test_eta_excludes_long_startup_and_waits_for_three_stable_intervals(monkeypatch):

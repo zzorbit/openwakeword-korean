@@ -14,6 +14,64 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def host_memory_headroom():
+    """Report current physical memory and, on Windows, additional commit."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes.wintypes import DWORD
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("length", DWORD), ("load", DWORD)] + [
+                (name, ctypes.c_uint64) for name in ("physical_total", "physical_available", "commit_total",
+                    "commit_available", "virtual_total", "virtual_available", "virtual_extended_available")
+            ]
+
+        state = MemoryStatus(length=ctypes.sizeof(MemoryStatus))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(state)):
+            return {"available_ram": state.physical_available, "windows_host_commit": state.commit_available}
+    elif hasattr(os, "sysconf"):
+        try:
+            return {"available_ram": int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))}
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def windows_job_commit_headroom():
+    """Bound additional commit by the usage peaks in the immediate Windows Job."""
+    if os.name != "nt":
+        return {}
+    import ctypes
+    from ctypes.wintypes import BOOL, DWORD, HANDLE
+
+    size_t = ctypes.c_size_t
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", DWORD),
+                    ("working_set_min", size_t), ("working_set_max", size_t), ("active_processes", DWORD),
+                    ("affinity", size_t), ("priority_class", DWORD), ("scheduling_class", DWORD)]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("basic", BasicLimits), ("io_counters", ctypes.c_uint64 * 6),
+                    ("process_limit", size_t), ("job_limit", size_t),
+                    ("process_peak", size_t), ("job_peak", size_t)]
+
+    query = ctypes.windll.kernel32.QueryInformationJobObject
+    query.argtypes = [HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD)]
+    query.restype = BOOL
+    limits = ExtendedLimits()
+    if not query(None, 9, ctypes.byref(limits), ctypes.sizeof(limits), None):
+        return {}
+    headroom = {}
+    # A process can be subject to either limit or both. The peaks may be higher
+    # than current use, so the resulting cache budget is deliberately conservative.
+    if limits.basic.flags & 0x200:  # JOB_OBJECT_LIMIT_JOB_MEMORY
+        headroom["windows_job_commit"] = max(0, limits.job_limit - limits.job_peak)
+    if limits.basic.flags & 0x100:  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        headroom["windows_process_commit"] = max(0, limits.process_limit - limits.process_peak)
+    return headroom
+
+
 def _retry_windows_sharing(operation, *, read_access=False):
     """Bound brief Windows file-access races without masking persistent errors."""
     for attempt in range(8):
@@ -59,27 +117,15 @@ def identity(value):
                                   separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def iter_rows(path, *, on_bytes=None):
-    """Stream JSONL, optionally reporting byte lengths after rows are consumed."""
+def iter_rows(path):
+    """Read JSONL in order without retaining a large window or feature journal."""
     path = Path(path)
     if not path.exists():
         return
-    if on_bytes is None:
-        with path.open(encoding="utf-8-sig") as stream:
-            for line in stream:
-                if line.strip():
-                    yield json.loads(line)
-        return
-    with path.open(encoding="utf-8", newline="") as stream:
-        done = 0
-        for number, raw in enumerate(stream, 1):
-            done += len(raw.encode("utf-8"))
-            line = raw.removeprefix("\ufeff") if number == 1 else raw
+    with path.open(encoding="utf-8-sig") as f:
+        for line in f:
             if line.strip():
                 yield json.loads(line)
-            if number % 256 == 0:
-                on_bytes(done)
-        on_bytes(done)
 
 
 def read_rows(path):

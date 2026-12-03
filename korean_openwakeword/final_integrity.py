@@ -24,6 +24,14 @@ Final TTS may be generated after freezing. Nonempty pre-reserved Final manifests
 are bound as well, so their sources cannot be swapped after inspecting a score.
 """
     root, config = load_project(project)
+    report_path = Path(development_report).resolve()
+    report = read_json(report_path)
+    return _freeze_input_bindings(root, config, report_path, report, digest(report_path),
+                                  digest(report_path.parent / "clips.json"))
+
+
+def _freeze_input_bindings(root, config, report_path, report, report_sha256, clips_sha256):
+    """Use the same project and report bytes that authorized adoption."""
     bindings = {}
     for pool, value in config["manifests"].items():
         path = resolved(root, value)
@@ -31,17 +39,15 @@ are bound as well, so their sources cannot be swapped after inspecting a score.
         if final and (not path.is_file() or not path.stat().st_size):
             continue
         bindings["manifest:" + pool] = {"path": str(path), "sha256": digest(path)}
-    report_path = Path(development_report).resolve()
-    bindings["development_report"] = {"path": str(report_path), "sha256": digest(report_path)}
+    bindings["development_report"] = {"path": str(report_path), "sha256": report_sha256}
     clips = report_path.parent / "clips.json"
-    bindings["development_clips"] = {"path": str(clips), "sha256": digest(clips)}
-    report = read_json(report_path)
+    bindings["development_clips"] = {"path": str(clips), "sha256": clips_sha256}
     if report.get("evaluation_manifest"):
         entry = report["evaluation_manifest"]
         path = bound_file(root, entry)
         if entry["sha256"] != report.get("manifest_sha256"):
             raise ValueError("Development manifest binding differs from its report")
-        bindings["external_development_manifest"] = {"path": str(path), "sha256": digest(path)}
+        bindings["external_development_manifest"] = {"path": str(path), "sha256": entry["sha256"]}
     return bindings
 
 

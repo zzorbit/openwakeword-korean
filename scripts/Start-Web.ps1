@@ -2,12 +2,13 @@ param(
     [string]$Workspace = (Join-Path $PSScriptRoot '..'),
     [ValidateRange(1, 65535)][int]$Port = 8793,
     [string]$WheelPath,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [string]$CacheRoot
 )
 $ErrorActionPreference = 'Stop'
 $kowwInstallRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $kowwWorkspaceRoot = (Resolve-Path -LiteralPath $Workspace).ProviderPath
-. (Join-Path $PSScriptRoot 'Use-ProjectStorage.ps1') -ProjectRoot $kowwWorkspaceRoot
+. (Join-Path $PSScriptRoot 'Use-ProjectStorage.ps1') -ProjectRoot $kowwWorkspaceRoot -CacheRoot $CacheRoot
 
 function Test-PythonCommand {
     param([string]$Executable, [string[]]$Arguments)

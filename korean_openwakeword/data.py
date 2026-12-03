@@ -48,34 +48,12 @@ def coverage_interval(row, start, end):
     return source_key(row), (start, end)
 
 
-def audit_project(project, check_files=True, include_final_files=False, extra_rows=None, *, verified_files=None,
-                  progress=None):
+def audit_project(project, check_files=True, include_final_files=False, extra_rows=None, *, verified_files=None):
     root, config = load_project(project)
     errors, totals = [], {}
-    manifests = {pool: resolved(root, manifest) for pool, manifest in config["manifests"].items()}
-    if progress is None:
-        collections = [(pool, iter_rows(path)) for pool, path in manifests.items()]
-    else:
-        def manifest_size(path):
-            try:
-                return path.stat().st_size
-            except FileNotFoundError:
-                return 0
-
-        sizes = {pool: manifest_size(path) for pool, path in manifests.items()}
-        total = sum(sizes.values())
-        progress("manifests", 0, total)
-        collections = []
-        offset = 0
-        for pool, path in manifests.items():
-            def on_bytes(done, before=offset, size=sizes[pool]):
-                progress("manifests", before + min(done, size), total)
-
-            collections.append((pool, iter_rows(path, on_bytes=on_bytes)))
-            offset += sizes[pool]
+    collections = [(pool, iter_rows(resolved(root, manifest))) for pool, manifest in config["manifests"].items()]
     if extra_rows:
         collections.append(("external_evaluation", extra_rows))
-    coverage = []
     with manifest_index(root) as index:
         for pool, rows in collections:
             count, has_final = 0, False
@@ -129,32 +107,10 @@ def audit_project(project, check_files=True, include_final_files=False, extra_ro
                         index.interval(pool, original, *interval)
                     except (ValueError, OSError, RuntimeError) as e:
                         errors.append(f"{pool}/{sid}: {e}")
-            measure = check_files and (not has_final or include_final_files)
-            if measure and progress is not None:
-                coverage.append(pool)
             totals[pool] = {"rows": count,
-                "unique_source_hours": index.unique_hours(pool) if measure and progress is None else None,
+                "unique_source_hours": index.unique_hours(pool) if check_files and (not has_final or include_final_files) else None,
                 "final_audio_opened": bool(include_final_files and has_final)}
-        source_checked = None
-        if progress is not None:
-            total_sources = sum(index.coverage_sources(pool) for pool in coverage)
-            checked_sources = 0
-            if total_sources:
-                progress("coverage", 0, total_sources)
-
-            def source_checked():
-                nonlocal checked_sources
-                checked_sources += 1
-                if checked_sources % 256 == 0 or checked_sources == total_sources:
-                    progress("coverage", checked_sources, total_sources)
-
-        for pool in coverage:
-            totals[pool]["unique_source_hours"] = index.unique_hours(pool, source_checked=source_checked)
-        if progress is not None:
-            progress("overlap", 0, 1)
         leaks = index.leaks()
-        if progress is not None:
-            progress("overlap", 1, 1)
     errors += [f"Cross-split {r['key']} leakage: {r['id']}" for r in leaks]
     return {"kind": "project_source_and_family_audit", "passed": not errors,
             "wakeword": config["wakeword"], "pools": totals, "errors": errors, "leaks": leaks,
@@ -172,7 +128,7 @@ def union_hours(intervals):
     return seconds / 3600
 
 
-def validate_admission(root, rows, config, role, smoke=False, *, verified_files=None):
+def validate_admission(root, rows, config, role, smoke=False):
     count = 0
     with manifest_index(root) as index:
         for row in rows:
@@ -180,10 +136,7 @@ def validate_admission(root, rows, config, role, smoke=False, *, verified_files=
             if row.get("split") != "train" or not source_key(row):
                 raise ValueError("Training inputs need immutable source IDs and train split")
             if index.unique("audio", (row["path"], row["sha256"])):
-                if verified_files is None:
-                    bound_file(root, row)
-                else:
-                    verified_files.inspect(root, row)
+                bound_file(root, row)
             if role == "positive":
                 if row.get("provenance") != "qwen_tts" or row.get("human_reference_used") is not False or row.get("text") != config["wakeword"]:
                     raise ValueError("Positive must be the standalone configured Qwen word without human reference")
@@ -215,10 +168,8 @@ def validate_admission(root, rows, config, role, smoke=False, *, verified_files=
 
 
 def prepare_windows(project, pool, output):
-    """Expand admitted public recordings into the project's windows without copying WAVs."""
+    """Expand admitted public recordings into fixed 2s windows without copying WAVs."""
     root, config = load_project(project)
-    from .training_context import clip_seconds, feature_frames
-    seconds = clip_seconds(feature_frames(config["runtime"]))
     if pool not in ("generic_negative", "korean_negative", "hard_negative"):
         raise ValueError("Only training Negative pools use fixed windows")
     source_manifest = resolved(root, config["manifests"][pool])
@@ -236,10 +187,10 @@ def prepare_windows(project, pool, output):
         for row in iter_rows(source_manifest):
             info = sf.info(resolved(root, row["path"]))
             a, b = float(row.get("start_s", 0)), float(row.get("end_s", info.duration))
-            for index in range(int(math.ceil((b - a) / seconds))):
-                start = a + index * seconds
+            for index in range(int(math.ceil((b - a) / 2))):
+                start = a + index * 2
                 entry = {**row, "sample_id": f"{row['sample_id']}_window{index:06d}",
-                         "start_s": start, "end_s": min(b, start + seconds), "window_policy": f"fixed_{seconds:g}s_no_audio_copy"}
+                         "start_s": start, "end_s": min(b, start + 2), "window_policy": "fixed_2s_no_audio_copy"}
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
                 count += 1
     return {"rows": count, "path": str(output), "sha256": digest(output),

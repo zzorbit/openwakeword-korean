@@ -10,6 +10,7 @@ import re
 import uuid
 
 from .common import digest, read_json, write_json
+from .web_page import RESULTS_VIEW_ASSETS, render_results_page
 
 
 _STUDIO_RESULT_AUDIO = ContextVar("studio_result_audio_project", default=None)
@@ -158,9 +159,9 @@ def export_site(evaluation, output, runtime_recommendations=None, *, audio_mode=
                 yield {**row, "path": path}
         viewer = write_paged_viewer(report, display_rows(), output)
         resources = files("korean_openwakeword") / "resources"
-        for source, destination in (("results_paged.html", "index.html"), ("results_paged.js", "results_paged.js"), ("results_ui.js", "results_ui.js"),
-                                    ("results_scope.js", "results_scope.js"), ("results.css", "results.css"), ("audio_listening.css", "audio_listening.css"), ("listening_player.js", "listening_player.js")):
-            (output / destination).write_bytes((resources / source).read_bytes())
+        (output / "index.html").write_bytes(render_results_page(resources, paged=True))
+        for name in (*RESULTS_VIEW_ASSETS, "results_paged.js"):
+            (output / name).write_bytes((resources / name).read_bytes())
         write_json(output / "provenance.json", {"evaluation_receipt_sha256": digest(evaluation / "receipt.json"),
             "audio": audio, "models": report["models"], "stage": report["stage"],
             "same_scored_WAVs": True, "new_inference_or_training": False,
@@ -174,8 +175,9 @@ def export_site(evaluation, output, runtime_recommendations=None, *, audio_mode=
         _copy_verified_audio(source, dest, row["sha256"], verified_sources, verified_destinations)
         row["path"] = "audio/" + name
     root = files("korean_openwakeword") / "resources"
-    for name in ("results.html", "results_scope.js", "results_ui.js", "results.js", "results.css", "audio_listening.css", "listening_player.js"):
-        (output / ("index.html" if name == "results.html" else name)).write_bytes((root / name).read_bytes())
+    (output / "index.html").write_bytes(render_results_page(root))
+    for name in (*RESULTS_VIEW_ASSETS, "results.js"):
+        (output / name).write_bytes((root / name).read_bytes())
     # Avoid an additional full JSON string for large evaluation manifests.
     with (output / "results-data.js").open("w", encoding="utf-8") as stream:
         stream.write('window.KOWW_RESULTS={"report": ')

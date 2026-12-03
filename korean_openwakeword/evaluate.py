@@ -21,7 +21,6 @@ from .runtime import WakeWordDetector, verify_bundle, bundle_candidates, deploym
 from .storage import project_storage
 from .evaluation_workers import EvaluationJournal, score_sessions, worker_plan
 from .streaming import VerifiedAudioFiles
-from .task_progress import emit as report_task_progress
 
 
 def reverb_condition(row):
@@ -326,7 +325,7 @@ def validate_cpu_prefix_import(project, bundle, manifest, output, stage, candida
     require(proof.get("source_checkpoint_binding") == prefix["source_binding"], "missing completed preflight lineage")
     require(proof.get("source_request") == receipt["source_request"], "preflight proof refers to another CPU request")
     backup_path = checked(receipt.get("cpu_prefix_backup"))
-    full_backup_path = checked(receipt.get("full_score_backup"))
+    checked(receipt.get("full_score_backup"))
     require(receipt["full_score_backup"]["sha256"] == receipt["source_frames"]["sha256"], "CPU full frame backup changed")
     with zipfile.ZipFile(backup_path) as archive:
         archived_code = {name.removeprefix("code_before/"): hashlib.sha256(archive.read(name)).hexdigest()
@@ -404,6 +403,10 @@ class EvaluationPaused(RuntimeError):
     """Scoring has stopped at a durable evaluation checkpoint."""
 
 
+class EvaluationCheckpointInvalid(ValueError):
+    """A resume attempt has missing or corrupt checkpoint artifacts."""
+
+
 def _verified_gpu_items(root, sources, paths, offsets, start):
     """Verify each remaining input immediately before consuming its PCM."""
     for index in range(start, len(sources)):
@@ -471,8 +474,14 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
     if resume:
         checkpoint_path = output / "_evaluation_work/checkpoint.json"
         if not checkpoint_path.is_file():
-            raise ValueError("No resumable evaluation checkpoint")
-        saved_binding = read_json(checkpoint_path).get("binding")
+            raise EvaluationCheckpointInvalid("No resumable evaluation checkpoint")
+        try:
+            checkpoint = read_json(checkpoint_path)
+        except (ValueError, FileNotFoundError) as error:
+            raise EvaluationCheckpointInvalid(str(error)) from error
+        if not isinstance(checkpoint, dict):
+            raise EvaluationCheckpointInvalid("Invalid evaluation checkpoint metadata")
+        saved_binding = checkpoint.get("binding")
         for saved_backend in ("cpu", "cuda"):
             if saved_binding == _scoring_binding(package, candidate, stage, smoke, inputs, calls_need_sort,
                     backend=saved_backend, gpu_batch_size=gpu_batch_size):
@@ -502,30 +511,9 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
             raise ValueError("Final cannot be a smoke run")
     # Reuse this operation's full hash/header checks from the split audit in
     # the format/offset pass below. No evidence is reused across evaluations.
-    total_sources = len(sources)
-
-    def report_validation(label, done, total, unit):
-        report_task_progress("evaluation_input_validation", label, done, total, unit, eta_eligible=False)
-
-    def report_audit(check, done, total):
-        label, unit = {
-            "manifests": ("평가 음원 검증 · 원본 목록", "bytes"),
-            "coverage": ("평가 자료 원본 구간 합산", "개 원본"),
-            "overlap": ("학습·평가 자료 중복 확인", "회"),
-        }[check]
-        report_validation(label, done, total, unit)
-
-    def evaluation_audio_rows():
-        report_validation("평가 음원 검증", 0, total_sources, "개 음원")
-        for checked, row in enumerate(sources, 1):
-            yield row
-            if checked % 256 == 0 or checked == total_sources:
-                report_validation("평가 음원 검증", checked, total_sources, "개 음원")
-
     verified_files = VerifiedAudioFiles()
-    audit = audit_project(project, include_final_files=stage == "final",
-                          extra_rows=evaluation_audio_rows() if sources else None,
-                          verified_files=verified_files, progress=report_audit)
+    audit = audit_project(project, include_final_files=stage == "final", extra_rows=sources,
+                          verified_files=verified_files)
     if not audit["passed"]:
         raise ValueError("Source/family split audit failed: " + str(audit["errors"][:3]))
     if not sources:
@@ -544,8 +532,7 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
         raise ValueError("Actual human call recordings are Final-only; do not select models/runtime with them")
     negative_sources, negative_hashes = set(), set()
     paths, offsets = [], [0]
-    report_validation("평가 음원 형식 확인", 0, total_sources, "개 음원")
-    for checked, row in enumerate(sources, 1):
+    for row in sources:
         if row["split"] != ("validation" if stage == "development" else "final"):
             raise ValueError("Evaluation stage/split mismatch")
         if row.get("kind") not in ("positive", "negative"):
@@ -564,8 +551,6 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
             raise ValueError("Scored WAV must already be mono16kHz PCM16; no playback-only gain")
         paths.append(path)
         offsets.append(offsets[-1] + info.frames // 1280)
-        if checked % 256 == 0 or checked == total_sources:
-            report_validation("평가 음원 형식 확인", checked, total_sources, "개 음원")
     verified_files.clear()
     runtime = package["runtime"]
     model_ids = [row["id"] for row in candidates]
@@ -583,8 +568,16 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
         if ((output / "receipt.json").exists()
                 or (not resume and any(path.name != ".writer.lock" for path in output.iterdir()))):
             raise ValueError("Evaluation outputs are immutable; choose a new directory (or resume an incomplete run explicitly)")
-        journal = EvaluationJournal(output, binding, offsets, model_ids, resume=resume,
-                                   checkpoint_every=None if backend == "cuda" else 32)
+        try:
+            journal = EvaluationJournal(output, binding, offsets, model_ids, resume=resume,
+                                       checkpoint_every=None if backend == "cuda" else 32)
+        except (ValueError, FileNotFoundError, KeyError, EOFError) as error:
+            # At this point the model, input files and writer lock have been checked.
+            # Keep contract changes and lack of disk space visible to the caller.
+            if not resume or str(error).startswith(("Evaluation resume inputs/model/runtime changed",
+                                                     "Insufficient project disk space")):
+                raise
+            raise EvaluationCheckpointInvalid(str(error)) from error
         try:
             execution["resumed_sessions"] = journal.resumed_sessions
             # Enter scoring before computing a potentially long first batch.
@@ -599,6 +592,9 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
                     raise EvaluationPaused("평가를 일시정지했습니다.")
 
             def finish_gpu_group():
+                decision = execution["gpu"].pop("last_group_dispatch", None)
+                if decision is not None:
+                    journal.record_gpu_dispatch(decision)
                 journal.commit()
                 check_pause()
 
@@ -626,6 +622,8 @@ def evaluate(project, bundle, output, stage="development", manifest=None, smoke=
                 scored.close()
             journal.publish_scores()
             clips = journal.clips
+            if backend == "cuda" and journal.gpu_dispatch is not None:
+                execution["gpu"]["dispatch_audit"] = journal.gpu_dispatch
         finally:
             journal.close()
         execution["scoring_and_cache_seconds"] = time.perf_counter() - started

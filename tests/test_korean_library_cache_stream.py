@@ -4,6 +4,7 @@ The reference verify_cache below is frozen from canonical features.py SHA
 2633af416d421e41bff36874b87a1220b6785008693bcab30664ae01db6c1d8a.
 """
 from pathlib import Path
+import os
 import struct
 
 import numpy as np
@@ -72,6 +73,92 @@ def update_payload_sha(directory, path):
     meta = read_json(directory / "metadata.json")
     meta["feature_sha256"] = digest(path)
     write_json(directory / "metadata.json", meta)
+
+
+@pytest.mark.parametrize("route", ["fused", "verified", "fortran"])
+def test_import_generic_binds_identical_rows_and_metadata_with_or_without_hash_evidence(tmp_path, monkeypatch, route):
+    from korean_openwakeword import assets, downloads
+
+    values = np.zeros((3, 16, 96), np.float16, order="F" if route == "fortran" else "C")
+    values[:, 0, 1] = np.nextafter(np.float16(0), np.float16(1))
+    values[0, 0, :2] = [np.finfo(np.float16).min, np.finfo(np.float16).max]
+    source = tmp_path / "publisher.npy"
+    with source.open("wb") as stream:
+        np.save(stream, values, allow_pickle=False)
+        stream.write(b"trailer bytes belong to the digest")
+    expected = digest(source)
+    monkeypatch.setattr(assets, "GENERIC_SHA", expected)
+    monkeypatch.setattr(assets, "_GENERIC_ROWS", len(values))
+    monkeypatch.setattr(assets, "_GENERIC_SCAN_ROWS", 2)
+    cache = downloads.VerificationCache()
+    if route == "verified":
+        downloads.verify_checksum(source, "sha256", expected, verification_cache=cache)
+    calls = []
+    original = downloads.verify_checksum
+
+    def separate_checksum(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(downloads, "verify_checksum", separate_checksum)
+    frontend = {"model_sha256": {"melspectrogram": "test-mel", "embedding_model": "test-embedding"}}
+    progress = []
+    output = tmp_path / "generic"
+    imported = assets.import_generic(source, output, frontend, verification_cache=cache, progress=progress.append)
+    assert imported == read_json(output / "metadata.json")
+    assert imported["feature_sha256"] == digest(source) == expected
+    assert imported["canonical_frontend_assets"] == frontend["model_sha256"]
+    assert imported["feature_rows"] == imported["scanned_rows"] == len(values)
+    assert imported["role"] == "generic_negative" and imported["split"] == "train"
+    assert imported["quality_review"] == "accepted" and imported["imported_precomputed"] is True
+    assert cache.matches(source, "sha256", expected)
+    assert bool(calls) == (route != "fused")
+    assert any(update.get("includes_quality_scan") for update in progress) == (route == "fused")
+    assert any(update.get("verification_reused") for update in progress) == (route == "verified")
+    assert progress[-1]["phase"] == "quality" and progress[-1]["done"] == len(values)
+
+
+@pytest.mark.parametrize("value", [-0.0, -7.5, np.nan, np.inf])
+@pytest.mark.parametrize("verified", [True, False])
+def test_import_generic_keeps_quality_errors_and_hash_evidence_for_rejected_rows(tmp_path, monkeypatch, value, verified):
+    from korean_openwakeword import assets, downloads
+
+    values = np.full((3, 16, 96), value, dtype=np.float16)
+    if value == 0:
+        values[:, :, 0] = 0.0  # Positive and negative zero still form a constant row.
+    source = tmp_path / "publisher.npy"
+    np.save(source, values, allow_pickle=False)
+    expected = digest(source)
+    monkeypatch.setattr(assets, "GENERIC_SHA", expected)
+    monkeypatch.setattr(assets, "_GENERIC_ROWS", len(values))
+    cache = downloads.VerificationCache()
+    if verified:
+        downloads.verify_checksum(source, "sha256", expected, verification_cache=cache)
+    output = tmp_path / "generic"
+    with pytest.raises(ValueError, match="Nonfinite/degenerate Generic feature row"):
+        assets.import_generic(source, output, {"model_sha256": {}}, verification_cache=cache)
+    assert cache.matches(source, "sha256", expected)
+    assert not output.exists()
+
+
+def test_import_generic_never_reuses_stale_hash_and_prioritizes_sha_over_quality(tmp_path, monkeypatch):
+    from korean_openwakeword import assets, downloads
+
+    source = tmp_path / "publisher.npy"
+    np.save(source, np.full((3, 16, 96), np.nan, dtype=np.float16), allow_pickle=False)
+    expected = digest(source)
+    cache = downloads.VerificationCache()
+    downloads.verify_checksum(source, "sha256", expected, verification_cache=cache)
+    info = source.stat()
+    np.save(source, np.zeros((3, 16, 96), dtype=np.float16), allow_pickle=False)
+    os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+    monkeypatch.setattr(assets, "GENERIC_SHA", expected)
+    monkeypatch.setattr(assets, "_GENERIC_ROWS", 3)
+    output = tmp_path / "generic"
+    with pytest.raises(ValueError, match="Incomplete/altered asset checksum; preserve file for diagnosis or resume"):
+        assets.import_generic(source, output, {"model_sha256": {}}, verification_cache=cache)
+    assert not cache.matches(source, "sha256", expected)
+    assert not output.exists()
 
 
 def assert_rejected_by_both(directory, message=None):
@@ -169,6 +256,37 @@ def test_tail_bytes_are_hashed_without_being_treated_as_extra_array_elements(tmp
     directory, _, _ = cache(tmp_path, np.ones((3, 16, 96), np.float32), trailer=trailer)
     monkeypatch.setattr(features, "FEATURE_SCAN_BLOCK_BYTES", 7)
     assert legacy_verify_cache(directory) == features.verify_cache(directory)
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_optional_gpu_copy_sees_only_complete_c_order_rows(tmp_path, monkeypatch, order):
+    values = np.array(np.arange(5 * 16 * 96).reshape(5, 16, 96) / 64, dtype=np.float16, order=order)
+    _, path, meta = cache(tmp_path, values, trailer=b"outside the array")
+    monkeypatch.setattr(features, "FEATURE_SCAN_BLOCK_BYTES", 9500)
+    copied = []
+    shape, dtype = features._verify_feature_payload(path, meta["feature_sha256"], len(values),
+                                                    prepare_copy=lambda header: copied.append)
+    assert shape == values.shape and dtype == values.dtype
+    if order == "C":
+        assert [len(block) for block in copied] == [3, 2]
+        assert np.concatenate(copied).tobytes() == values.tobytes()
+    else:
+        assert not copied
+
+
+def test_optional_gpu_copy_preserves_pause_and_rejects_a_changed_tail(tmp_path, monkeypatch):
+    values = np.ones((3, 16, 96), dtype=np.float16)
+    _, path, meta = cache(tmp_path, values, trailer=b"trailer")
+    monkeypatch.setattr(features, "FEATURE_SCAN_BLOCK_BYTES", 4)
+    copied = []
+    with pytest.raises(features.FeatureGenerationPaused):
+        features._verify_feature_payload(path, meta["feature_sha256"], len(values),
+                                         pause_requested=lambda: bool(copied), prepare_copy=lambda header: copied.append)
+    assert len(copied) == 1 and len(copied[0]) == 1
+    with path.open("ab") as stream:
+        stream.write(b"changed")
+    with pytest.raises(ValueError, match="Feature payload hash changed"):
+        features._verify_feature_payload(path, meta["feature_sha256"], len(values), prepare_copy=lambda header: copied.append)
 
 
 @pytest.mark.parametrize("case", ["journal_hash", "contract_hash", "row_count", "row_order", "round_count", "repeated_seed", "repeated_pcm"])

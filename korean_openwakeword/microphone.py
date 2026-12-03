@@ -204,6 +204,8 @@ def make_server(service, port=8792):
     resources = files("korean_openwakeword") / "resources"
     routes = {"/": ("microphone.html", "text/html; charset=utf-8"),
               "/listening_player.js": ("listening_player.js", "text/javascript; charset=utf-8"),
+              "/desktop_layout.css": ("desktop_layout.css", "text/css; charset=utf-8"),
+              "/desktop_layout.js": ("desktop_layout.js", "text/javascript; charset=utf-8"),
               "/microphone.js": ("microphone.js", "text/javascript; charset=utf-8"),
               "/microphone_worklet.js": ("microphone_worklet.js", "text/javascript; charset=utf-8"),
               "/microphone.css": ("microphone.css", "text/css; charset=utf-8")}

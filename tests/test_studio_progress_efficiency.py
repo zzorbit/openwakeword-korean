@@ -32,6 +32,27 @@ def test_changed_source_digest_cannot_reuse_a_previous_contract(monkeypatch):
     assert after["stages"]["training"] != before["stages"]["training"]
 
 
+@pytest.mark.parametrize("compatible", [False, True])
+def test_manager_only_rehashes_for_an_available_reference_review_projection(tmp_path, monkeypatch, compatible):
+    names = ("pilot.py", "reference_voice_review.py")
+    files = dict(zip(names, studio._REFERENCE_REVIEW_COMPATIBLE_FILES)) if compatible else {}
+    current, projected = {"files": files}, {"files": {"pilot.py": "previous"}}
+    calls = []
+
+    def contract(*, legacy_reference_review=False):
+        calls.append(legacy_reference_review)
+        return projected if legacy_reference_review else current
+
+    monkeypatch.setattr(studio, "_implementation", lambda: "implementation")
+    monkeypatch.setattr(studio, "_execution_contract", contract)
+    manager = studio.StudioManager(tmp_path)
+    try:
+        assert calls == ([False, True] if compatible else [False])
+        assert manager._pre_reference_review_contract == (projected if compatible else None)
+    finally:
+        manager.close()
+
+
 def _active_checkpoint(tmp_path, monkeypatch, count=48032):
     manager, state, _ = _fixture(tmp_path, b"Evaluate development: 48000/48137 (CUDA batch=128, CPU rechecked=443)\n")
     state["job"]["started_at"] = "2026-01-01T00:00:00+00:00"

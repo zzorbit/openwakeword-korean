@@ -42,10 +42,6 @@ VOICE_FILL_SCHEDULE = "same_voice_fill_cuda4_v1"
 PREFLIGHT_BATCH_POLICY = "preflight_mixed_voice_cuda4_v1"
 EAGER_VOICE_FILL_POLICY = "same_voice_cuda_graph_or_eager_v1"
 CALL_BATCH_SIZE = 4
-PREFLIGHT_WIDE_BATCH_POLICY = "preflight_mixed_voice_cuda10_v1"
-PRODUCTION_WIDE_BATCH_POLICY = "same_voice_cuda_graph8_v1"
-PREFLIGHT_BATCH_SIZE = 10
-PRODUCTION_BATCH_SIZE = 8
 ORIGINAL_ATTEMPTS = 3
 CLONE_ATTEMPTS = 6
 _MAX_CALL_DURATION_S = 8
@@ -81,12 +77,12 @@ def _clone_reference_evidence_sha256():
     return CONDITIONING_ONLY_REFERENCE_DIGESTS.get(current, current)
 
 
-def technical_qc(samples, rate, *, max_length=1.84):
-    qc, converted, _ = _technical_qc(samples, rate, max_length=max_length)
+def technical_qc(samples, rate):
+    qc, converted, _ = _technical_qc(samples, rate)
     return qc, converted
 
 
-def _technical_qc(samples, rate, *, max_length=1.84):
+def _technical_qc(samples, rate):
     samples = np.asarray(samples, dtype=np.float64)
     reasons = []
     if samples.ndim != 1 or not len(samples) or not np.isfinite(samples).all():
@@ -110,7 +106,7 @@ def _technical_qc(samples, rate, *, max_length=1.84):
             mask = active_speech_mask(mono, 0, len(mono) / 16000)
             ranges = mask_intervals(mask)
             bounds = [max(0, ranges[0][0] - .04), min(len(mono) / 16000, ranges[-1][1] + .04)]
-            if bounds[1] - bounds[0] > max_length:
+            if bounds[1] - bounds[0] > 1.84:
                 reasons.append("does_not_fit_full_call_feature_window")
         except ValueError:
             reasons.append("no_active_audio")
@@ -118,12 +114,12 @@ def _technical_qc(samples, rate, *, max_length=1.84):
             "boundary_method": "energy_envelope_candidate_no_semantic_STT", "pronunciation_listened": False}, (mono, bounds), ranges
 
 
-def encode_candidate_pcm16(converted, qc, **limits):
+def encode_candidate_pcm16(converted, qc):
     """Check the waveform that will be persisted before accepting an attempt."""
     samples, bounds = converted
     encoded = pcm16(np.clip(samples, -1, 1))
     if qc["passed"]:
-        saved_qc, (_, bounds) = technical_qc(encoded.astype(np.float64) / 32768.0, 16000, **limits)
+        saved_qc, (_, bounds) = technical_qc(encoded.astype(np.float64) / 32768.0, 16000)
         if not saved_qc["passed"]:
             qc["passed"] = False
             qc["reasons"].extend(saved_qc["reasons"])
@@ -244,7 +240,7 @@ def short_clone_hit_limit(waveform, rate, token_limit):
             and np.size(waveform) >= (token_limit - 1) * _QWEN_CODEC_FRAME_SAMPLES - 1)
 
 
-def check_short_clone_audio(waveform, rate, token_limit, termination, **limits):
+def check_short_clone_audio(waveform, rate, token_limit, termination):
     """Reject incomplete inference and excessive inside pauses, preserving quiet syllables."""
     stop = termination.get("termination", "unobserved")
     failure = None
@@ -266,7 +262,7 @@ def check_short_clone_audio(waveform, rate, token_limit, termination, **limits):
                 if start or end < len(samples):
                     trim = {"leading_samples": start, "trailing_samples": len(samples) - end, "sample_rate": rate}
                     waveform = samples[start:end]
-    qc, converted, intervals = _technical_qc(waveform, rate, **limits)
+    qc, converted, intervals = _technical_qc(waveform, rate)
     if converted is None:
         return waveform, qc, converted
     if trim is not None:
@@ -582,10 +578,8 @@ def call_generation_location(root, split, staged_scope):
 
 
 def call_generation_contract(config, split, references, pilot, method, staged_scope=None):
-    from .training_context import pronunciation_limits
     contract = {"word": config["wakeword"], "split": split, "tts": config["tts"], "method": method,
-                "references": references, "pilot": pilot, "implementation_sha256": _generation_evidence_sha256(),
-                **({"pronunciation_limits": limits} if (limits := pronunciation_limits(config)) else {})}
+                "references": references, "pilot": pilot, "implementation_sha256": _generation_evidence_sha256()}
     if staged_scope is not None:
         contract["staged_scope"] = staged_scope
     if method == "clone":
@@ -625,26 +619,17 @@ def _batch_identity(config, split, slots, scope_id, contract_id, policy=VOICE_FI
 def _validate_batch_entry(config, split, row, reference_count, scope, scope_id, contract_id):
     batch = row["cuda_batch"]
     slots = batch.get("slots") if isinstance(batch, dict) else None
-    scope_policy = _call_batch_policy(scope)
-    policy = batch.get("policy") if isinstance(batch, dict) else None
-    size = CALL_BATCH_SIZE
-    # The wider dispatch is recorded per batch, so a resumed scope can retain
-    # all previously committed rows and their original seeds and identities.
-    if scope_policy == PREFLIGHT_BATCH_POLICY and policy == PREFLIGHT_WIDE_BATCH_POLICY:
-        size = PREFLIGHT_BATCH_SIZE
-    elif scope_policy == EAGER_VOICE_FILL_POLICY and policy == PRODUCTION_WIDE_BATCH_POLICY:
-        size = PRODUCTION_BATCH_SIZE
-    elif not scope_policy or policy != scope_policy:
-        raise ValueError("CUDA clone batch identity changed")
-    if (row.get("attempt") != 0 or not isinstance(slots, list) or len(slots) != size
+    policy = _call_batch_policy(scope)
+    if (not policy or row.get("attempt") != 0
+            or not isinstance(slots, list) or len(slots) != CALL_BATCH_SIZE
             or any(type(slot) is not int or slot < 0 for slot in slots) or row.get("slot") not in slots):
         raise ValueError("CUDA clone batch identity changed")
-    if scope_policy == PREFLIGHT_BATCH_POLICY:
-        aligned = (slots[0] % size == 0 and slots[-1] < reference_count
-                   and slots == list(range(slots[0], slots[0] + size)))
+    if policy == PREFLIGHT_BATCH_POLICY:
+        aligned = (slots[0] % CALL_BATCH_SIZE == 0 and slots[-1] < reference_count
+                   and slots == list(range(slots[0], slots[0] + CALL_BATCH_SIZE)))
     else:
-        aligned = (slots[0] // reference_count % size == 0
-                   and slots == [slots[0] + index * reference_count for index in range(size)])
+        aligned = (slots[0] // reference_count % CALL_BATCH_SIZE == 0
+                   and slots == [slots[0] + index * reference_count for index in range(CALL_BATCH_SIZE)])
     if not aligned or batch != _batch_identity(config, split, slots, scope_id, contract_id, policy):
         raise ValueError("CUDA clone batch identity changed")
     ending = row.get("ending_boundary_qc", {})
@@ -687,7 +672,7 @@ def _recover_call_batch(root, output, config, split, references, scope, scope_id
     intent = read_json(pending)
     contract_id = identity(settings)
     rows = intent.get("rows") if isinstance(intent, dict) else None
-    if (not isinstance(rows, list) or not rows or intent.get("contract_id") != contract_id
+    if (not isinstance(rows, list) or len(rows) != CALL_BATCH_SIZE or intent.get("contract_id") != contract_id
             or read_json(output / "contract.json") != settings or not _call_batch_policy(scope)):
         raise ValueError("Pending CUDA clone batch does not belong to this generation contract")
     for row in rows:
@@ -871,7 +856,7 @@ def validate_call_rows(root, config, split, references, rows, context, *, scope=
         if row.get("qc", {}).get("passed") is True:
             passing[slot] = row
     if any(list(slots) != recorded for slots, recorded in batches.items()):
-        raise ValueError("CUDA clone batch journal does not contain the whole batch in order")
+        raise ValueError("CUDA clone batch journal does not contain all four outputs in order")
     return passing, counts
 
 
@@ -910,8 +895,6 @@ class CallGenerationPaused(Exception):
 def generate(project, split="train", limit=None, pilot=False, method="clone", model=None, *,
              staged_scope=None, attempt_ceiling=None, excluded_sha256=(), pause_requested=None):
     root, config = load_project(project)
-    from .training_context import pronunciation_limits
-    limits = pronunciation_limits(config)
     if split not in ("train", "validation", "final") or method not in ("clone", "design") or limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("Use a valid split/method and a positive generation limit")
     if split == "final" and not (root / "final_lock.json").exists():
@@ -1059,7 +1042,7 @@ def generate(project, split="train", limit=None, pilot=False, method="clone", mo
             seed = _attempt_seed(config, split, slot, attempt, scope_id)
             if check_ending:
                 # Keep the existing waveform rules for already-frozen plans.
-                qc, converted = technical_qc(waveform, rate, **limits)
+                qc, converted = technical_qc(waveform, rate)
                 stop = termination["termination"]
                 if converted is not None:
                     if stop == "token_limit" or stop == "unobserved" and short_clone_hit_limit(waveform, rate, token_limit):
@@ -1069,7 +1052,7 @@ def generate(project, split="train", limit=None, pilot=False, method="clone", mo
                         qc["passed"] = False
                         qc["reasons"].append("generation_stopped_without_eos")
             else:
-                waveform, qc, converted = check_short_clone_audio(waveform, rate, token_limit, termination, **limits)
+                waveform, qc, converted = check_short_clone_audio(waveform, rate, token_limit, termination)
             if converted is None and method != "clone":
                 raise ValueError("Nonfinite/empty TTS output; cannot persist or silently accept")
             path, sha, bounds = None, None, None
@@ -1080,7 +1063,7 @@ def generate(project, split="train", limit=None, pilot=False, method="clone", mo
             elif token_limit is not None:
                 ending = {"policy": CALL_BOUNDARY_POLICY, **termination, "synthesized": None, "stored_pcm": None}
             if converted is not None:
-                samples, bounds = encode_candidate_pcm16(converted, qc, **limits)
+                samples, bounds = encode_candidate_pcm16(converted, qc)
                 if ending:
                     ending["synthesized"] = _ending_signal(waveform, int(rate))
                     ending["stored_pcm"] = _ending_signal(samples, 16000, pcm=True)
@@ -1204,20 +1187,23 @@ def generate(project, split="train", limit=None, pilot=False, method="clone", mo
                 remaining[reference_index] -= 1
             progress()
 
-        def run_batch(slots, batches_left, generate_batch, dispatch_policy):
+        def run_batch(slots, batches_left, generate_batch):
             check_pause()
             indexes = [slot % len(references) for slot in slots]
             reference = references[indexes[0]]
-            batch = _batch_identity(config, split, slots, scope_id, generation_contract_id, dispatch_policy)
+            batch = _batch_identity(config, split, slots, scope_id, generation_contract_id, batch_policy)
             _seed(_attempt_seed(config, split, slots[0], 0, scope_id))
             generation = clone_options(reference)
             if mixed_preflight:
                 generation["voice_clone_prompts"] = [clone_options(references[index])["voice_clone_prompt"]
                                                         for index in indexes]
                 del generation["voice_clone_prompt"]
+                from .tts_runtime import CloneRuntime
+                if isinstance(model, CloneRuntime):
+                    generation["expected_batches"] = batches_left
             else:
                 generation["expected_reuses"] = batches_left
-                if dispatch_policy == EAGER_VOICE_FILL_POLICY:
+                if batch_policy == EAGER_VOICE_FILL_POLICY:
                     generation["allow_eager"] = True
             started = time.perf_counter()
             with generation_attempt() as timing:
@@ -1225,11 +1211,11 @@ def generate(project, split="train", limit=None, pilot=False, method="clone", mo
             if result is None:
                 return
             wavs, rate, token_limit, endings = result
-            if (len(wavs) != len(slots) or len(endings) != len(slots)
+            if (len(wavs) != CALL_BATCH_SIZE or len(endings) != CALL_BATCH_SIZE
                     or type(token_limit) is not int
                     or any(ending.get("token_limit") != token_limit for ending in endings)):
                 raise ValueError("CUDA clone batch did not return one bounded result per slot")
-            synthesis_share = (time.perf_counter() - started) / len(slots)
+            synthesis_share = (time.perf_counter() - started) / CALL_BATCH_SIZE
             published = []
             for slot, index, waveform, termination in zip(slots, indexes, wavs, endings, strict=True):
                 axes = clone_axes(references[index])
@@ -1249,33 +1235,21 @@ def generate(project, split="train", limit=None, pilot=False, method="clone", mo
                 timing.committed(sum(row["qc"]["passed"] for row in published))
             progress()
 
-        allowed = set(runnable)
-
-        def unattempted(slots, size):
-            return len(slots) == size and all(slot in allowed and attempts_by_slot[slot] == 0 for slot in slots)
-
         if same_voice_fill:
             generate_batch = getattr(model, "generate_short_clone_batch", None)
-            generate_wide = getattr(model, "generate_short_clone_wide_batch", None)
+            allowed = set(runnable)
             reference_count = len(references)
             for reference_index, reference in enumerate(references):
                 assigned = list(range(reference_index, target, reference_count))
                 groups = [assigned[start:start + CALL_BATCH_SIZE] for start in range(0, len(assigned), CALL_BATCH_SIZE)]
-                normal_ending = not requires_ending_check(staged_scope, reference["voice_family_id"])
-                batch_groups = {index for index, slots in enumerate(groups) if normal_ending
-                                and callable(generate_batch) and unattempted(slots, CALL_BATCH_SIZE)}
-                wide_groups = {index for index in range(0, len(groups) - 1, 2) if normal_ending
-                               and batch_policy == EAGER_VOICE_FILL_POLICY and callable(generate_wide)
-                               and unattempted(groups[index] + groups[index + 1], PRODUCTION_BATCH_SIZE)}
+                batch_groups = {index for index, slots in enumerate(groups)
+                                if generate_batch is not None and not requires_ending_check(staged_scope, reference["voice_family_id"])
+                                and len(slots) == CALL_BATCH_SIZE
+                                and all(slot in allowed and attempts_by_slot[slot] == 0 for slot in slots)}
                 batches_left = len(batch_groups)
-                wide_left = len(wide_groups)
                 for index, slots in enumerate(groups):
-                    if index in wide_groups:
-                        run_batch(slots + groups[index + 1], wide_left, generate_wide, PRODUCTION_WIDE_BATCH_POLICY)
-                        wide_left -= 1
                     if index in batch_groups:
-                        if unattempted(slots, CALL_BATCH_SIZE):
-                            run_batch(slots, batches_left, generate_batch, batch_policy)
+                        run_batch(slots, batches_left, generate_batch)
                         batches_left -= 1
                     for slot in slots:
                         if slot in allowed and slot not in by_slot:
@@ -1286,22 +1260,19 @@ def generate(project, split="train", limit=None, pilot=False, method="clone", mo
                     break
         elif mixed_preflight:
             generate_batch = getattr(model, "generate_short_clone_mixed_voice_batch", None)
-            generate_wide = getattr(model, "generate_short_clone_wide_mixed_voice_batch", None)
-            window = PREFLIGHT_BATCH_SIZE if callable(generate_wide) else CALL_BATCH_SIZE
-
-            def preflight_batchable(slots, size):
-                return unattempted(slots, size) and all(not requires_ending_check(
-                    staged_scope, references[slot]["voice_family_id"]) for slot in slots)
-
-            for first in range(0, target, window):
-                stop = min(first + window, target)
-                if window == PREFLIGHT_BATCH_SIZE and preflight_batchable(range(first, stop), window):
-                    run_batch(list(range(first, stop)), None, generate_wide, PREFLIGHT_WIDE_BATCH_POLICY)
-                for slot in range(first, stop):
-                    if callable(generate_batch) and slot % CALL_BATCH_SIZE == 0:
-                        group = list(range(slot, min(slot + CALL_BATCH_SIZE, stop)))
-                        if preflight_batchable(group, CALL_BATCH_SIZE):
-                            run_batch(group, None, generate_batch, batch_policy)
+            allowed = set(runnable)
+            groups = [range(first, min(first + CALL_BATCH_SIZE, target))
+                      for first in range(0, target, CALL_BATCH_SIZE)]
+            batch_groups = {slots.start for slots in groups
+                            if generate_batch is not None and len(slots) == CALL_BATCH_SIZE and all(
+                        slot in allowed and attempts_by_slot[slot] == 0 and not requires_ending_check(
+                            staged_scope, references[slot]["voice_family_id"]) for slot in slots)}
+            batches_left = len(batch_groups)
+            for slots in groups:
+                if slots.start in batch_groups:
+                    run_batch(list(slots), batches_left, generate_batch)
+                    batches_left -= 1
+                for slot in slots:
                     if slot in allowed and slot not in by_slot:
                         run_single(slot)
         else:

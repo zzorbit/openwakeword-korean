@@ -176,6 +176,27 @@ def test_start_web_cmd_installs_and_reuses_venv_with_workspace_arguments(launche
     assert_launched(log, install, workspace, port=8893, count=2)
 
 
+def test_start_web_cmd_forwards_cache_override_to_ready_app(launcher, tmp_path):
+    install, scripts, wheels, log, env = launcher
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    venv = install / ".venv"
+    subprocess.run([sys._base_executable, "-I", "-m", "venv", "--without-pip", str(venv)],
+                   check=True, capture_output=True, timeout=30)
+    app = make_wheel(wheels, "korean_openwakeword", "0.33.2", WEB_STUB)
+    frontend = make_wheel(wheels, "openwakeword", "0.6.0")
+    for wheel in (app, frontend):
+        with ZipFile(wheel) as archive:
+            archive.extractall(venv / "Lib" / "site-packages")
+
+    args = ["-Workspace", str(workspace), "-CacheRoot", "separate cache", "-NoBrowser"]
+    result = run_cmd(scripts / "Start-Web.cmd", args, cwd=tmp_path, env=env)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    call = json.loads(log.read_text(encoding="utf-8"))
+    assert Path(call["cache"]) == workspace / "separate cache"
+    assert Path(call["temp"]) == workspace / "separate cache/tmp"
+
+
 def test_start_web_retries_incomplete_dependency_install(launcher, tmp_path):
     install, scripts, wheels, log, env = launcher
     make_wheel(install, "korean_openwakeword", "0.33.2", WEB_STUB)

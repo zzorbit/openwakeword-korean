@@ -11,7 +11,7 @@
   <style id="studio-boot-critical">
     html:not([data-studio-boot="ready"]){background:#171a1f;color:#e3e7ec}
     html:not([data-studio-boot="ready"]) body{overflow:hidden}
-    html:not([data-studio-boot="ready"]) body>:not(#studio-boot){visibility:hidden!important;opacity:0!important;pointer-events:none!important}
+    html:not([data-studio-boot="ready"]) body>:not(#studio-boot,.pc-access-notice){visibility:hidden!important;opacity:0!important;pointer-events:none!important}
     #studio-boot{position:fixed;inset:0;z-index:10000;isolation:isolate;overflow:hidden;display:grid;place-items:center;padding:24px;background:#171a1f;color:#dce3ed;font:400 18px/26px system-ui,"Malgun Gothic",sans-serif}
     .story-atmosphere{position:absolute;inset:0;z-index:-1;pointer-events:none;isolation:isolate}
     .story-background-state{position:absolute;inset:0;z-index:-1;pointer-events:none;isolation:isolate;background-color:#171a1f}
@@ -33,6 +33,8 @@
     @media(prefers-reduced-motion:reduce){.studio-boot-dots i{animation:none;opacity:.7}}
     html[data-studio-boot="ready"] #studio-boot{visibility:hidden;opacity:0;pointer-events:none}
   </style>
+  <link rel="stylesheet" href="/desktop_layout.css">
+  <script src="/desktop_layout.js"></script>
   <link rel="stylesheet" href="/studio.css">
   <link rel="stylesheet" href="/studio_story.css">
   <link rel="stylesheet" href="/audio_listening.css">
@@ -41,6 +43,7 @@
   <script src="/studio.js" defer></script>
 </head>
 <body>
+  <p class="pc-access-notice">PC에서 접속해 주세요</p>
   <section id="studio-boot" class="studio-boot" role="status" aria-live="polite" aria-busy="true">
     <div class="story-atmosphere" aria-hidden="true"><div class="story-background-state story-background-previous"></div><div class="story-background-state story-background-current"></div></div>
     <div class="studio-boot-content"><div class="studio-boot-status"><span id="studio-boot-dots" class="story-loading-dots studio-boot-dots" aria-hidden="true"><i></i><i></i><i></i></span><p id="studio-boot-title">화면을 불러오는 중...</p></div><noscript><p>이 화면을 사용하려면 브라우저에서 JavaScript를 켠 뒤 새로고침하세요.</p></noscript></div>
@@ -75,7 +78,6 @@
             <label>모델당 학습 횟수<input id="adv-updates" type="number" min="1" step="1" inputmode="numeric"></label>
             <label>일반 비호출 자료 · 시간<input id="adv-generic" type="number" min="0" step="any" inputmode="decimal"></label>
             <label>한국어 비호출 자료 · 시간<input id="adv-korean" type="number" min="0" step="any" inputmode="decimal"></label>
-            <label id="call-duration-setting">호출어 최대 발음 길이 · 초<input id="adv-call-duration" type="number" min="0.01" max="8" step="any" placeholder="1.84" inputmode="decimal"></label>
           </div><p class="hint">모델 구조와 학습 방법은 기본 설정을 사용합니다. 감지 시작값은 임계값 0.5·연속 1회이며, 평가 후 모델별 추천값을 찾습니다. 공통 평가는 선택한 연산 장치에서 진행합니다.</p></details></section>
         </div>
         <div class="setup-footer"><p id="system-summary" class="hint"></p><button id="create" class="primary large" type="submit" disabled>만들고 준비 시작</button></div>
@@ -115,6 +117,9 @@
           </div><p id="source-rir-note" class="hint" hidden>잔향은 시간을 지정하지 않고 폴더의 전체 자료를 준비합니다.</p><p id="source-format-note" class="hint" hidden>메타데이터에 기존에 받은 자료의 download_receipt.json 경로를 입력하세요.</p><details id="source-metadata-details" class="advanced"><summary>출처 세부 정보 · 필요한 경우</summary><p class="hint">알려진 공개 자료의 원래 형식은 기본 출처 정보를 사용합니다. 별도 음원 목록은 목록·출처·이용 조건이 필요합니다.</p><div class="source-metadata"><label for="source-metadata">메타데이터 / 음원 목록 경로</label><input id="source-metadata" placeholder="해당 자료의 목록 파일" autocomplete="off"><label for="source-url">원본 자료 페이지</label><input id="source-url" type="url" placeholder="https://…"><label for="source-license">이용 조건</label><input id="source-license" placeholder="예: CC-BY-4.0"></div></details><p class="hint">음원을 검사·분리한 뒤 이 화면에서 대표 음원을 검수합니다. 검수 승인 전에는 학습에 넣지 않습니다.</p></div>
         </div>
         <label id="input-label" for="input-value"></label><textarea id="input-value" rows="6" required></textarea><div id="hard-phrase-editor" hidden><p id="hard-phrase-rules" class="hint hard-phrase-rules">공백 없이 한글 1~16자로 입력하세요. 호출어나 같은 이름이 들어간 문구와 중복 문구는 사용할 수 없습니다.</p><div id="hard-phrase-fields" class="hard-phrase-fields" role="group" aria-labelledby="input-label" aria-describedby="hard-phrase-rules"></div><div class="hard-tools"><button id="hard-phrase-add" class="quiet hard-phrase-add" type="button">+ 문구 추가</button><p id="hard-generation-counts" class="hint" aria-live="polite" hidden></p></div></div>
+        <div id="dependency-backend" class="story-tool-options" hidden>
+          <p>NVIDIA GPU · CUDA 12.8</p>
+        </div>
         <p id="input-hint" class="hint"></p></div><button id="input-submit" class="primary" type="submit">저장하고 이어서 진행</button></form></section><p id="review-empty" class="workspace-empty">지금 확인할 항목이 없습니다.</p></div>
             <div id="audio-panel-reference" class="audio-panel" hidden><details id="reference-preview" class="reference-preview" hidden><summary>기준 목소리 검수</summary><p id="reference-preview-counts" class="hint"></p><iframe id="reference-preview-frame" title="기준 목소리 검수" allow="autoplay" loading="lazy"></iframe></details></div>
             <div id="audio-panel-hard" class="audio-panel" hidden><details id="hard-preview" class="reference-preview" hidden><summary>유사어 전체 듣기</summary><p id="hard-preview-counts" class="hint"></p><iframe id="hard-preview-frame" title="유사어 전체 듣기" allow="autoplay" loading="lazy"></iframe></details></div>
