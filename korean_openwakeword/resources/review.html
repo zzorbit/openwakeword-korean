@@ -1,7 +1,9 @@
-<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>한국어 호출어 검수</title>
+<!doctype html><html lang="ko" class="pc-listening-page"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>한국어 호출어 검수</title>
+<link rel="stylesheet" href="/desktop_layout.css">
+<script src="/desktop_layout.js"></script>
 <style>
-:root{color-scheme:dark;--canvas:#171a1f;--surface:#20242b;--control:#292d33;--border:#48505c;--line:#343b46;--fg:#eaedf1;--muted:#c3cbd6;--focus:#a8afb7;font-family:system-ui,"Malgun Gothic",sans-serif;color:var(--fg);background:var(--canvas)}
-*{box-sizing:border-box}[hidden]{display:none!important}html,body{width:100%;height:100%;margin:0;overflow:hidden}body{font-size:16px;line-height:24px}main{width:min(760px,100%);height:100dvh;margin:auto;padding:16px;display:flex;flex-direction:column;justify-content:center;gap:18px}
+:root{--surface:#20242b;--control:#292d33;--border:#48505c;--line:#343b46;--fg:#eaedf1;--muted:#c3cbd6;--focus:#a8afb7;color:var(--fg)}
+[hidden]{display:none!important}.pc-listening-panel{gap:18px}
 h1{font-size:18px;line-height:26px;font-weight:600;margin:0}h2{font-size:18px;line-height:26px;font-weight:600;margin:0;overflow-wrap:anywhere}p{line-height:24px;color:var(--muted);margin:8px 0}p:empty{display:none}
 button,select{font:500 16px/24px system-ui,"Malgun Gothic",sans-serif;min-height:44px;padding:8px 12px;border:0;border-radius:8px;background:var(--control);color:#e9edf2;cursor:pointer;margin:0;transition:background-color .2s ease}
 button:hover:not(:disabled),select:hover{background:#363d47}button:disabled{opacity:.5;cursor:default}
@@ -11,13 +13,12 @@ audio{width:100%;height:44px;margin:0;flex:none}.buttons{display:flex;align-item
 .review-intro{display:grid;gap:8px;min-width:0;flex:none;width:min(660px,100%);margin:0 auto}.review-intro p{margin:0}
 .review-guidance{position:relative;flex:none}.review-guidance summary{cursor:pointer;font-size:14px;line-height:20px;font-weight:500;padding:8px 10px;border-radius:6px;background:var(--control);white-space:nowrap}.review-guidance-content{position:absolute;z-index:2;right:0;top:calc(100% + 8px);width:360px;max-width:calc(100vw - 32px);max-height:calc(100dvh - 88px);overflow:auto;padding:16px 20px;background:var(--surface);border:1px solid var(--line);border-radius:8px;box-shadow:0 12px 28px #0006}.review-guidance ul{padding-left:18px;margin:0}.review-guidance li{margin:0 0 8px}.review-guidance p{font-size:14px;line-height:22px}.review-guidance #instruction{color:var(--fg);margin-top:16px}
 .review-player{flex:none;margin:auto}.review-player p{margin:0}.review-player #items{max-width:100%}.review-decisions button[aria-pressed="true"]{background:#485462;color:#f0f2f6}.review-footer{width:min(660px,100%);margin:0 auto;flex:none;display:flex;flex-direction:column;gap:10px;align-items:center;min-width:0}.review-save{display:flex;flex-direction:column;align-items:center;gap:8px;width:100%}#save{min-width:160px}#policy{width:100%;font-size:14px;line-height:22px;margin:0}#saved{font-size:14px;line-height:20px;overflow-wrap:anywhere;margin:0;text-align:center}
-@media(max-width:480px),(max-height:480px){main{padding:12px;gap:10px}.review-footer{gap:6px}.review-save{gap:6px}.buttons button{min-width:72px;padding:8px}.review-header h1{font-size:16px;line-height:24px}}
-@media(max-width:340px){.review-guidance summary{padding:6px 8px}}
+@media(max-height:480px){.pc-listening-panel{padding:12px;gap:10px}.review-footer{gap:6px}.review-save{gap:6px}.buttons button{min-width:72px;padding:8px}.review-header h1{font-size:16px;line-height:24px}}
 @media(prefers-reduced-motion:reduce){button,select{transition:none}}
 </style>
 <link rel="stylesheet" href="/audio_listening.css">
 <style>
-.compact-review main{width:min(680px,100%);gap:14px;overflow:auto;justify-content:safe center}
+.compact-review main{--pc-panel-width:680px;gap:14px;overflow:auto;justify-content:safe center}
 html.listening-embedded.compact-review:not(.preflight-review):not(.compact-call-review) main{justify-content:flex-start}
 .compact-review .review-intro,.compact-review .review-footer{width:100%}
 .compact-review .review-workspace{flex:none;overflow:visible}
@@ -46,7 +47,8 @@ html.listening-embedded.compact-call-review main{gap:10px}
 html.listening-embedded.compact-call-review :is(.review-footer,.review-save){gap:6px}
 @media(max-height:480px){.compact-review main{gap:10px}}
 </style>
-<main><div class="review-intro"><header class="review-header"><h1 id="review-heading">듣고 판정해 주세요</h1><details class="review-guidance" aria-label="검수 기준"><summary>판단 기준</summary><div class="review-guidance-content"><p id="purpose"></p><ul id="criteria"><li><b>정상:</b> 기대 문장이 명확하고, 다른 말·문제 소리가 없습니다.</li><li><b>제외 / 다시 확인:</b> 발음이 틀리거나 다른 말이 들리거나 판단이 어렵습니다.</li></ul><p id="instruction"></p><p>검수 결과 저장을 누르면 판정이 작업 폴더에 저장됩니다.</p></div></details></header><p id="review-instruction" class="listen-instruction">끝까지 들으면 정상으로 표시됩니다. 발음이 다르면 제외·다시 확인을 선택하고, 모두 확인한 뒤 결과를 저장하세요.</p><p id="review-progress" class="listen-summary" role="status"></p></div><div class="review-workspace"><div class="listen-workspace"><aside class="listen-sidebar" id="review-sidebar" aria-label="확인할 음원 목록"><div id="listening-list" class="listen-list"></div><div class="listen-list-pager"><button id="list-prev" type="button" aria-label="이전 음원 목록" disabled>‹</button><span id="list-position"></span><button id="list-next" type="button" aria-label="다음 음원 목록" disabled>›</button></div></aside><section class="review-player listen-player" id="review-player" aria-label="음원 듣기와 판정">
+</head><body><p class="pc-access-notice">PC에서 접속해 주세요</p>
+<main class="pc-listening-panel"><div class="review-intro"><header class="review-header"><h1 id="review-heading">듣고 판정해 주세요</h1><details class="review-guidance" aria-label="검수 기준"><summary>판단 기준</summary><div class="review-guidance-content"><p id="purpose"></p><ul id="criteria"><li><b>정상:</b> 기대 문장이 명확하고, 다른 말·문제 소리가 없습니다.</li><li><b>제외 / 다시 확인:</b> 발음이 틀리거나 다른 말이 들리거나 판단이 어렵습니다.</li></ul><p id="instruction"></p><p>검수 결과 저장을 누르면 판정이 작업 폴더에 저장됩니다.</p></div></details></header><p id="review-instruction" class="listen-instruction">끝까지 들으면 정상으로 표시됩니다. 발음이 다르면 제외·다시 확인을 선택하고, 모두 확인한 뒤 결과를 저장하세요.</p><p id="review-progress" class="listen-summary" role="status"></p></div><div class="review-workspace"><div class="listen-workspace"><aside class="listen-sidebar" id="review-sidebar" aria-label="확인할 음원 목록"><div id="listening-list" class="listen-list"></div><div class="listen-list-pager"><button id="list-prev" type="button" aria-label="이전 음원 목록" disabled>‹</button><span id="list-position"></span><button id="list-next" type="button" aria-label="다음 음원 목록" disabled>›</button></div></aside><section class="review-player listen-player" id="review-player" aria-label="음원 듣기와 판정">
 <div class="listen-heading"><p id="expected" class="listen-title"></p>
   <div class="voice-picker" id="review-picker" hidden>
     <button class="voice-picker-button" id="review-picker-button" type="button" aria-label="확인할 목소리" aria-haspopup="listbox" aria-expanded="false" aria-controls="review-picker-list"><span class="voice-picker-label" id="review-picker-label"></span></button>
@@ -821,4 +823,4 @@ $("save").onclick=async()=>{
   }catch(e){showReviewSaveError('저장 실패 · '+e.message);}
   finally{if(!retryStarted)$("save").disabled=false;}
 };
-</script></html>
+</script></body></html>

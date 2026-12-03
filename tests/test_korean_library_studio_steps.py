@@ -21,8 +21,13 @@ def project(tmp_path):
     return path
 
 
-def run(project, stage, context=None, settings=None):
-    return steps.run_stage(project, project.parent.parent, settings or steps.preset_settings("check"), stage, context)
+def run(project, stage, context=None, settings=None, *, pause_requested=None):
+    return steps.run_stage(project, project.parent.parent, settings or steps.preset_settings("check"), stage, context,
+                           pause_requested=pause_requested)
+
+
+def continue_work():
+    return False
 
 
 def fake_audio(root, name, **metadata):
@@ -38,7 +43,7 @@ def approve(project, queue, kind):
 
 
 @pytest.mark.parametrize("name, counts", [("check", (1000, 1, 10000, 2000, 1)),
-                                          ("trial", (20000, 3, 50000, 2000, 500)),
+                                          ("trial", (20000, 3, 50000, 2000, 2000 / 3)),
                                           ("production", (100000, 5, 100000, 3500, 1500))])
 def test_presets_are_explicit_not_changes_to_global_defaults(name, counts):
     settings = steps.preset_settings(name)
@@ -328,11 +333,11 @@ def test_pilot_queue_contains_only_actual_technical_passes(project, monkeypatch)
     candidates = steps._publish_rows(project.parent / "candidates.jsonl", rows)
     calls = []
     def generate(*args, pause_requested):
-        assert pause_requested is None
         calls.append(args)
+        assert pause_requested is continue_work
         return {"full_target_reached": True, "review_queue": str(candidates), "technical_pass": 24}
     monkeypatch.setattr(tts_runtime, "generate_with_runtime", generate)
-    result = run(project, "pilot", settings=settings)
+    result = run(project, "pilot", settings=settings, pause_requested=continue_work)
     assert calls == [(project, "train", 24, True, "clone")]
     queue = result["result"]["queue"]
     assert len(read_rows(queue)) == 24
@@ -345,8 +350,13 @@ def test_incomplete_generation_stops_without_approving_failed_slots(project, mon
     settings = steps.preset_settings()
     settings.pop("pilot_review_policy")
     from korean_openwakeword import tts_runtime
-    monkeypatch.setattr(tts_runtime, "generate_with_runtime", lambda *a, **k: {"full_target_reached": False, "technical_pass": 23})
-    result = run(project, "pilot", settings=settings)
+
+    def generate(*args, pause_requested):
+        assert pause_requested is continue_work
+        return {"full_target_reached": False, "technical_pass": 23}
+
+    monkeypatch.setattr(tts_runtime, "generate_with_runtime", generate)
+    result = run(project, "pilot", settings=settings, pause_requested=continue_work)
     assert result["state"] == "waiting_input"
     assert not (project.parent / ".studio/pilot_queue.jsonl").exists()
 
@@ -392,18 +402,26 @@ def test_features_reuse_generic_and_resume_actual_contracts_without_reducing_n(p
     generic = project.parent / config["pool_features"]["generic_negative"]
     write_json(generic / "metadata.json", {"feature_rows": 5625000})
     calls = []
-    monkeypatch.setattr(features, "verify_cache", lambda p, **kwargs: {"feature_rows": 5625000})
-    def build(path, role, **kwargs):
-        calls.append((role, kwargs["resume"]))
+
+    def verify_cache(directory, *, pause_requested):
+        assert directory == generic
+        assert pause_requested is continue_work
+        return {"feature_rows": 5625000}
+
+    def build(path, role, *, resume, frontend, pause_requested):
+        calls.append((role, resume))
+        assert frontend is None and pause_requested is continue_work
         destination = path.parent / config["pool_features"][role]
         write_json(destination / "contract.json", {"role": role})
         return {"feature_rows": 1000 if role == "positive" else 100}
+
+    monkeypatch.setattr(features, "verify_cache", verify_cache)
     monkeypatch.setattr(features, "build_features", build)
-    result = run(project, "features")
+    result = run(project, "features", pause_requested=continue_work)
     assert calls == [("korean_negative", False), ("positive", False), ("hard_negative", False)]
     assert result["result"]["positive_actual_rows"] == result["result"]["positive_expected_rows"] == 1000
     calls.clear()
-    run(project, "features")
+    run(project, "features", pause_requested=continue_work)
     assert calls == [("korean_negative", True), ("positive", True), ("hard_negative", True)]
 
 
@@ -417,15 +435,15 @@ def test_wrong_n_times_rounds_never_marks_features_completed(project, monkeypatc
 def test_training_resume_only_with_member_contracts(project, monkeypatch):
     from korean_openwakeword import train
     calls = []
-    def train_run(path, directory, **kwargs):
-        calls.append(kwargs)
+    def train_run(path, directory, *, resume, pause_requested):
+        calls.append(resume)
+        assert pause_requested is continue_work
         return {"directory": str(directory), "formal_training": True}
     monkeypatch.setattr(train, "train", train_run)
-    assert run(project, "training")["state"] == "completed"
-    assert calls[-1] == {"resume": False, "pause_requested": None}
+    assert run(project, "training", pause_requested=continue_work)["state"] == "completed"
     write_json(project.parent / "runs/studio_run/member1_seed1/contract.json", {})
-    run(project, "training")
-    assert calls[-1] == {"resume": True, "pause_requested": None}
+    assert run(project, "training", pause_requested=continue_work)["state"] == "completed"
+    assert calls == [False, True]
 
 
 def test_partial_immutable_outputs_are_retained_instead_of_overwritten(tmp_path):
@@ -475,18 +493,20 @@ def test_studio_development_selects_balanced_policy_and_preserves_old_pair_outpu
     old.mkdir()
     (old / "manifest.jsonl").write_text("old completed pair evidence\n")
     calls = []
-    def prepare(path, output, *, resume, pause_requested, **kwargs):
-        assert not resume and pause_requested is None
-        calls.append(kwargs)
+    def prepare(path, output, *, resume, pause_requested, **recipe_inputs):
+        calls.append(recipe_inputs)
+        assert resume is False and pause_requested is continue_work
         output.mkdir()
-        recipe = paired.evaluation_recipe(path, **kwargs)
+        recipe = paired.evaluation_recipe(path, **recipe_inputs)
         write_json(output / "recipe.json", recipe)
         manifest = steps._publish_rows(output / "manifest.jsonl", [])
         write_json(output / "noise_coverage.json", {"test": "coverage sidecar"})
-        return {"manifest": str(manifest), "noise_selection_policy": recipe["noise_selection"],
+        return {"manifest": str(manifest), "manifest_sha256": digest(manifest),
+                "noise_selection_policy": recipe["noise_selection"],
                 "noise_coverage": {"path": str(output / "noise_coverage.json"), "sha256": digest(output / "noise_coverage.json")}}
     monkeypatch.setattr(paired, "prepare_evaluation", prepare)
-    result = run(project, "development", {"results": {"data_connect": {"result": {"negative_validation_manifest": str(negative_manifest)}}}}, settings=settings)
+    context = {"results": {"data_connect": {"result": {"negative_validation_manifest": str(negative_manifest)}}}}
+    result = run(project, "development", context, settings=settings, pause_requested=continue_work)
     assert result["state"] == "completed" and calls[0]["noise_selection"] == "balanced_sources"
     assert calls[0]["originals"] == settings["validation_originals"] and calls[0]["noise_sections"] == 1
     assert calls[0]["reverb_originals"] == settings["evaluation_policy"]["reverb_originals"]
@@ -498,8 +518,15 @@ def test_studio_development_selects_balanced_policy_and_preserves_old_pair_outpu
     assert (root / "reports/studio_paired_attempt2/recipe.json").is_file()
     assert result["result"]["noise_coverage"]
     assert result["result"]["evaluation_policy_sha256"] == identity(settings["evaluation_policy"])
+    paired_manifest = root / "reports/studio_paired_attempt2/manifest.jsonl"
+    completed = result["result"]
+    assert completed["manifest_sha256"] == digest(completed["manifest"]) != digest(paired_manifest)
+    assert completed["paired_manifest"] == {"path": str(paired_manifest), "sha256": digest(paired_manifest)}
+    reused = run(project, "development", context, settings=settings, pause_requested=continue_work)["result"]
+    assert reused["manifest_sha256"] == completed["manifest_sha256"]
+    assert reused["paired_manifest"] == completed["paired_manifest"] and len(calls) == 1
     assert calls[0]["snrs"] == (20, 15, 10, 5, 0)
-    assert material_calls == ([{"strict_common_pool": True}] if policy_version >= 4 else [{}])
+    assert material_calls == ([{"strict_common_pool": True}] if policy_version >= 4 else [{}]) * 2
 
 
 @pytest.mark.parametrize("policy_version", [4, 5])

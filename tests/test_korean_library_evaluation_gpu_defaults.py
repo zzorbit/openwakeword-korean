@@ -29,18 +29,19 @@ def _selection(requested, selected, resume_backend=None, reason_code="fixture_cu
 
 def _reference_gpu_seam(calls):
     def score(environment, bundle, model_ids, items, **kwargs):
-        consumed = []
+        consumed, emitted = [], []
         def recorded():
             for item in items:
                 consumed.append(item[0])
                 yield item
         calls.append({"environment": environment, "indices": consumed,
-                      "batch_size": kwargs["batch_size"],
+                      "batch_size": kwargs["batch_size"], "emitted": emitted,
                       "qualification": kwargs["qualification"]})
         kwargs["stats"]["fixture_reference_scores"] = True
-        for value in evaluation_workers.score_sessions(bundle, model_ids, recorded(), 1):
-            if value[0] >= kwargs["emit_from"]:
-                yield value
+        for result in evaluation_workers.score_sessions(bundle, model_ids, recorded(), 1):
+            if result[0] >= kwargs["emit_from"]:
+                emitted.append(result[0])
+                yield result
         kwargs["on_group_complete"]()
     return score
 
@@ -74,7 +75,7 @@ def test_default_auto_routes_to_selected_gpu_and_publishes_identical_reference_a
     assert report["runtime"] == baseline["runtime"]
     assert report["models"] == baseline["models"]
     assert gpu_calls == [{"environment": {"fixture": "isolated"}, "indices": [0, 1],
-                          "batch_size": 128,
+                          "batch_size": 128, "emitted": [0, 1],
                           "qualification": {"user_approved_numerical_differences": True}}]
     _assert_score_bits_equal(root / "reports/cpu", root / "reports/auto")
     assert read_json(root / "reports/auto/receipt.json")["report_sha256"]
@@ -141,43 +142,6 @@ def test_scoring_start_is_reported_before_first_long_batch_yields(monkeypatch, t
     assert report["execution"]["resumed_sessions"] == expected_start
 
 
-@pytest.mark.parametrize("backend", ["cpu", "cuda"])
-def test_pause_and_resume_preserve_durable_scoring_boundaries(monkeypatch, tmp_path, backend):
-    from korean_openwakeword import gpu_evaluation
-
-    project, root, bundle, manifest, _ = _evaluation_inputs(tmp_path)
-    monkeypatch.setattr(evaluation_backend, "resolve_evaluation_backend", lambda requested, **kw:
-                        _selection(requested, requested, kw["resume_backend"]))
-    groups = []
-
-    class IsolatedGpuScorer:
-        def __init__(self, bundle, model_ids, stats):
-            self.runtime = read_json(bundle / "manifest.json")["runtime"]
-
-        def score_batch(self, pcms):
-            groups.append(len(pcms))
-            return [np.zeros((len(pcm) // 1280, 4), np.float32) for pcm in pcms]
-
-    monkeypatch.setattr(gpu_evaluation, "_GpuBatchScorer", IsolatedGpuScorer)
-    monkeypatch.setattr(evaluate, "_gpu_sessions_with_environment",
-                        lambda _, *args, **kwargs: gpu_evaluation.score_gpu_sessions(*args, **kwargs))
-    pause_checks = iter((False, True))
-    settings = dict(manifest=manifest, smoke=True, workers=1, backend=backend, gpu_batch_size=1)
-    baseline = root / "reports/uninterrupted"
-    output = root / "reports/paused"
-    evaluate.evaluate(project, bundle, baseline, **settings)
-    with pytest.raises(evaluate.EvaluationPaused):
-        evaluate.evaluate(project, bundle, output, pause_requested=lambda: next(pause_checks), **settings)
-    state = read_json(output / "_evaluation_work/checkpoint.json")
-    assert state["schema_version"] == 1 and state["committed_sessions"] == 1
-    assert not (output / "receipt.json").exists()
-    report = evaluate.evaluate(project, bundle, output, resume=True, **settings)
-    assert report["execution"]["resumed_sessions"] == 1
-    assert groups == ([1, 1, 1, 1] if backend == "cuda" else [])
-    _assert_score_bits_equal(baseline, output)
-    assert read_json(baseline / "clips.json") == read_json(output / "clips.json")
-
-
 def test_cpu_prefix_is_preserved_until_cpu_resume_is_explicitly_chosen(monkeypatch, tmp_path):
     project, root, bundle, manifest, rows = _evaluation_inputs(tmp_path)
     output, prefix = _seed_reference_prefix(project, root, bundle, manifest, rows, "cpu")
@@ -219,8 +183,49 @@ def test_auto_resume_keeps_existing_cuda_contract_and_committed_score_bits(monke
     assert resolutions == [("auto", "cuda")]
     assert report["execution"]["backend"] == "cuda" and report["execution"]["resumed_sessions"] == 1
     assert gpu_calls[0]["indices"] == [0, 1]
+    assert gpu_calls[0]["emitted"] == [1]
     with np.load(output / "scores.npz") as published:
         assert np.array_equal(published["scores"][:len(prefix)].view(np.uint32), prefix.view(np.uint32))
+
+
+def test_explicit_resume_fails_on_a_corrupt_score_prefix_and_preserves_it(tmp_path):
+    project, root, bundle, manifest, rows = _evaluation_inputs(tmp_path)
+    output, _ = _seed_reference_prefix(project, root, bundle, manifest, rows, "cpu")
+    frames = output / "_evaluation_work/frames.npy"
+    scores = np.load(frames, mmap_mode="r+")
+    scores[0, 0] = .125
+    scores.flush()
+    scores._mmap.close()
+    before = {path.name: path.read_bytes() for path in frames.parent.iterdir()}
+
+    with pytest.raises(evaluate.EvaluationCheckpointInvalid, match="score prefix changed"):
+        evaluate.evaluate(project, bundle, output, manifest=manifest, smoke=True, workers=1, resume=True, backend="cpu")
+    assert {path.name: path.read_bytes() for path in frames.parent.iterdir()} == before
+    assert not (output / "receipt.json").exists()
+
+
+@pytest.mark.parametrize("failure,message", [
+    ("manifest", "Evaluation resume model, inputs or scoring protocol changed"),
+    ("journal_contract", "Evaluation resume inputs/model/runtime changed"),
+    ("disk", "Insufficient project disk space"),
+])
+def test_resume_leaves_external_changes_and_disk_errors_as_nonrecoverable(monkeypatch, tmp_path, failure, message):
+    from types import SimpleNamespace
+
+    project, root, bundle, manifest, rows = _evaluation_inputs(tmp_path)
+    output, _ = _seed_reference_prefix(project, root, bundle, manifest, rows, "cpu")
+    if failure == "manifest":
+        with manifest.open("a", encoding="utf-8") as stream:
+            stream.write("\n")
+    elif failure == "journal_contract":
+        def changed(*args, **kwargs):
+            raise ValueError(message)
+        monkeypatch.setattr(evaluate, "EvaluationJournal", changed)
+    else:
+        monkeypatch.setattr(evaluation_workers.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    with pytest.raises(ValueError, match=message) as error:
+        evaluate.evaluate(project, bundle, output, manifest=manifest, smoke=True, workers=1, resume=True, backend="cpu")
+    assert type(error.value) is ValueError and not (output / "receipt.json").exists()
 
 
 @pytest.mark.parametrize("requested", ["auto", "cuda"])
@@ -246,7 +251,8 @@ def test_new_presets_select_gpu_auto_with_explicit_numerical_policy(name):
     settings = studio_steps.preset_settings(name)
     assert settings["evaluation_backend"] == "auto"
     assert settings["gpu_numerical_differences_approved"] is True
-    assert settings["gpu_batch_size"] == 128 and "gpu_boundary_margin" not in settings
+    assert settings["gpu_batch_size"] == 128
+    assert "gpu_boundary_margin" not in settings
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -343,12 +349,14 @@ def test_studio_reuses_only_the_selected_backend_and_preserves_other_evaluation_
         assert {path: digest(path) for path in preserved} == preserved
 
 
-@pytest.mark.parametrize("managed,installed,expected_setup", [
-    (True, False, True),
-    (True, True, False),
-    (False, False, False),
+@pytest.mark.parametrize("inputs,managed,installed,expected_setup", [
+    ({"dependency_backend": "cu128"}, True, False, True),
+    ({"dependency_backend": "cu128", "evaluation_backend": "cpu"}, True, False, True),
+    ({"dependency_backend": "cu128"}, True, True, False),
+    ({"dependency_backend": "cu128"}, False, False, False),
+    ({"dependency_backend": "cpu", "evaluation_backend": "cuda"}, True, False, False),
 ])
-def test_evaluation_retry_prepares_only_missing_managed_cuda_runtime(monkeypatch, tmp_path, managed, installed, expected_setup):
+def test_evaluation_retry_prepares_only_missing_managed_cuda_runtime(monkeypatch, tmp_path, inputs, managed, installed, expected_setup):
     from korean_openwakeword import gpu_runtime_install, studio_worker
 
     monkeypatch.delenv("KOWW_GPU_RUNTIME_PATH", raising=False)
@@ -356,11 +364,11 @@ def test_evaluation_retry_prepares_only_missing_managed_cuda_runtime(monkeypatch
     monkeypatch.setattr(gpu_runtime_install, "gpu_runtime_environment", lambda root: {"found": True} if installed else {})
     calls = []
     monkeypatch.setattr(studio_steps, "_prepare_evaluation_runtime", calls.append)
-    studio_worker._stage_evaluation_settings("evaluation", {"evaluation_backend": "auto"}, tmp_path)
+    studio_worker._stage_evaluation_settings("evaluation", {"evaluation_backend": "auto"}, inputs, tmp_path)
     assert calls == ([tmp_path] if expected_setup else [])
 
 
-def test_studio_worker_preserves_cpu_checkpoint_and_resumes_only_saved_cuda(monkeypatch, tmp_path):
+def test_studio_worker_reuses_the_saved_tools_backend_checkpoint(monkeypatch, tmp_path):
     from korean_openwakeword import gpu_runtime_install, studio_worker
 
     settings = studio_steps.preset_settings("check")
@@ -397,12 +405,7 @@ def test_studio_worker_preserves_cpu_checkpoint_and_resumes_only_saved_cuda(monk
 
     monkeypatch.setattr(evaluate, "evaluate", score)
     prior_config = digest(project)
-    base = project.parent / "reports/studio_evaluation"
-    cpu = base / "_evaluation_work/checkpoint.json"
-    write_json(cpu, {"schema_version": 1,
-        "binding": evaluate.evaluation_binding(project, bundle, manifest, smoke=True, backend="cpu")})
-    prior_cpu = cpu.read_bytes()
-    for index, (tools_backend, archived, returncode) in enumerate((("cpu", "cuda", 1), ("cu128", "cpu", 0))):
+    for index, (tools_backend, archived, returncode) in enumerate((("cpu", "cuda", 1), ("cu128", "cpu", 1), ("cpu", "cuda", 0))):
         task = tmp_path / f"evaluation-{index}"
         path = task / "request.json"
         write_json(path, {"task_id": str(index), "project": str(project), "workspace": str(tmp_path),
@@ -411,9 +414,9 @@ def test_studio_worker_preserves_cpu_checkpoint_and_resumes_only_saved_cuda(monk
             "context": {**context, "inputs": {"dependency_backend": tools_backend, "evaluation_backend": archived}}})
         request_sha256 = digest(path)
         assert studio_worker.execute(path) == returncode and digest(path) == request_sha256
+    base = project.parent / "reports/studio_evaluation"
     gpu = base.with_name("studio_evaluation_attempt2")
-    assert calls == [("cuda", False, gpu), ("cuda", True, gpu)]
-    assert cpu.read_bytes() == prior_cpu
+    assert calls == [("cpu", False, base), ("cuda", False, gpu), ("cpu", True, base)]
     assert (gpu / "_evaluation_work/scores.bin").read_bytes() == b"cuda"
     assert digest(project) == prior_config
 

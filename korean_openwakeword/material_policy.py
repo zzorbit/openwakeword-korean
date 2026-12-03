@@ -109,16 +109,33 @@ def _same_archive_path(recorded, expected):
 
 def _asset_receipt(asset, downloads, lineage, archive=None):
     archive = Path(archive) if archive else downloads / asset["filename"]
-    choices = [archive.with_name(archive.name + ".receipt.json"),
-               downloads / (asset["filename"] + ".reused.receipt.json")]
+    primary = archive.with_name(archive.name + ".receipt.json")
+    choices = [primary, downloads / (asset["filename"] + ".reused.receipt.json")]
     path = next((p for p in choices if p.is_file()), None)
     _require(path is not None, "pinned download receipt is missing: " + asset["id"])
     record = read_json(path)
+    algorithm = asset["checksum_algorithm"]
+    # The download stage establishes a second receipt for the verified local
+    # copy so admission can bind its location without rehashing large archives.
+    if algorithm == "md5" and not _same_archive_path(record.get("path"), archive):
+        _require(path == primary and archive.is_file() and archive.name == asset["filename"],
+                 "download receipt differs from the pinned asset")
+        path = archive.with_name(archive.name + ".reused.receipt.json")
+        if not path.exists():
+            # A project can resume after an earlier release verified the copy.
+            from .evaluation_materials import _download_archive
+            _download_archive(asset, archive.parent)
+        local = read_json(path)
+        original = _binding(primary)
+        _require(local.get("original_receipt_sha256") == original["sha256"]
+                 and all(local.get(key) == record.get(key) for key in ("bytes", "publisher_md5", "sha256", "source_url")),
+                 "local publisher receipt differs from the original evidence")
+        lineage[original["path"]] = original
+        record = local
     _require(_same_archive_path(record.get("path"), archive)
              and record.get("bytes") == asset["size_bytes"]
              and record.get("source_url") == asset["source_url"] and _hash(record.get("sha256")),
              "download receipt differs from the pinned asset")
-    algorithm = asset["checksum_algorithm"]
     if algorithm == "sha256":
         _require(record["sha256"] == asset["sha256"], "archive SHA256 pin changed")
     elif algorithm == "md5":
@@ -130,7 +147,8 @@ def _asset_receipt(asset, downloads, lineage, archive=None):
     # summary. Bind its verified, immutable source fields, so another project's
     # normal cache reuse cannot invalidate an existing experiment's evidence.
     fields = {key: record[key] for key in ("path", "sha256", "bytes", "source_url",
-              "publisher_md5", "verified_upstream_algorithm", "verified_upstream_checksum") if key in record}
+              "publisher_md5", "verified_upstream_algorithm", "verified_upstream_checksum",
+              "original_receipt_sha256") if key in record}
     lineage[str(path.resolve())] = {"path": str(path.resolve()), "validation": "pinned_download_receipt_fields",
                                   "fields": fields, "identity": identity(fields)}
     return record

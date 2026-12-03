@@ -1,5 +1,6 @@
 """Prepare and check one generated reference attempt without deciding admission."""
 
+from contextlib import nullcontext
 from unicodedata import normalize
 from uuid import uuid4
 
@@ -7,7 +8,7 @@ import numpy as np
 import soundfile as sf
 
 from .clone_reference import GeneratedReferenceQualityError, RULES, prepare_generated_reference
-from .common import bound_file, digest, identity, read_json, write_json
+from .common import bound_file, digest, host_memory_headroom, identity, read_json, windows_job_commit_headroom, write_json
 from .task_progress import generation_attempt
 
 
@@ -21,6 +22,19 @@ _MAX_REFERENCE_GENERATION_S = 30
 _STOP_POLICY = "qwen_reference_termination_v1"
 DESIGN_BATCH_POLICY = "cuda_reference_design4_v1"
 DESIGN_BATCH_SIZE = 4
+ADAPTIVE_DESIGN_BATCH_POLICY = "cuda_reference_design_adaptive_v2"
+FULL_DESIGN_BATCH_POLICY = "cuda_reference_design5_v1"
+ENGINE_DESIGN_BATCH_POLICY = "cuda_reference_design_engine_adaptive_v3"
+PREDICTOR_DESIGN_POLICY = "cuda_reference_design_predictor_graph_v1"
+STATIC_DESIGN_POLICY = "cuda_reference_design_static_decoder_v1"
+STATIC_DECODER_DISTRIBUTION = "faster-qwen3-tts==0.2.6"
+ENGINE_BATCH_POLICIES = (PREDICTOR_DESIGN_POLICY, STATIC_DESIGN_POLICY, FULL_DESIGN_BATCH_POLICY)
+_DESIGN_BATCH_SIZES = {DESIGN_BATCH_POLICY: DESIGN_BATCH_SIZE, **dict.fromkeys(ENGINE_BATCH_POLICIES, 5)}
+# The five-candidate sample reserved up to 5.08 GiB with the model in memory.
+# Leave a conservative increment above the resident model and use the tested
+# four-candidate route if the device or host cannot supply this much headroom.
+_FULL_GROUP_HEADROOM_BYTES = 1024**3
+_STATIC_HEADROOM_BYTES = 256 * 1024**2
 
 
 def _text_units(text):
@@ -104,19 +118,33 @@ def _write_reference_stop(raw, generation, source_sha, stop):
                                         "generation_id": identity(generation)})
 
 
-def prepare_reference_batch(root, directory, generations, settings, load_model, *,
-                            batch_size=DESIGN_BATCH_SIZE, policy=DESIGN_BATCH_POLICY):
-    """Return candidate attempts with immutable batch and EOS evidence."""
+def prepare_reference_batch(root, directory, generations, settings, load_model, *, policy=DESIGN_BATCH_POLICY,
+                            adaptive=False):
+    """Return the batch's first attempts with immutable generation and EOS evidence."""
     from .tts import _qwen_audio_token_limit
-    from .tts_runtime import _capture_batch_termination
+    from .tts_runtime import _capture_batch_termination, _cuda_out_of_memory
 
-    if len(generations) != batch_size or len({row["text"] for row in generations}) != 1:
+    size = _DESIGN_BATCH_SIZES.get(policy)
+    if len(generations) != size or len({row["text"] for row in generations}) != 1:
         raise ValueError("기준 목소리 동시 생성 계획이 다릅니다.")
     text = generations[0]["text"]
     batch = {"policy": policy, "generation_ids": [identity(row) for row in generations]}
-    batch["seed"] = int(identity(batch)[:8], 16)
+    if policy == STATIC_DESIGN_POLICY:
+        batch["candidate_seeds"] = [row["seed"] for row in generations]
+    else:
+        # Replay the native batched draws with the same seed.
+        seed_policy = FULL_DESIGN_BATCH_POLICY if policy == PREDICTOR_DESIGN_POLICY else policy
+        batch["seed"] = int(identity({**batch, "policy": seed_policy})[:8], 16)
     journal = directory / "batch.json"
-    attempts = [directory / f"{index}.wav" for index in range(batch_size)]
+    attempts = [directory / f"{index}.wav" for index in range(size)]
+
+    def failed(reason):
+        receipt = {"batch": batch, "rows": []}
+        if adaptive:
+            receipt["reason"] = reason
+        write_json(journal, receipt)
+        return {}, None
+
     if journal.exists():
         receipt = read_json(journal)
         if receipt.get("batch") != batch:
@@ -124,7 +152,7 @@ def prepare_reference_batch(root, directory, generations, settings, load_model, 
         rows = receipt.get("rows")
         if rows == []:
             return {}, None
-        if not isinstance(rows, list) or len(rows) != batch_size:
+        if not isinstance(rows, list) or len(rows) != size:
             raise ValueError("기준 목소리 동시 생성 수량 기록이 다릅니다.")
         for raw, row in zip(attempts, rows, strict=True):
             if row["raw"]["path"] != raw.relative_to(root).as_posix():
@@ -137,33 +165,54 @@ def prepare_reference_batch(root, directory, generations, settings, load_model, 
     limit = _qwen_audio_token_limit(model, settings.get("max_new_tokens"), _reference_generation_seconds(text))
     device = getattr(model, "device", None)
     if limit is None or getattr(device, "type", None) != "cuda":
-        write_json(journal, {"batch": batch, "rows": []})
-        return {}, None
+        return failed("unsupported_model_or_device")
 
     import torch
 
     if torch.version.hip is not None:
-        write_json(journal, {"batch": batch, "rows": []})
-        return {}, None
-    oom = False
+        return failed("unsupported_cuda_runtime")
+    failure = None
     try:
         with generation_attempt() as timing:
-            with (torch.cuda.device(device), torch.random.fork_rng(devices=[device]), torch.inference_mode(),
-                  _capture_batch_termination(model, limit, batch_size) as endings):
-                torch.default_generator.manual_seed(batch["seed"])
-                torch.cuda.manual_seed(batch["seed"])
-                waves, rate = model.generate_voice_design(text=[text] * batch_size, language="Korean",
-                    instruct=[row["instruction"] for row in generations], **dict(settings, max_new_tokens=limit))
-        if len(waves) != batch_size:
+            if policy == STATIC_DESIGN_POLICY:
+                from .reference_cuda import static_decode
+                from .tts import _seed
+                waves, endings = [], []
+                for row in generations:
+                    _seed(row["seed"])
+                    audio, rate, stop = static_decode(model, text, row["instruction"], settings, limit)
+                    if len(audio) != 1:
+                        raise ValueError("기준 목소리 단건 생성 결과의 수량이 다릅니다.")
+                    waves.append(audio[0])
+                    endings.append(stop)
+            else:
+                engine = nullcontext()
+                if policy == PREDICTOR_DESIGN_POLICY:
+                    from .reference_cuda import predictor_engine
+                    engine = predictor_engine(model, size)
+                with (torch.cuda.device(device), torch.random.fork_rng(devices=[device]), torch.inference_mode(),
+                      engine, _capture_batch_termination(model, limit, batch_size=size) as endings):
+                    torch.default_generator.manual_seed(batch["seed"])
+                    torch.cuda.manual_seed(batch["seed"])
+                    waves, rate = model.generate_voice_design(text=[text] * size, language="Korean",
+                        instruct=[row["instruction"] for row in generations], **dict(settings, max_new_tokens=limit))
+        if len(waves) != size:
             raise ValueError("기준 목소리 동시 생성 결과의 수량이 다릅니다.")
-    except torch.cuda.OutOfMemoryError:
-        oom = True
-    if oom:
+    except (ImportError, RuntimeError, ValueError) as error:
+        if isinstance(error, torch.cuda.OutOfMemoryError) or adaptive and _cuda_out_of_memory(torch.cuda, error):
+            failure = "cuda_out_of_memory"
+        elif policy in (PREDICTOR_DESIGN_POLICY, STATIC_DESIGN_POLICY):
+            from .reference_cuda import ReferenceEngineUnavailable
+            if isinstance(error, ReferenceEngineUnavailable):
+                failure = "cuda_engine_unavailable"
+            else:
+                raise
+        else:
+            raise
+    if failure:
         with torch.cuda.device(device):
             torch.cuda.empty_cache()
-        # Persist the same-device scalar path before retrying the planned seeds.
-        write_json(journal, {"batch": batch, "rows": []})
-        return {}, None
+        return failed(failure)
 
     rows = []
     directory.mkdir(parents=True, exist_ok=True)
@@ -181,6 +230,131 @@ def prepare_reference_batch(root, directory, generations, settings, load_model, 
                      "stop": {"path": stop_path.relative_to(root).as_posix(), "sha256": digest(stop_path)}})
     write_json(journal, {"batch": batch, "rows": rows})
     return dict(zip(batch["generation_ids"], attempts, strict=True)), timing
+
+
+def _measure_design_headroom(model):
+    import torch
+    from .tts_runtime import _cpu_thread_budget, _cuda_memory_headroom
+
+    device = getattr(model, "device", None)
+    cuda = getattr(device, "type", None) == "cuda" and torch.version.hip is None
+    limits = {**host_memory_headroom(), **windows_job_commit_headroom()}
+    if cuda:
+        limits.update(_cuda_memory_headroom(torch.cuda, device))
+    limiting = min(limits, key=limits.__getitem__) if limits else None
+    return {"device": str(device) if device is not None else None, "cuda": cuda,
+            "logical_cpus": _cpu_thread_budget(2**31 - 1), "limits_bytes": limits, "limiting_factor": limiting,
+            "required_headroom_bytes": _FULL_GROUP_HEADROOM_BYTES}
+
+
+def prepare_adaptive_reference_batch(root, directory, generations, settings, load_model):
+    """Choose once per saved candidate plan and replay the selection on resume."""
+    if len(generations) != _DESIGN_BATCH_SIZES[FULL_DESIGN_BATCH_POLICY]:
+        raise ValueError("기준 목소리 자원 선택 계획이 다릅니다.")
+    plan_sha = generations[0]["plan_binding"]["sha256"]
+    dispatch = directory / "dispatch.json"
+    if dispatch.exists():
+        choice = read_json(dispatch)
+        if (choice.get("policy") != ADAPTIVE_DESIGN_BATCH_POLICY or choice.get("plan_sha256") != plan_sha
+                or choice.get("selected_policy") not in (DESIGN_BATCH_POLICY, FULL_DESIGN_BATCH_POLICY)):
+            raise ValueError("기준 목소리 자원 선택 기록이 다릅니다.")
+    else:
+        measured = _measure_design_headroom(load_model())
+        limiting = measured["limiting_factor"]
+        enough = measured["cuda"] and measured["limits_bytes"][limiting] >= _FULL_GROUP_HEADROOM_BYTES
+        choice = {"policy": ADAPTIVE_DESIGN_BATCH_POLICY, "plan_sha256": plan_sha, "resources": measured,
+                  "selected_policy": FULL_DESIGN_BATCH_POLICY if enough else DESIGN_BATCH_POLICY,
+                  "reason": "headroom_available" if enough else "conservative_batch"}
+        write_json(dispatch, choice)
+    policy = choice["selected_policy"]
+    batch = directory / policy
+    raws, timing = prepare_reference_batch(root, batch, generations[:_DESIGN_BATCH_SIZES[policy]], settings,
+                                           load_model, policy=policy, adaptive=True)
+    if not raws and policy == FULL_DESIGN_BATCH_POLICY:
+        policy = DESIGN_BATCH_POLICY
+        batch = directory / policy
+        raws, timing = prepare_reference_batch(root, batch, generations[:DESIGN_BATCH_SIZE], settings, load_model,
+                                               adaptive=True)
+    actual = policy if raws else "scalar"
+    if choice.get("actual_policy", actual) != actual:
+        raise ValueError("기준 목소리의 이전 합성 경로와 다릅니다.")
+    if "actual_policy" not in choice:
+        write_json(dispatch, {**choice, "actual_policy": actual})
+    return raws, timing, batch / "batch.json", dispatch
+
+
+def _reference_engine_order(model, measured):
+    from .reference_cuda import reference_cuda_supported, static_decoder_available
+
+    limits = measured["limits_bytes"]
+    available = min(limits.values(), default=0)
+    supported = reference_cuda_supported(model)
+    static = supported and available >= _STATIC_HEADROOM_BYTES and static_decoder_available()
+    routes = []
+    if measured["cuda"] and available >= _FULL_GROUP_HEADROOM_BYTES:
+        if supported:
+            routes.append(PREDICTOR_DESIGN_POLICY)
+        routes.append(FULL_DESIGN_BATCH_POLICY)
+    if static:
+        # The independent static decoder uses less working memory and can
+        # recover a failed graph when the standard full group will not fit.
+        routes.insert(1 if PREDICTOR_DESIGN_POLICY in routes else len(routes), STATIC_DESIGN_POLICY)
+    reason = ("cuda_replay_headroom" if routes and routes[0] == PREDICTOR_DESIGN_POLICY
+              else "lower_memory_decoder" if routes and routes[0] == STATIC_DESIGN_POLICY
+              else "native_cuda_with_headroom" if routes else "minimal_cuda_working_set")
+    return [*routes, "scalar"], reason
+
+
+def prepare_engine_reference_batch(root, directory, generations, settings, load_model):
+    """Bind the measured CUDA engine and every fallback to a candidate plan."""
+    if len(generations) != _DESIGN_BATCH_SIZES[FULL_DESIGN_BATCH_POLICY]:
+        raise ValueError("기준 목소리 자원 선택 계획이 다릅니다.")
+    dispatch = directory / "dispatch.json"
+    plan_sha = generations[0]["plan_binding"]["sha256"]
+    if dispatch.exists():
+        choice = read_json(dispatch)
+        order = choice.get("ordered_policies")
+        if (choice.get("policy") != ENGINE_DESIGN_BATCH_POLICY or choice.get("plan_sha256") != plan_sha
+                or not isinstance(order, list) or not order or order[-1] != "scalar"
+                or any(entry not in ENGINE_BATCH_POLICIES for entry in order[:-1])
+                or len(set(order)) != len(order) or choice.get("selected_policy") != order[0]):
+            raise ValueError("기준 목소리 자원 선택 기록이 다릅니다.")
+        actual = choice.get("actual_policy")
+        if actual is not None:
+            if actual not in order:
+                raise ValueError("기준 목소리의 이전 합성 경로와 다릅니다.")
+            for failure in choice["failed_attempts"]:
+                bound_file(root, failure["receipt"])
+            if actual == "scalar":
+                return {}, None, None, dispatch
+            batch = directory / actual
+            record = bound_file(root, choice["batch_receipt"])
+            if not record.samefile(batch / "batch.json"):
+                raise ValueError("기준 목소리의 합성 기록 위치가 다릅니다.")
+            raws, timing = prepare_reference_batch(root, batch, generations, settings, load_model, policy=actual, adaptive=True)
+            if not raws:
+                raise ValueError("기준 목소리의 이전 합성 경로와 다릅니다.")
+            return raws, timing, record, dispatch
+    else:
+        model = load_model()
+        measured = _measure_design_headroom(model)
+        order, reason = _reference_engine_order(model, measured)
+        choice = {"policy": ENGINE_DESIGN_BATCH_POLICY, "plan_sha256": plan_sha, "resources": measured,
+                  "ordered_policies": order, "selected_policy": order[0], "reason": reason}
+        write_json(dispatch, choice)
+    failures = []
+    for policy in order[:-1]:
+        directory_for_engine = directory / policy
+        record = directory_for_engine / "batch.json"
+        raws, timing = prepare_reference_batch(root, directory_for_engine, generations, settings, load_model,
+                                               policy=policy, adaptive=True)
+        binding = {"path": record.relative_to(root).as_posix(), "sha256": digest(record)}
+        if raws:
+            write_json(dispatch, {**choice, "actual_policy": policy, "failed_attempts": failures, "batch_receipt": binding})
+            return raws, timing, record, dispatch
+        failures.append({"policy": policy, "reason": read_json(record)["reason"], "receipt": binding})
+    write_json(dispatch, {**choice, "actual_policy": "scalar", "failed_attempts": failures})
+    return {}, None, None, dispatch
 
 
 def prepare_reference_attempt(root, raw, prepared, generation, settings, load_model, *, batch_raw=None):

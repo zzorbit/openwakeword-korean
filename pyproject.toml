@@ -14,7 +14,7 @@ dependencies = ["numpy>=1.26,<3", "scipy>=1.12", "soundfile>=0.12", "onnxruntime
 
 [project.optional-dependencies]
 train = ["torch>=2.8,<2.9", "onnx>=1.16"]
-tts = ["qwen-tts==0.1.1", "torch==2.8.0", "torchaudio==2.8.0"]
+tts = ["qwen-tts==0.1.1", "torch==2.8.0", "torchaudio==2.8.0", "faster-qwen3-tts==0.2.6"]
 dev = ["pytest>=8", "build>=1.2", "huggingface-hub>=0.34,<1"]
 
 [project.scripts]

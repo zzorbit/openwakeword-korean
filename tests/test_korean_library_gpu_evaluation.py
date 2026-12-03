@@ -1,4 +1,4 @@
-"""GPU scoring preserves GPU results, including long and near-threshold audio."""
+"""CUDA evaluation keeps one device's scores across batching and streaming."""
 import importlib
 import json
 import os
@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from korean_openwakeword.common import digest, identity, write_json
+from korean_openwakeword.common import digest, identity, read_json, write_json
 
 
 MODEL_IDS = ["head_a", "head_b", "head_c", "mean"]
@@ -49,7 +49,6 @@ def _fake_scorer(monkeypatch, gpu_values):
 
         def score_batch(self, pcms):
             markers = [int(pcm[0:1][0]) for pcm in pcms]
-            # The real scorer requests an explicit frame window in both modes.
             batches.append(markers)
             assert all(len(pcm) % 1280 == 0 for pcm in pcms)
             return [gpu_values[marker][:len(pcm) // 1280].copy() for marker, pcm in zip(markers, pcms)]
@@ -59,16 +58,31 @@ def _fake_scorer(monkeypatch, gpu_values):
 
 
 @pytest.mark.parametrize("near_column", ["member", "mean"])
-def test_near_threshold_scores_still_use_the_selected_gpu(monkeypatch, tmp_path, near_column):
+def test_near_threshold_member_and_mean_scores_stay_on_cuda(monkeypatch, tmp_path, near_column):
     actual = _scores([[.9, .8, .7]] * 8)
     actual[3] = _scores([[.50025, .1, .2] if near_column == "member" else [.7, .6, .2]])[0]
     module, batches = _fake_scorer(monkeypatch, {10: actual})
     item = _wave(tmp_path, 10, index=19450, kind="positive")
-    index, clip, scores = next(module.score_gpu_sessions(tmp_path, MODEL_IDS, [item], qualification=QUALIFICATION))
+    stats = {}
+    [(index, clip, scores)] = list(module.score_gpu_sessions(tmp_path, MODEL_IDS, [item],
+                                       qualification=QUALIFICATION, stats=stats))
     assert index == 19450 and batches == [[10]]
     assert np.array_equal(scores.view("u4"), actual.view("u4"))
     assert clip["evaluation_compute"] == {"backend": "cuda_batch_fp32"}
+    assert stats["gpu_sessions"] == 1 and stats["gpu_frames"] == 8
 
+
+@pytest.mark.parametrize("near_frame,events", [(2, []), (3, [.32])])
+def test_cuda_replay_uses_frame_start_for_non_aligned_warmup(monkeypatch, tmp_path, near_frame, events):
+    monkeypatch.setitem(RUNTIME, "warmup_s", .17)
+    monkeypatch.setitem(RUNTIME, "consecutive_frames", 1)
+    actual = _scores([[.1, .2, .3]] * 8)
+    actual[near_frame] = _scores([[.5001, .1, .2]])[0]
+    module, _ = _fake_scorer(monkeypatch, {10: actual})
+    [(_, clip, scores)] = list(module.score_gpu_sessions(tmp_path, MODEL_IDS, [_wave(tmp_path, 10)],
+                                 qualification=QUALIFICATION))
+    assert clip["results"]["head_a"]["events_s"] == events
+    assert np.array_equal(scores.view("u4"), actual.view("u4"))
 
 
 def test_batch_order_tail_drop_and_negative_reset_history_are_preserved(monkeypatch, tmp_path):
@@ -91,6 +105,242 @@ def test_batch_order_tail_drop_and_negative_reset_history_are_preserved(monkeypa
     assert output[1][1]["results"]["head_a"]["false_activations"] == 0
 
 
+def _timeline_scorer(monkeypatch, *, second_tile_fault=None):
+    from korean_openwakeword import gpu_evaluation as module
+
+    class Session:
+        def __init__(self, run):
+            self.calculate = run
+            self.shapes = []
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input")]
+
+        def run(self, _, inputs):
+            data = inputs["input"]
+            self.shapes.append(data.shape)
+            return [self.calculate(data)]
+
+    def mel(values):
+        rows = 5 if values.shape[1] == 1280 else 8
+        marker = values[:, -1].reshape(-1, 1, 1, 1) / np.float32(128)
+        return marker + np.arange(rows * 32, dtype=np.float32).reshape(1, 1, rows, 32)
+
+    faults = []
+
+    def embedding(values):
+        vectors = values[:, -4:, :24, 0].copy().reshape(len(values), 96)
+        if len(values) == 8:
+            faults.append(len(values))
+            if len(faults) == 2 and second_tile_fault == "runtime":
+                raise RuntimeError("test larger tile allocation failed")
+            if second_tile_fault == "bits":
+                vectors[0, 0] += np.float32(.125)
+        return vectors
+
+    head = lambda x: (np.mean(x, axis=(1, 2), dtype=np.float32) * np.float32(.02))[:, None]
+    scorer = object.__new__(module._GpuBatchScorer)
+    scorer.ort, scorer.embedding_sha256 = None, "fixture"
+    scorer.mel, scorer.embedding = Session(mel), Session(embedding)
+    scorer.heads = [Session(head) for _ in range(3)]
+    scorer.initial_features = np.zeros((37, 96), dtype=np.float32)
+    scorer.embedding_qualification = None
+    monkeypatch.setattr(module, "EMBEDDING_TILE", 8)
+    monkeypatch.setattr(module, "MINIMUM_TIMELINE_FRAMES", 12)
+    monkeypatch.setattr(module, "qualify_runtime", lambda *args: ("runtime_matched", {"test": True}))
+    monkeypatch.setattr(module, "qualify_headroom", lambda: ("resources_matched", {"test": True}))
+    pcm = np.repeat(np.arange(20, dtype=np.int16), 1280)
+    return module, scorer, pcm
+
+
+def test_temporal_embeddings_preserve_audio_windows_head_shapes_and_tail(monkeypatch):
+    _, scorer, pcm = _timeline_scorer(monkeypatch)
+    [actual] = scorer.score_batch([pcm])
+    assert scorer.last_group_dispatch["method"] == "time_batched_embedding_cuda"
+    assert scorer.last_group_dispatch["qualification"]["first_input_tile"]["matched_fp32_bits"] is True
+    assert [shape[0] for shape in scorer.embedding.shapes] == [8] + [1] * 8 + [8] + [1] * 4
+    assert scorer.mel.shapes == [(1, 1280)] + [(1, 1760)] * 19
+    assert all(head.shapes == [(1, 16, 96)] * 20 for head in scorer.heads)
+    [expected] = scorer._score_framewise([pcm])
+    assert np.array_equal(actual.view("u4"), expected.view("u4"))
+    assert not actual[:5].any() and actual[5:].any()
+
+
+@pytest.mark.parametrize("fault,reason", [("bits", "embedding_tile_bit_mismatch"),
+                                          ("runtime", "embedding_tile_execution_failed")])
+def test_temporal_embedding_qualification_or_later_tile_failure_replays_framewise(monkeypatch, fault, reason):
+    _, scorer, pcm = _timeline_scorer(monkeypatch, second_tile_fault=fault)
+    [actual] = scorer.score_batch([pcm])
+    [expected] = scorer._score_framewise([pcm])
+    assert np.array_equal(actual.view("u4"), expected.view("u4"))
+    assert scorer.last_group_dispatch["method"] == "framewise_cuda"
+    assert scorer.last_group_dispatch["reason"] == reason
+
+
+def test_temporal_embeddings_keep_existing_mixed_group_shapes_and_unrecognized_runtime(monkeypatch):
+    module, scorer, pcm = _timeline_scorer(monkeypatch)
+    monkeypatch.setattr(module, "qualify_headroom", lambda: pytest.fail("Unknown runtime must not probe a device"))
+    monkeypatch.setattr(module, "qualify_runtime", lambda *args: ("runtime_layout_unrecognized", {}))
+    scorer.score_batch([pcm, pcm[:13 * 1280]])
+    assert scorer.last_group_dispatch["reason"] == "multiple_sessions"
+    assert scorer.mel.shapes == [(2, 1280)] + [(2, 1760)] * 12 + [(1, 1760)] * 7
+    assert scorer.embedding_qualification is None
+    scorer.score_batch([pcm[:5 * 1280]])
+    assert scorer.last_group_dispatch["reason"] == "short_session"
+    scorer.score_batch([pcm])
+    assert scorer.last_group_dispatch["reason"] == "runtime_layout_unrecognized"
+
+
+@pytest.mark.parametrize("fault,reason", [(None, "qualified_single_timeline_tail"),
+    ("bits", "embedding_tile_bit_mismatch"), ("runtime", "embedding_tile_execution_failed")])
+def test_temporal_embeddings_switch_only_after_last_neighbor_and_keep_absolute_frame(monkeypatch, fault, reason):
+    _, scorer, pcm = _timeline_scorer(monkeypatch, second_tile_fault=fault)
+    items = [pcm[:2 * 1280] + 10, pcm, pcm[:3 * 1280] + 20]
+    actual = scorer.score_batch(items)
+    assert scorer.last_group_dispatch["tail_start_frame"] == 3
+    assert scorer.last_group_dispatch["tail_frame_count"] == 17
+    assert scorer.last_group_dispatch["survivor_group_index"] == 1
+    assert scorer.last_group_dispatch["reason"] == reason
+    assert [shape for shape in scorer.mel.shapes if shape[0] > 1] == [(3, 1280), (3, 1760), (2, 1760)]
+    for output, expected in zip(actual, scorer._score_framewise(items), strict=True):
+        assert np.array_equal(output.view("u4"), expected.view("u4"))
+    assert not actual[1][:5].any() and actual[1][5].any()
+
+
+def test_gpu_dispatch_identifies_survivor_from_original_group_when_a_subset_is_emitted(monkeypatch, tmp_path):
+    values = {marker: _scores([[.1, .2, .3]] * 8) for marker in (10, 20)}
+    module, _ = _fake_scorer(monkeypatch, values)
+    original = module._GpuBatchScorer.score_batch
+
+    def scored(scorer, pcms):
+        scorer.last_group_dispatch = {"method": "time_batched_embedding_cuda", "reason": "test",
+            "survivor_group_index": 0, "tail_start_frame": 3, "tail_frame_count": 5}
+        return original(scorer, pcms)
+
+    monkeypatch.setattr(module._GpuBatchScorer, "score_batch", scored)
+    items = [_wave(tmp_path, 10, index=100), _wave(tmp_path, 20, index=101)]
+    stats = {}
+    published = list(module.score_gpu_sessions(tmp_path, MODEL_IDS, items, stats=stats, emit_from=101,
+                                               qualification=QUALIFICATION))
+    assert [index for index, _, _ in published] == [101]
+    assert stats["last_group_dispatch"]["scored_group_start"] == 100
+    assert stats["last_group_dispatch"]["scored_group_end"] == 102
+    assert stats["last_group_dispatch"]["survivor_session_index"] == 100
+
+
+def test_temporal_embedding_runtime_checks_provider_and_loaded_stack(monkeypatch, tmp_path):
+    from korean_openwakeword import gpu_evaluation_embedding as module
+
+    write_json(tmp_path / "receipt.json", {"kind": "project_isolated_cuda_runtime_v1", "state": "completed",
+                                         "versions": module.PINS})
+    monkeypatch.setenv("KOWW_GPU_RUNTIME_PATH", str(tmp_path))
+    monkeypatch.setattr(module, "_managed_reason", lambda: None)
+    monkeypatch.setattr(module, "_versions", lambda root: module.PINS)
+    monkeypatch.setattr(module, "_loaded_native_in", lambda root: True)
+    ort = SimpleNamespace(__version__=module.PINS["onnxruntime-gpu"],
+                          __file__=str(tmp_path / "onnxruntime/__init__.py"), get_build_info=lambda: "audited-build")
+    options = module._PROVIDER_OPTIONS.copy()
+    session = SimpleNamespace(get_providers=lambda: ["CUDAExecutionProvider"],
+                              get_provider_options=lambda: {"CUDAExecutionProvider": options})
+    embedding_sha256 = module.PINNED_ASSETS["embedding_model.onnx"]
+    reason, evidence = module.qualify_runtime(ort, session, embedding_sha256)
+    assert reason == "runtime_matched" and evidence["batch_shape"] == [128, 76, 32, 1]
+    assert module.qualify_runtime(ort, session, "wrong-sha")[0] == "embedding_model_unrecognized"
+    monkeypatch.setattr(module, "_loaded_native_in", lambda root: False)
+    assert module.qualify_runtime(ort, session, embedding_sha256)[0] == "runtime_layout_unrecognized"
+    options["use_tf32"] = "1"
+    assert module.qualify_runtime(ort, session, embedding_sha256)[0] == "provider_options_unrecognized"
+
+
+def test_temporal_embedding_falls_back_if_host_or_vram_headroom_is_too_low(monkeypatch):
+    from korean_openwakeword import gpu_evaluation_embedding as module
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(module, "host_memory_headroom", lambda: {"available_ram": 2 * 1024 ** 3})
+    monkeypatch.setattr(module, "windows_job_commit_headroom", lambda: {"windows_job_commit": 32 * 1024 ** 2})
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **kw: pytest.fail("Low host headroom must skip GPU probe"))
+    assert module.qualify_headroom()[0] == "host_memory_headroom"
+
+    monkeypatch.setattr(module, "windows_job_commit_headroom", lambda: {})
+    response = SimpleNamespace(stdout="GPU-0, NVIDIA GeForce RTX 4090, 610.62, 256, 8.9\n")
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **kw: response)
+    assert module.qualify_headroom()[0] == "vram_headroom"
+    response.stdout = response.stdout.replace(", 256,", ", 1024,")
+    assert module.qualify_headroom()[0] == "resources_matched"
+    response.stdout = response.stdout.replace("610.62", "610.63")
+    assert module.qualify_headroom()[0] == "cuda_device_unrecognized"
+
+
+def test_cuda_dispatch_audit_keeps_order_and_old_prefix_on_new_checkpoints(tmp_path):
+    from korean_openwakeword.evaluation_workers import EvaluationJournal
+
+    scores = _scores([[.1, .2, .3]])
+    framewise = {"method": "framewise_cuda", "reason": "short_session"}
+    optimized = {"method": "time_batched_embedding_cuda", "reason": "qualified_single_timeline",
+                 "qualification": {"matched": True}}
+    args = (tmp_path, "existing-cuda-v1-binding", [0, 1, 2, 3, 4], MODEL_IDS)
+    journal = EvaluationJournal(*args, checkpoint_every=None)
+    journal.add(0, {"id": 0}, scores)
+    journal.commit()
+    journal.close()
+
+    journal = EvaluationJournal(*args, resume=True, checkpoint_every=None)
+    for index in (1, 2):
+        journal.add(index, {"id": index}, scores)
+        journal.record_gpu_dispatch(framewise)
+        journal.commit()
+    journal.close()
+
+    journal = EvaluationJournal(*args, resume=True, checkpoint_every=None)
+    journal.add(3, {"id": 3}, scores)
+    journal.record_gpu_dispatch(optimized)
+    journal.commit()
+    assert journal.gpu_dispatch == {"previous_unrecorded_sessions": 1, "groups": [
+        {**framewise, "session_start": 1, "session_end": 3, "group_count": 2},
+        {**optimized, "session_start": 3, "session_end": 4, "group_count": 1}]}
+    assert np.array_equal(journal.scores, np.repeat(scores, 4, axis=0))
+    assert read_json(journal.state_path)["gpu_dispatch_sha256"] == identity(journal.gpu_dispatch)
+    journal.close()
+
+
+@pytest.mark.parametrize("change,message", [("digest", "digest"), ("range", "ranges"),
+                                             ("survivor", "surviving session bounds")])
+def test_cuda_dispatch_audit_detects_tampered_lineage_on_resume(tmp_path, change, message):
+    from korean_openwakeword.evaluation_workers import EvaluationJournal
+
+    args = (tmp_path, "fixed-v1-binding", [0, 2, 5], MODEL_IDS)
+    journal = EvaluationJournal(*args, checkpoint_every=None)
+    for index, count in enumerate((2, 3)):
+        journal.add(index, {"id": index}, _scores([[.1, .2, .3]] * count))
+    journal.record_gpu_dispatch({"method": "time_batched_embedding_cuda", "reason": "test",
+        "scored_group_start": 0, "scored_group_end": 2, "survivor_group_index": 1,
+        "survivor_session_index": 1, "tail_start_frame": 2, "tail_frame_count": 1})
+    journal.commit()
+    state_path = journal.state_path
+    journal.close()
+
+    state = read_json(state_path)
+    legacy = dict(state)
+    legacy.pop("gpu_dispatch_sha256")
+    write_json(state_path, legacy)
+    old = EvaluationJournal(*args, resume=True, checkpoint_every=None)
+    assert old.gpu_dispatch == legacy["gpu_dispatch"]
+    old.close()
+
+    group = state["gpu_dispatch"]["groups"][0]
+    if change == "digest":
+        group["reason"] = "changed after checkpoint"
+    else:
+        if change == "range":
+            group["session_start"] += 1
+        else:
+            group["tail_frame_count"] += 1
+        state["gpu_dispatch_sha256"] = identity(state["gpu_dispatch"])
+    write_json(state_path, state)
+    with pytest.raises(ValueError, match=message):
+        EvaluationJournal(*args, resume=True, checkpoint_every=None)
+
+
 def test_audio_memory_budget_reduces_batch_size_without_changing_inputs(monkeypatch, tmp_path):
     values = {marker: _scores([[.1, .2, .3]] * 8) for marker in (10, 20, 30)}
     module, batches = _fake_scorer(monkeypatch, values)
@@ -103,87 +353,55 @@ def test_audio_memory_budget_reduces_batch_size_without_changing_inputs(monkeypa
     assert all(np.array_equal(scores, values[int(index * 10 + 10)]) for index, _, scores in result)
 
 
-def test_long_single_session_streams_through_gpu_within_audio_budget(monkeypatch, tmp_path):
+def test_long_single_session_streams_through_cuda_without_exceeding_pcm_budget(monkeypatch, tmp_path):
     values = {10: _scores([[.1, .2, .3]] * 8)}
     module, batches = _fake_scorer(monkeypatch, values)
     stats = {}
     result = list(module.score_gpu_sessions(tmp_path, MODEL_IDS, [_wave(tmp_path, 10)],
                   qualification=QUALIFICATION, max_audio_bytes=1024, stats=stats))
-    assert batches == [[10]]
-    assert stats["gpu_streamed_sessions"] == 1 and stats["maximum_cached_pcm_bytes"] == 0
+    assert batches == [[10]] and stats["gpu_streamed_sessions"] == 1
+    assert stats["maximum_cached_pcm_bytes"] == 0
     assert np.array_equal(result[0][2], values[10])
 
 
-def test_long_gpu_stream_changed_during_scoring_never_yields_a_committable_session(monkeypatch, tmp_path):
+def test_cached_and_streamed_cuda_accept_call_ending_in_partial_frame(monkeypatch, tmp_path):
+    values = _scores([[.9, .8, .7]] * 8)
+    module, batches = _fake_scorer(monkeypatch, {10: values})
+    item = _wave(tmp_path, 10, tail=12, kind="positive")
+    item[1]["calls"][0]["end_s"] = (8 * 1280 + 10) / 16000
+
+    [(_, streamed, streamed_scores)] = list(module.score_gpu_sessions(tmp_path, MODEL_IDS, [item],
+        qualification=QUALIFICATION, max_audio_bytes=1024))
+    [(_, cached, cached_scores)] = list(module.score_gpu_sessions(tmp_path, MODEL_IDS, [item],
+        qualification=QUALIFICATION))
+
+    assert batches == [[10], [10]]
+    assert cached == streamed and cached["duration_s"] == .64
+    assert cached["results"]["head_a"]["calls"][0]["success"]
+    assert len(cached_scores) == 8
+    assert np.array_equal(cached_scores.view("u4"), streamed_scores.view("u4"))
+
+
+def test_changed_streamed_cuda_input_never_yields_a_committable_session(monkeypatch, tmp_path):
     values = {10: _scores([[.1, .2, .3]] * 8)}
     module, _ = _fake_scorer(monkeypatch, values)
     item = _wave(tmp_path, 10)
-    original = module.replay_session_scores
-    def changed(row, path, model_ids, runtime, audio_samples, scores):
-        result = original(row, path, model_ids, runtime, audio_samples, scores)
+    path = item[2]
+    original = module._GpuBatchScorer.score_batch
+
+    def changed(scorer, pcms):
+        result = original(scorer, pcms)
         before = Path(path).stat()
-        with Path(path).open("r+b") as stream:
-            stream.seek(-1, 2)
-            value = stream.read(1)
-            stream.seek(-1, 2)
-            stream.write(bytes([value[0] ^ 1]))
         os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1000000000))
         return result
-    monkeypatch.setattr(module, "replay_session_scores", changed)
+
+    monkeypatch.setattr(module._GpuBatchScorer, "score_batch", changed)
     published = []
     with pytest.raises(ValueError, match="(?i)(changed|verification)"):
         for result in module.score_gpu_sessions(tmp_path, MODEL_IDS, [item], qualification=QUALIFICATION,
                       max_audio_bytes=1024):
             published.append(result)
     assert not published
-
-
-def test_resume_reuses_original_gpu_group_and_checkpoints_only_after_yield(monkeypatch, tmp_path):
-    values = {marker: _scores([[.4, .6, .8]] * 8) for marker in (10, 20, 30, 40, 50)}
-    module, batches = _fake_scorer(monkeypatch, values)
-    items = [_wave(tmp_path, marker, index=index) for index, marker in enumerate(values)]
-    offsets = np.arange(6) * 8
-    resumed = 1
-    start = module.gpu_scoring_group_start(offsets, resumed, 3)
-    checkpoints, consumed = [], []
-
-    for index, _, _ in module.score_gpu_sessions(tmp_path, MODEL_IDS, items[start:], batch_size=3,
-            qualification=QUALIFICATION, emit_from=resumed, on_group_complete=lambda: checkpoints.append(tuple(consumed))):
-        consumed.append(index)
-
-    assert batches == [[10, 20, 30], [40, 50]]
-    assert checkpoints == [(1, 2), (1, 2, 3, 4)]
-
-
-def test_resume_group_matches_pcm_budget_with_zero_frame_and_streamed_sessions():
-    from korean_openwakeword.gpu_evaluation import gpu_scoring_group_start
-
-    offsets = np.cumsum([0, 2, 0, 3, 1, 6, 0, 3, 2, 1])
-    expected_starts = [0, 0, 0, 3, 4, 5, 5, 5, 8, 9]
-    assert [gpu_scoring_group_start(offsets, i, 4, 5 * 1280 * 2)
-            for i in range(len(offsets))] == expected_starts
-
-
-def test_replay_does_not_serialize_cached_wav_or_read_streamed_wav_again(monkeypatch, tmp_path):
-    values = {10: _scores([[.1, .2, .3]] * 8)}
-    module, _ = _fake_scorer(monkeypatch, values)
-    item = _wave(tmp_path, 10, kind="positive")
-    normal_open = module.sf.SoundFile
-    opened = []
-
-    def track_open(file, *args, **kwargs):
-        opened.append(file)
-        return normal_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(module.sf, "write", lambda *args, **kwargs: pytest.fail("Score replay wrote a WAV"))
-    monkeypatch.setattr(module.sf, "SoundFile", track_open)
-    cached, = module.score_gpu_sessions(tmp_path, MODEL_IDS, [item], qualification=QUALIFICATION)
-    cached_opens = len(opened)
-    opened.clear()
-    streamed, = module.score_gpu_sessions(tmp_path, MODEL_IDS, [item], qualification=QUALIFICATION,
-                                          max_audio_bytes=1024)
-    assert cached_opens == 2 and len(opened) == 2  # header plus one scoring input
-    assert cached[1] == streamed[1]
 
 
 def test_gpu_requires_explicit_numerical_difference_approval_before_loading(monkeypatch, tmp_path):
@@ -195,7 +413,7 @@ def test_gpu_requires_explicit_numerical_difference_approval_before_loading(monk
 
 
 @pytest.mark.parametrize("parameter,value", [("batch_size", 0), ("batch_size", True),
-    ("max_audio_bytes", 0)])
+    ("batch_size", 129), ("max_audio_bytes", True), ("max_audio_bytes", 0)])
 def test_invalid_gpu_workload_options_fail_before_any_model_load(monkeypatch, tmp_path, parameter, value):
     module = importlib.import_module("korean_openwakeword.gpu_evaluation")
     monkeypatch.setattr(module, "_GpuBatchScorer", lambda *args, **kwargs: pytest.fail("Invalid GPU options cannot initialize"))
@@ -268,11 +486,12 @@ def test_actual_session_provider_and_tf32_are_verified(monkeypatch, tmp_path, pr
         calls.append((sess_options, providers))
         return Session()
     config = {}
-    ort = SimpleNamespace(SessionOptions=lambda: SimpleNamespace(add_session_config_entry=config.__setitem__), InferenceSession=create,
+    ort = SimpleNamespace(SessionOptions=lambda: SimpleNamespace(add_session_config_entry=config.__setitem__),
+                          InferenceSession=create,
                           __version__="test-only", __file__=str(tmp_path / "fake_ort.py"))
     manifest = {"members": [{"path": name + ".onnx", "sha256": str(index) * 64}
-                             for index, name in enumerate(MODEL_IDS[:3])],
-                "frontend": [{"path": "melspectrogram.onnx"}, {"path": "embedding_model.onnx"}], "runtime": RUNTIME}
+                            for index, name in enumerate(MODEL_IDS[:3])], "runtime": RUNTIME,
+                "frontend": [{"path": "melspectrogram.onnx"}, {"path": "embedding_model.onnx"}]}
     monkeypatch.setattr(module, "_cuda_runtime", lambda: (ort, []))
     monkeypatch.setattr(module, "verify_bundle", lambda bundle: manifest)
     monkeypatch.setattr(module, "_per_session_mel_model", lambda path: (b"isolated-graph", {}))
@@ -335,19 +554,15 @@ def test_cpu_resume_identity_is_unchanged_and_gpu_policy_and_prefix_are_bound(tm
     package = {"members": [{"path": name + ".onnx", "sha256": str(index) * 64}
                            for index, name in enumerate(MODEL_IDS[:3])]}
     write_json(bundle / "manifest.json", package)
-    inputs = {"project_sha256": digest(project), "bundle_sha256": digest(bundle / "manifest.json"),
+    legacy = identity({"project_sha256": digest(project), "bundle_sha256": digest(bundle / "manifest.json"),
         "manifest_sha256": digest(manifest), "stage": "development", "candidate": deployment_candidate(package)["id"],
-        "smoke": False, "model_ids": [row["id"] for row in bundle_candidates(package)]}
-    cpu = identity({**inputs, "scoring_protocol": "reference_cpu_session_v1"})
-    assert evaluation_binding(project, bundle, manifest) == cpu
-    old_gpu = identity({**inputs, "scoring_protocol": "cuda_batch_fp32_cpu_boundary_v1",
-                        "gpu_batch_size": 128, "boundary_margin": .001, "cpu_prefix": None})
-    device_gpu = evaluation_binding(project, bundle, manifest, backend="cuda")
-    assert len({cpu, old_gpu, device_gpu}) == 3
+        "smoke": False, "model_ids": [row["id"] for row in bundle_candidates(package)],
+        "scoring_protocol": "reference_cpu_session_v1"})
+    assert evaluation_binding(project, bundle, manifest) == legacy
     prefix = {"committed_sessions": 64, "cpu_binding": "exact-previous-cpu-binding",
               "frame_prefix_sha256": "1" * 64, "journal_prefix_sha256": "2" * 64}
     original = evaluation_binding(project, bundle, manifest, backend="cuda", cpu_prefix=prefix)
-    assert original not in {cpu, old_gpu, device_gpu}
+    assert original != legacy
     assert evaluation_binding(project, bundle, manifest, backend="cuda", cpu_prefix=prefix,
                               boundary_margin=.002) != original
     assert evaluation_binding(project, bundle, manifest, backend="cuda", cpu_prefix=prefix,
@@ -423,27 +638,34 @@ def test_explicit_cpu_evaluation_uses_reference_cpu_without_entering_gpu(monkeyp
 
 
 @pytest.mark.skipif(not os.environ.get("KOWW_GPU_QUALIFICATION_BUNDLE"), reason="Explicit isolated CUDA qualification only")
-def test_real_cuda_scores_are_repeatable_without_modifying_model_or_pcm():
+def test_real_cuda_batch_and_stream_keep_identical_scores_and_inputs():
     module = importlib.import_module("korean_openwakeword.gpu_evaluation")
     from korean_openwakeword.runtime import bundle_candidates, verify_bundle
     bundle = Path(os.environ["KOWW_GPU_QUALIFICATION_BUNDLE"])
-    manifest = Path(os.environ["KOWW_GPU_QUALIFICATION_MANIFEST"])
-    identifier = os.environ.get("KOWW_GPU_QUALIFICATION_SAMPLE", "original_0879_reverb_moderate_music_section1_snr0")
-    with manifest.open(encoding="utf-8") as stream:
-        row = next(json.loads(line) for line in stream if json.loads(line)["sample_id"] == identifier)
-    package = verify_bundle(bundle)
-    ids = [item["id"] for item in bundle_candidates(package)]
-    path = Path(row["path"])
-    bindings = {str(bundle / item["path"]): item["sha256"] for item in package["members"] + package["frontend"]}
-    bindings[str(path)] = row["sha256"]
+    if source := os.environ.get("KOWW_GPU_QUALIFICATION_MANIFEST"):
+        identifier = os.environ.get("KOWW_GPU_QUALIFICATION_SAMPLE", "original_0879_reverb_moderate_music_section1_snr0")
+        with Path(source).open(encoding="utf-8-sig") as stream:
+            row = next(row for row in map(json.loads, stream) if row["sample_id"] == identifier)
+    else:
+        identifier = os.environ.get("KOWW_GPU_QUALIFICATION_SAMPLE", "validation_standalone_003495_a0__clean")
+        rows = json.loads((bundle / "audio_manifest.json").read_text(encoding="utf-8"))
+        row = next(row for row in rows if row["sample_id"] == identifier)
 
-    stats = {}
-    item = [(19450, row, path)]
-    actual, = module.score_gpu_sessions(bundle, ids, item, qualification=QUALIFICATION, stats=stats)
-    streamed, = module.score_gpu_sessions(bundle, ids, item, qualification=QUALIFICATION, max_audio_bytes=1024)
-    assert actual[0] == 19450
-    assert stats["gpu_sessions"] == 1
-    assert np.array_equal(actual[2].view(np.uint32), streamed[2].view(np.uint32))
-    assert actual[1] == streamed[1]
-    assert actual[1]["evaluation_compute"] == {"backend": "cuda_batch_fp32"}
+    manifest = verify_bundle(bundle)
+    ids = [item["id"] for item in bundle_candidates(manifest)]
+    path = bundle / row["path"]
+    bindings = {bundle / item["path"]: item["sha256"] for item in manifest["members"] + manifest["frontend"]}
+    bindings[path] = row["sha256"]
+    cached_stats, streamed_stats = {}, {}
+    item = (19450, row, path)
+    [(index, cached, cached_scores)] = list(module.score_gpu_sessions(bundle, ids, [item],
+        qualification=QUALIFICATION, stats=cached_stats))
+    [(streamed_index, streamed, streamed_scores)] = list(module.score_gpu_sessions(bundle, ids, [item],
+        qualification=QUALIFICATION, stats=streamed_stats, max_audio_bytes=1))
+
+    assert index == streamed_index == 19450
+    assert cached_stats["providers"][0] == streamed_stats["providers"][0] == "CUDAExecutionProvider"
+    assert cached_stats["gpu_streamed_sessions"] == 0 and streamed_stats["gpu_streamed_sessions"] == 1
+    assert cached == streamed and cached["evaluation_compute"] == {"backend": "cuda_batch_fp32"}
+    assert np.array_equal(cached_scores.view("u4"), streamed_scores.view("u4"))
     assert all(digest(path) == sha for path, sha in bindings.items())

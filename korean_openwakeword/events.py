@@ -165,16 +165,3 @@ def positive_statistics(rows: list[dict], seed: int = 20260928) -> dict:
                 latency_p50_s=float(np.quantile(latencies, 0.5)) if latencies else None,
                 latency_p95_s=float(np.quantile(latencies, 0.95)) if latencies else None,
                 missed_calls=sum(not row["success"] for row in rows))
-
-def positive_report(rows: list[dict]) -> dict:
-    report = {}
-    for provenance in ("qwen_tts", "human"):
-        selected = [row for row in rows if row["provenance"] == provenance]
-        groups = {}
-        for dimension in ("category", "speaker_id", "distance_m", "direction", "microphone"):
-            values = defaultdict(list)
-            for row in selected:
-                values[str(row.get(dimension, "unspecified"))].append(row)
-            groups[dimension] = {key: positive_statistics(group) for key, group in values.items()}
-        report[provenance] = dict(overall=positive_statistics(selected), by=groups)
-    return report

@@ -1,10 +1,9 @@
-"""Five-at-a-time synthetic reference candidates with explicit human selection.
+"""Groups of five synthetic reference candidates and their recorded selections.
 
 Candidate plans, waveforms and accepted selections are separate from the frozen
 source bank.  No source WAV, journal or voice-family definition is rewritten.
 """
 from copy import deepcopy
-from collections import deque
 from importlib.resources import files
 from pathlib import Path
 from .task_progress import emit as report_progress
@@ -15,8 +14,11 @@ import uuid
 from .clone_reference import GeneratedReferenceQualityError
 from .common import bound_file, digest, identity, now, read_json, read_rows, resolved, snapshot_json, write_immutable_rows, write_json, writer_lock
 from .project import load_project
-from .reference_attempt import (DESIGN_BATCH_POLICY, DESIGN_BATCH_SIZE, check_reference_timing as _check_candidate_timing,
-                                prepare_reference_attempt, prepare_reference_batch, publish_reference_attempt)
+from .reference_attempt import (ADAPTIVE_DESIGN_BATCH_POLICY, DESIGN_BATCH_POLICY, DESIGN_BATCH_SIZE,
+                                ENGINE_BATCH_POLICIES, ENGINE_DESIGN_BATCH_POLICY, FULL_DESIGN_BATCH_POLICY,
+                                check_reference_timing as _check_candidate_timing, prepare_adaptive_reference_batch,
+                                prepare_engine_reference_batch, prepare_reference_attempt, prepare_reference_batch,
+                                publish_reference_attempt)
 from .reference_qc import _check_wave
 from .storage import project_storage
 
@@ -31,11 +33,7 @@ OPTIONAL_LISTENING_POLICY = "optional_candidate_listening_v1"
 _TERMINAL_CANDIDATE_QC_ERROR = "기술 검사를 통과한 서로 다른 목소리 후보를 만들지 못했습니다. 다시 시도하세요."
 BATCH_KIND = "reference_candidate_batch_v2"
 BATCH_SIZE = 5
-DESIGN_WINDOW_SIZE = 2 * BATCH_SIZE
-DESIGN_WINDOW_POLICY = "cuda_reference_design10_v1"
-WINDOW_REQUEST_KIND = "reference_candidate_window_v1"
-TRAIN_CANDIDATES_PER_GROUP = {20: 10, 100: 30, 500: 100}
-VALIDATION_CANDIDATES_PER_GROUP = DESIGN_WINDOW_SIZE
+_RESOURCE_BATCH_POLICIES = (ADAPTIVE_DESIGN_BATCH_POLICY, ENGINE_DESIGN_BATCH_POLICY)
 GENDERS = ("man", "woman")
 AGES = ("child", "teenager", "young adult", "middle-aged", "older adult")
 GENDER_LABELS = {"man": "남성", "woman": "여성"}
@@ -72,16 +70,6 @@ def source_slots(project, settings):
         raise ValueError("기준 목소리 분류별 목표 수량을 확인하세요.")
     source = {"project": {"path": project.relative_to(root).as_posix(), "sha256": digest(project)},
               "voice_bank": {"path": "voices.json", "sha256": digest(root / "voices.json")}, "counts": counts}
-    if "reference_train_candidates_per_group" in settings:
-        train_candidates = settings["reference_train_candidates_per_group"]
-        if type(train_candidates) is not int or train_candidates != TRAIN_CANDIDATES_PER_GROUP.get(counts["train"]):
-            raise ValueError("학습용 기준 목소리 사전 생성 수량을 확인하세요.")
-        source["train_candidates_per_group"] = train_candidates
-    if "reference_validation_candidates_per_group" in settings:
-        validation_candidates = settings["reference_validation_candidates_per_group"]
-        if type(validation_candidates) is not int or validation_candidates != VALIDATION_CANDIDATES_PER_GROUP:
-            raise ValueError("공통 평가용 기준 목소리 사전 생성 수량을 확인하세요.")
-        source["validation_candidates_per_group"] = validation_candidates
     families = read_json(root / "voices.json")["families"]
     from .tts import REFERENCE_TEXT
     slots = []
@@ -99,9 +87,6 @@ def source_slots(project, settings):
             slots.append(row)
     candidate_groups(slots)
     return slots
-
-
-candidate_source_rows = source_slots
 
 
 def _slot_descriptor(binding, slots):
@@ -258,14 +243,14 @@ def candidate_instruction(gender, age, selected):
             "Maintain natural Korean pronunciation and realistic conversational vocal control.")
 
 
-def plan_candidate_batch(project, saved, group_key, *, rng=None, batch_policy=DESIGN_BATCH_POLICY):
+def plan_candidate_batch(project, saved, group_key, *, rng=None):
     group = _editable_group(saved, group_key)
     if len(saved["selected"].get(group_key, [])) >= group["target"]:
         raise ValueError("이 분류의 목소리 수량을 채웠습니다. 분류를 확정하세요.")
-    return _plan_candidate_batch(project, saved, group, rng=rng, batch_policy=batch_policy)
+    return _plan_candidate_batch(project, saved, group, rng=rng)
 
 
-def _plan_candidate_batch(project, saved, group, *, rng=None, batch_policy=DESIGN_BATCH_POLICY):
+def _plan_candidate_batch(project, saved, group, *, rng=None):
     group_key = group["key"]
     _, config = load_project(project)
     from .tts import REFERENCE_TEXT
@@ -291,7 +276,7 @@ def _plan_candidate_batch(project, saved, group, *, rng=None, batch_policy=DESIG
             "split": group["split"], "gender": group["gender"], "age": group["age"],
             "originals": saved["originals"], "options_sha256": identity(OPTIONS),
             "sequence_start": sequence_start,
-            "batch_policy": batch_policy,
+            "batch_policy": config["tts"].get("reference_batch_policy", DESIGN_BATCH_POLICY),
             "generation": deepcopy(config["tts"]["generation"]),
             "candidates": candidates, "created_at": now()}
     if _planned(saved):
@@ -328,11 +313,13 @@ def _validate_plan(plan, config):
             or len(plan.get("candidates", [])) != BATCH_SIZE
             or len({row["candidate_id"] for row in plan["candidates"]}) != BATCH_SIZE):
         raise ValueError("목소리 후보 생성 계획을 확인하세요.")
+    batch_policy = plan.get("batch_policy")
     if (not re.fullmatch(r"[a-f0-9]{32}", plan.get("batch_id", ""))
             or type(plan.get("sequence_start")) is not int or plan["sequence_start"] < 1
             or (plan["sequence_start"] - 1) % BATCH_SIZE
             or plan.get("generation") != config["tts"]["generation"]
-            or plan.get("batch_policy") not in (None, DESIGN_BATCH_POLICY, DESIGN_WINDOW_POLICY)):
+            or batch_policy not in (None, DESIGN_BATCH_POLICY, *_RESOURCE_BATCH_POLICIES)
+            or batch_policy in _RESOURCE_BATCH_POLICIES and config["tts"].get("reference_batch_policy") != batch_policy):
         raise ValueError("목소리 후보의 묶음 식별자 또는 생성 설정이 다릅니다.")
     from .tts import REFERENCE_TEXT
     all_seeds = []
@@ -350,69 +337,8 @@ def _validate_plan(plan, config):
         raise ValueError("목소리 후보의 난수가 서로 중복됩니다.")
 
 
-def _candidate_plan_binding(root, output, plan):
-    path = output / "plan.json"
-    if path.exists():
-        if read_json(path) != plan:
-            raise ValueError("저장한 목소리 후보 실행 계획이 바뀌었습니다.")
-    else:
-        write_json(path, plan)
-    return {"path": path.relative_to(root).as_posix(), "sha256": digest(path)}
-
-
-def _candidate_attempt(plan, binding, item, attempt):
-    return {"kind": BATCH_KIND, "candidate_id": item["candidate_id"], "batch_id": plan["batch_id"],
-            "plan_binding": binding, "model": item["model"], "text": item["text"],
-            "seed": item["attempt_seeds"][attempt], "attempt": attempt,
-            "instruction": item["design_instruction"], "voice_controls": item["voice_controls"],
-            "generation": plan["generation"]}
-
-
-def prepare_candidate_window(root, config, directory, pages, load_model):
-    """Run one CUDA call for two five-candidate pages, with resumable raw audio."""
-    if (len(pages) != 2 or len({plan["batch_id"] for _, plan in pages}) != 2
-            or not directory.is_relative_to(candidate_jobs(root))):
-        raise ValueError("기준 목소리 동시 생성 묶음이 다릅니다.")
-    records = []
-    for output, plan in pages:
-        _validate_plan(plan, config)
-        if plan["batch_policy"] != DESIGN_WINDOW_POLICY or not output.is_relative_to(candidate_jobs(root)):
-            raise ValueError("기준 목소리 동시 생성 계획이 다릅니다.")
-        if plan.get("source_binding"):
-            _verify_source(root, plan["source_binding"])
-        binding = _candidate_plan_binding(root, output, plan)
-        records.append([_candidate_attempt(plan, binding, item, 0) for item in plan["candidates"]])
-
-    def synthesize(folder, generations):
-        raw, timing = prepare_reference_batch(root, folder, generations, config["tts"]["generation"],
-            lambda: load_model(config["tts"]["design_model"], config["tts"], root),
-            batch_size=len(generations), policy=DESIGN_WINDOW_POLICY)
-        receipt_path = folder / "batch.json"
-        receipt = {"path": receipt_path.relative_to(root).as_posix(), "sha256": digest(receipt_path)}
-        return raw, receipt, timing
-
-    raw, receipt, timing = synthesize(directory, records[0] + records[1])
-    timings = [(receipt, timing)] if timing is not None else []
-    prepared = {}
-    for index, (_, plan) in enumerate(pages):
-        group_raw, group_receipt = raw, receipt
-        if not raw:
-            # If ten cannot fit, keep the page-level GPU fallback and only
-            # use the scalar path if that page cannot be batched either.
-            group_raw, group_receipt, group_timing = synthesize(directory / str(index), records[index])
-            if group_timing is not None:
-                timings.append((group_receipt, group_timing))
-        prepared[plan["batch_id"]] = (group_raw, group_receipt)
-    return prepared, timings
-
-
-def commit_candidate_window_timings(timings, rows):
-    for receipt, timing in timings:
-        timing.committed(sum(row.get("reference_design_batch") == receipt for row in rows))
-
-
 @project_storage
-def generate_candidate_batch(project, output, job_key, plan, all_hashes, *, load_model=None, prepared_design=None):
+def generate_candidate_batch(project, output, job_key, plan, all_hashes, *, load_model=None):
     """Generate a persisted batch, reusing a caller-supplied resident loader."""
     from .tts import _load_model
     from .reference_voice_review import _original_pcm_hashes
@@ -438,36 +364,63 @@ def generate_candidate_batch(project, output, job_key, plan, all_hashes, *, load
             model = (load_model or _load_model)(config["tts"]["design_model"], config["tts"], root)
         return model
 
+    def generation_for(item, attempt):
+        return {"kind": BATCH_KIND, "candidate_id": item["candidate_id"],
+                "batch_id": plan["batch_id"], "plan_binding": plan_binding,
+                "model": item["model"], "text": item["text"], "seed": item["attempt_seeds"][attempt],
+                "attempt": attempt, "instruction": item["design_instruction"],
+                "voice_controls": item["voice_controls"], "generation": plan["generation"]}
+
     with writer_lock(output):
-        plan_binding = _candidate_plan_binding(root, output, plan)
+        plan_path = output / "plan.json"
+        if plan_path.exists():
+            if read_json(plan_path) != plan:
+                raise ValueError("저장한 목소리 후보 실행 계획이 바뀌었습니다.")
+        else:
+            write_json(plan_path, plan)
+        plan_binding = {"path": plan_path.relative_to(root).as_posix(), "sha256": digest(plan_path)}
+        batch_policy = plan.get("batch_policy")
+        batch_directory = output / "design_batch"
+        dispatch_path = (batch_directory / "dispatch.json").relative_to(root).as_posix()
+        saved_rows = {}
+        for item in plan["candidates"]:
+            candidate_id = item["candidate_id"]
+            record = output / f"{candidate_id}.json"
+            if not record.exists():
+                continue
+            row = read_json(record)["candidate"]
+            if (row["candidate_id"] != candidate_id or row["plan_binding"] != plan_binding
+                    or row["sha256"] in hashes or row["decoded_pcm_sha256"] in hashes):
+                raise ValueError("재개할 목소리 후보의 기록이 다르거나 중복되었습니다.")
+            if (batch_policy in _RESOURCE_BATCH_POLICIES
+                    and row.get("reference_design_dispatch", {}).get("path") != dispatch_path):
+                raise ValueError("목소리 후보의 자원 선택 기록이 다릅니다.")
+            published = {**row, "candidate_record": {"path": record.relative_to(root).as_posix(), "sha256": digest(record)}}
+            _verify_candidate(root, published)
+            saved_rows[candidate_id] = published
+            hashes.update((row["sha256"], row["decoded_pcm_sha256"]))
+
         batch_raws, batch_timing, batch_passed = {}, None, 0
-        batch_record = None
-        if plan.get("batch_policy") == DESIGN_WINDOW_POLICY:
-            if prepared_design is None:
-                raise ValueError("기준 목소리 동시 생성 기록이 없습니다.")
-            batch_raws, batch_record = prepared_design
-        elif plan.get("batch_policy") == DESIGN_BATCH_POLICY:
-            batch_directory = output / "design_batch"
-            generations = [_candidate_attempt(plan, plan_binding, item, 0)
-                           for item in plan["candidates"][:DESIGN_BATCH_SIZE]]
+        batch_record, dispatch = batch_directory / "batch.json", None
+        if batch_policy == DESIGN_BATCH_POLICY:
+            generations = [generation_for(item, 0) for item in plan["candidates"][:DESIGN_BATCH_SIZE]]
             batch_raws, batch_timing = prepare_reference_batch(
                 root, batch_directory, generations, plan["generation"], resident_model)
-            if batch_raws:
-                record_path = batch_directory / "batch.json"
-                batch_record = {"path": record_path.relative_to(root).as_posix(), "sha256": digest(record_path)}
+        elif batch_policy in _RESOURCE_BATCH_POLICIES:
+            generations = [generation_for(item, 0) for item in plan["candidates"]]
+            prepare_batch = (prepare_engine_reference_batch if batch_policy == ENGINE_DESIGN_BATCH_POLICY
+                             else prepare_adaptive_reference_batch)
+            batch_raws, batch_timing, batch_record, dispatch = prepare_batch(
+                root, batch_directory, generations, plan["generation"], resident_model)
+        dispatch_binding = {"path": dispatch.relative_to(root).as_posix(), "sha256": digest(dispatch)} if dispatch else None
         for item in plan["candidates"]:
             target, record = output / f"{item['candidate_id']}.wav", output / f"{item['candidate_id']}.json"
-            if record.exists():
-                evidence = read_json(record)
-                row = evidence["candidate"]
-                _verify_candidate(root, {**row, "candidate_record": {"path": record.relative_to(root).as_posix(), "sha256": digest(record)}})
-                if row["plan_binding"] != plan_binding or row["sha256"] in hashes or row["decoded_pcm_sha256"] in hashes:
-                    raise ValueError("재개할 목소리 후보의 기록이 다르거나 중복되었습니다.")
-            else:
+            published = saved_rows.get(item["candidate_id"])
+            if published is None:
                 for attempt, seed in enumerate(item["attempt_seeds"]):
                     raw = output / "raw" / f"{item['candidate_id']}_attempt{attempt}.wav"
                     attempt_target = output / "prepared" / f"{item['candidate_id']}_attempt{attempt}.wav"
-                    generation = _candidate_attempt(plan, plan_binding, item, attempt)
+                    generation = generation_for(item, attempt)
                     batch_raw = batch_raws.get(identity(generation))
                     try:
                         preparation, timing_check, timing = prepare_reference_attempt(
@@ -498,8 +451,11 @@ def generate_candidate_batch(project, output, job_key, plan, all_hashes, *, load
                                    "reference_preparation": preparation,
                                    "reference_timing_check": timing_check,
                                    "generation_job": job_key, "created_at": now()}
+                        if dispatch_binding:
+                            row["reference_design_dispatch"] = dispatch_binding
                         if batch_raw is not None:
-                            row["reference_design_batch"] = batch_record
+                            row["reference_design_batch"] = {"path": batch_record.relative_to(root).as_posix(),
+                                                             "sha256": digest(batch_record)}
                             batch_passed += 1
                         write_json(record, {"kind": BATCH_KIND, "candidate": row})
                         if timing is not None:
@@ -509,9 +465,9 @@ def generate_candidate_batch(project, output, job_key, plan, all_hashes, *, load
                         timing.committed(False)
                 else:
                     raise ValueError("기술 검사를 통과한 서로 다른 목소리 후보를 만들지 못했습니다. 다시 시도하세요.")
-            published = {**row, "candidate_record": {"path": record.relative_to(root).as_posix(), "sha256": digest(record)}}
+                published = {**row, "candidate_record": {"path": record.relative_to(root).as_posix(), "sha256": digest(record)}}
+                hashes.update((row["sha256"], row["decoded_pcm_sha256"]))
             rows.append(published)
-            hashes.update((row["sha256"], row["decoded_pcm_sha256"]))
             write_json(output.parent / "progress.json", {"kind": BATCH_KIND, "phase": "generating", "completed": len(rows),
                 "total": BATCH_SIZE, "message": f"기준 목소리 후보 {len(rows)} / {BATCH_SIZE}개 생성"})
         if batch_timing is not None:
@@ -550,12 +506,30 @@ def _verify_candidate(root, row):
                 or preparation["generation"] != expected_generation
                 or preparation["technical_metrics"] != row["technical_metrics"]):
             raise ValueError("목소리 후보의 원본·검수용 음원 또는 정리 기록이 다릅니다.")
+        batch_policy = plan.get("batch_policy")
+        allowed_batch_policies = (DESIGN_BATCH_POLICY,)
+        if batch_policy in _RESOURCE_BATCH_POLICIES:
+            if "reference_design_dispatch" not in row:
+                raise ValueError("목소리 후보의 자원 선택 기록이 없습니다.")
+            try:
+                dispatch = read_json(_inside(root, row["reference_design_dispatch"], jobs))
+            except (OSError, ValueError) as error:
+                raise ValueError("목소리 후보의 자원 선택 기록이 다릅니다.") from error
+            allowed_batch_policies = (ENGINE_BATCH_POLICIES if batch_policy == ENGINE_DESIGN_BATCH_POLICY
+                                      else (DESIGN_BATCH_POLICY, FULL_DESIGN_BATCH_POLICY))
+            if (dispatch.get("policy") != batch_policy
+                    or dispatch.get("plan_sha256") != row["plan_binding"]["sha256"]
+                    or dispatch.get("actual_policy") not in (*allowed_batch_policies, "scalar")):
+                raise ValueError("목소리 후보의 자원 선택 기록이 다릅니다.")
+            if batch_policy == ENGINE_DESIGN_BATCH_POLICY and "reference_design_batch" in row:
+                if dispatch.get("batch_receipt") != row["reference_design_batch"]:
+                    raise ValueError("목소리 후보의 합성 기록과 자원 선택이 다릅니다.")
+            batch_policy = dispatch["actual_policy"]
         if "reference_design_batch" in row:
             receipt = read_json(_inside(root, row["reference_design_batch"], jobs))
             batch = receipt["batch"]
             generation_id = identity(expected_generation)
-            if (plan.get("batch_policy") not in (DESIGN_BATCH_POLICY, DESIGN_WINDOW_POLICY)
-                    or batch.get("policy") != plan["batch_policy"]
+            if (batch_policy not in allowed_batch_policies or batch.get("policy") != batch_policy
                     or generation_id not in batch["generation_ids"]):
                 raise ValueError("목소리 후보의 동시 생성 기록이 다릅니다.")
             batch_row = receipt["rows"][batch["generation_ids"].index(generation_id)]
@@ -595,20 +569,7 @@ def _ingest_candidate_batch(root, saved, plan, rows, group):
         saved["revision"] += 1
 
 
-def initial_candidates_per_group(source, split):
-    return source.get(f"{split}_candidates_per_group", BATCH_SIZE)
-
-
-def _initial_batch_limit(saved, group, validation_goal=None):
-    split = group["split"]
-    if split == "validation" and validation_goal is not None:
-        return validation_goal // BATCH_SIZE
-    return initial_candidates_per_group(saved.get("source_binding", {}), split) // BATCH_SIZE
-
-
-def _finished_initial_batches(root, saved, group, *, verify=True, validation_goal=None):
-    finished = []
-    limit = _initial_batch_limit(saved, group, validation_goal)
+def _finished_initial_batch(root, saved, group, *, verify=True):
     for plan in saved["batches"].get(group["key"], []):
         ids = [item["candidate_id"] for item in plan["candidates"]]
         if len(ids) != BATCH_SIZE or len(set(ids)) != BATCH_SIZE:
@@ -621,51 +582,27 @@ def _finished_initial_batches(root, saved, group, *, verify=True, validation_goa
                 raise ValueError("기준 목소리 후보 묶음의 연결이 다릅니다.")
             if verify:
                 _verify_candidate(root, row)
-        finished.append(plan["batch_id"])
-        if len(finished) == limit:
-            break
-    return finished
+        return plan
+    return None
 
 
-def _initial_preparation_receipt(saved, finished, validation_goal=None):
-    if len(finished) != 20 or any(len(finished[group["key"]]) != _initial_batch_limit(saved, group, validation_goal)
-                                  for group in saved["groups"]):
-        raise ValueError("모든 분류의 기준 목소리 후보가 준비되지 않았습니다.")
-    source = saved.get("source_binding") or {}
-    expanded = validation_goal is not None or any(f"{split}_candidates_per_group" in source for split in ("train", "validation"))
-    return {"kind": PREPARATION_KIND, "originals": saved["originals"], "slot_ids": saved.get("slot_ids"),
-            "source_binding": saved.get("source_binding"),
-            "initial_batches": finished if expanded else {key: ids[0] for key, ids in finished.items()},
-            **({"supplemental_validation_goal": validation_goal} if validation_goal is not None else {}),
-            "scope": "Stored candidates only; no human judgment or reference admission"}
-
-
-def preparation_status(root, saved=None, *, verify=True, train_candidates_per_group=None, validation_goal=None):
+def preparation_status(root, saved=None, *, verify=True):
     root = Path(root).resolve()
     if saved is None:
         try:
             saved = read_json(root / ".studio/reference-candidates/state.json")
         except FileNotFoundError:
             saved = {"groups": [], "batches": {}, "candidates": {}}
-    source = saved.get("source_binding", {})
-    if not saved["groups"] and train_candidates_per_group is not None:
-        source = {**source, "train_candidates_per_group": train_candidates_per_group}
-    if validation_goal is not None:
-        source = {**source, "validation_candidates_per_group": validation_goal}
-    finished = {group["key"]: _finished_initial_batches(root, saved, group, verify=verify, validation_goal=validation_goal)
-                for group in saved["groups"]}
-    complete_groups = {group["key"] for group in saved["groups"]
-                       if len(finished[group["key"]]) == _initial_batch_limit(saved, group, validation_goal)}
+    ready = {group["key"]: _finished_initial_batch(root, saved, group, verify=verify)
+             for group in saved["groups"]}
     rows = [{"split": split, "label": label,
-             "completed": BATCH_SIZE * sum(len(ids) for key, ids in finished.items() if key.startswith(split + ":")),
-             "total": len(GENDERS) * len(AGES) * initial_candidates_per_group(source, split)}
-            for split, label in (("train", "학습용 목소리 후보"), ("validation", "공통 평가용 목소리 후보"))]
+             "completed": BATCH_SIZE * sum(bool(ready[group["key"]]) for group in saved["groups"] if group["split"] == split),
+             "total": 50} for split, label in (("train", "학습용 목소리 후보"), ("validation", "공통 평가용 목소리 후보"))]
     current, phase = None, {}
     try:
         phase = read_json(root / ".studio/reference-candidates/preparation/state.json")
         current = phase.get("current")
-        if (current and current["group"] in finished and current["group"] not in complete_groups
-                and current["batch_id"] not in finished[current["group"]]):
+        if current and not ready.get(current["group"]):
             output = resolved(root, current["output"])
             if not output.is_relative_to(candidate_jobs(root)):
                 raise ValueError("준비 중인 목소리 후보의 저장 위치가 다릅니다.")
@@ -676,18 +613,14 @@ def preparation_status(root, saved=None, *, verify=True, train_candidates_per_gr
                 next(row for row in rows if row["split"] == split)["completed"] += amount
     except FileNotFoundError:
         pass
-    groups_done = len(complete_groups)
+    groups_done = sum(bool(plan) for plan in ready.values())
     completed = sum(row["completed"] for row in rows)
     reused = min(completed, phase.get("reused_candidates", 0))
-    supplemental = validation_goal is not None and initial_candidates_per_group(
-        saved.get("source_binding", {}), "validation") < validation_goal
-    receipt = (phase.get("receipt") if groups_done == 20 and phase.get("status") == "completed"
-               and (not supplemental or phase.get("supplemental_validation_goal") == validation_goal) else None)
+    receipt = phase.get("receipt") if groups_done == 20 and phase.get("status") == "completed" else None
     if receipt and verify:
         _inside(root, receipt)
     return {"kind": PREPARATION_KIND, "status": "completed" if receipt else phase.get("status", "pending"),
-            "completed": completed, "total": sum(row["total"] for row in rows),
-            "reused_candidates": reused, "generated_candidates": completed - reused,
+            "completed": completed, "total": 100, "reused_candidates": reused, "generated_candidates": completed - reused,
             "completed_groups": groups_done, "total_groups": 20, "rows": rows, "current": current,
             **({"receipt": receipt} if receipt else {})}
 
@@ -724,8 +657,8 @@ def _preparation_output(root, saved, plan):
 
 @project_storage
 def prepare_initial_candidate_batches(project, originals, *, load_model=None, state_path=None,
-                                      progress_path=None, pause_path=None, should_pause=None, validation_goal=None):
-    """Prepare the initial pool in resumable batches without changing human decisions."""
+                                      progress_path=None, pause_path=None, should_pause=None):
+    """Prepare one complete stored batch for every group without changing human decisions."""
     root, config = load_project(project)
     root = Path(root).resolve()
     originals = list(originals)
@@ -743,8 +676,6 @@ def prepare_initial_candidate_batches(project, originals, *, load_model=None, st
     except FileNotFoundError:
         saved, expected_sha = create_candidate_review(originals), None
     validate_candidate_review(saved, originals)
-    if validation_goal is not None and (type(validation_goal) is not int or validation_goal != VALIDATION_CANDIDATES_PER_GROUP):
-        raise ValueError("공통 평가용 기준 목소리 추가 준비 수량이 다릅니다.")
     if (saved.get("job") or {}).get("status") == "running":
         raise ValueError("진행 중인 후보 생성 작업을 확인한 뒤 준비를 시작하세요.")
     protected = {key: deepcopy(saved[key]) for key in ("selected", "heard", "approved", "current_batch")}
@@ -774,55 +705,35 @@ def prepare_initial_candidate_batches(project, originals, *, load_model=None, st
         save()
         preservation = snapshot_json(root, {"kind": PREPARATION_KIND, "protected": protected,
                                            "candidate_records": old_candidates}, "reference_preparation_preserved")
-        source_scope = {key: saved.get(key) for key in ("kind", "originals", "slot_ids", "source_binding")}
-        if validation_goal is not None:
-            source_scope["supplemental_validation_goal"] = validation_goal
-        source_id = identity(source_scope)
+        source_id = identity({key: saved.get(key) for key in ("kind", "originals", "slot_ids", "source_binding")})
         try:
             previous_phase = read_json(phase_path)
         except FileNotFoundError:
             previous_phase = {}
-        reuse = BATCH_SIZE * sum(len(_finished_initial_batches(root, saved, group, verify=False,
-                                                               validation_goal=validation_goal))
-                                 for group in saved["groups"])
+        reuse = preparation_status(root, saved, verify=False)["completed_groups"] * BATCH_SIZE
         if previous_phase.get("source_id") == source_id and previous_phase.get("status") in ("running", "paused"):
             reuse = previous_phase["reused_candidates"]
         phase = {"kind": PREPARATION_KIND, "status": "running", "preserved": preservation,
                  "source_id": source_id, "reused_candidates": reuse, "current": None,
-                 **({"supplemental_validation_goal": validation_goal} if validation_goal is not None else {}),
                  "terminal_failures": deepcopy(previous_phase.get("terminal_failures", {}))
                     if previous_phase.get("source_id") == source_id else {}}
         write_json(phase_path, phase)
-        missing_by_group = [
-            (_initial_batch_limit(saved, group, validation_goal)
-             - len(_finished_initial_batches(root, saved, group, validation_goal=validation_goal)), group)
-            for group in saved["groups"]]
-        pending_groups = deque(group for missing, group in missing_by_group for _ in range(missing))
-        window_rows, window_timings = {}, {}
-
-        def incomplete(group, *, exclude_failed):
-            return [plan for plan in saved["batches"].get(group["key"], [])
-                    if not all(item["candidate_id"] in saved["candidates"] for item in plan["candidates"])
-                    and (not exclude_failed or plan["batch_id"] not in phase["terminal_failures"])]
-
-        while pending_groups:
-            group = pending_groups.popleft()
+        for group in saved["groups"]:
+            if _finished_initial_batch(root, saved, group):
+                continue
             if group["key"] in saved["approved"]:
                 raise ValueError("확정한 분류의 기존 후보가 누락되었습니다. 새로 만들지 않습니다.")
             if (should_pause and should_pause()) or pause_path.exists():
-                status = {**preparation_status(root, saved, verify=False, validation_goal=validation_goal), "status": "paused"}
+                status = {**preparation_status(root, saved, verify=False), "status": "paused"}
                 write_json(phase_path, {**phase, "status": "paused"})
                 write_json(progress_path, status)
                 return status
-            output = None
-            unfinished = incomplete(group, exclude_failed=True) or incomplete(group, exclude_failed=False)[-1:]
-            if unfinished:
-                plan = unfinished[0]
+            plans = saved["batches"].get(group["key"], [])
+            if plans:
+                plan = plans[-1]
                 failed = phase["terminal_failures"].get(plan["batch_id"])
                 old_job = saved.get("job") or {}
-                old_output = (candidate_jobs(root) / ("initial_" + plan["batch_id"]) / "audio"
-                              if plan.get("batch_policy") == DESIGN_WINDOW_POLICY else _preparation_output(root, saved, plan))
-                output = old_output
+                old_output = _preparation_output(root, saved, plan)
                 if not failed and (old_job.get("group") == group["key"] and old_job.get("status") == "failed"
                                    and old_job.get("resumable") is False):
                     request_path = old_output.parent / "request.json"
@@ -846,29 +757,15 @@ def prepare_initial_candidate_batches(project, originals, *, load_model=None, st
                     plan = _plan_candidate_batch(project, saved, group)
                     _register_candidate_batch(saved, plan, group, initial=True)
                     save()
-                    output = None
             else:
-                next_group = pending_groups[0] if pending_groups else None
-                pair = (("train_candidates_per_group" in saved.get("source_binding", {}) or validation_goal is not None)
-                        and next_group is not None and next_group["key"] not in saved["approved"]
-                        and not incomplete(next_group, exclude_failed=False))
-                policy = DESIGN_WINDOW_POLICY if pair else DESIGN_BATCH_POLICY
-                plan = _plan_candidate_batch(project, saved, group, batch_policy=policy)
+                plan = _plan_candidate_batch(project, saved, group)
                 _register_candidate_batch(saved, plan, group, initial=True)
-                if pair:
-                    following = _plan_candidate_batch(project, saved, next_group, batch_policy=policy)
-                    _register_candidate_batch(saved, following, next_group, initial=True)
-                    window = [[group["key"], plan["batch_id"]], [next_group["key"], following["batch_id"]]]
-                    saved.setdefault("initial_design_windows", {}).update({
-                        plan["batch_id"]: window, following["batch_id"]: window})
                 save()  # Random options and every retry seed are durable before inference.
-            if output is None:
-                output = candidate_jobs(root) / ("initial_" + plan["batch_id"]) / "audio"
+            output = _preparation_output(root, saved, plan)
             phase["current"] = {"group": group["key"], "batch_id": plan["batch_id"],
                                 "output": output.relative_to(root).as_posix()}
             write_json(phase_path, phase)
-            write_json(progress_path, {**preparation_status(root, saved, verify=False, validation_goal=validation_goal),
-                                       "status": "running"})
+            write_json(progress_path, {**preparation_status(root, saved, verify=False), "status": "running"})
             hashes = set(saved["originals"].values()) | {value for row in saved["candidates"].values()
                       for value in (row["sha256"], row["decoded_pcm_sha256"])}
             for prior_plans in saved["batches"].values():
@@ -884,20 +781,8 @@ def prepare_initial_candidate_batches(project, originals, *, load_model=None, st
                                 "path": record_path.relative_to(root).as_posix(), "sha256": digest(record_path)}})
                             hashes.update((row["sha256"], row["decoded_pcm_sha256"]))
             try:
-                design = None
-                if plan.get("batch_policy") == DESIGN_WINDOW_POLICY:
-                    pair = saved["initial_design_windows"][plan["batch_id"]]
-                    pages = [(candidate_jobs(root) / ("initial_" + batch_id) / "audio",
-                              next(batch for batch in saved["batches"][key] if batch["batch_id"] == batch_id))
-                             for key, batch_id in pair]
-                    first_id, second_id = (page[1]["batch_id"] for page in pages)
-                    if plan["batch_id"] not in window_rows:
-                        window_rows, timings = prepare_candidate_window(root, config,
-                            pages[0][0].parent / "shared_design", pages, cached_model)
-                        window_timings = {second_id: (timings, {first_id, second_id})}
-                    design = window_rows.pop(plan["batch_id"])
                 rows = generate_candidate_batch(project, output, "initial_" + plan["batch_id"], plan, hashes,
-                                                load_model=cached_model, **({"prepared_design": design} if design else {}))
+                                                load_model=cached_model)
             except ValueError as error:
                 if str(error) == _TERMINAL_CANDIDATE_QC_ERROR:
                     failed = snapshot_json(root, {"kind": PREPARATION_KIND, "plan": plan,
@@ -906,24 +791,23 @@ def prepare_initial_candidate_batches(project, originals, *, load_model=None, st
                     phase["terminal_failures"][plan["batch_id"]] = failed
                     phase.update(status="failed", message=str(error), resumable=False)
                     write_json(phase_path, phase)
-                    write_json(progress_path, {**preparation_status(root, saved, verify=False, validation_goal=validation_goal),
+                    write_json(progress_path, {**preparation_status(root, saved, verify=False),
                         "status": "failed", "message": str(error), "resumable": False})
                 raise
             _ingest_candidate_batch(root, saved, plan, rows, group)
-            if plan["batch_id"] in window_timings:
-                timings, batch_ids = window_timings.pop(plan["batch_id"])
-                commit_candidate_window_timings(timings,
-                    (row for row in saved["candidates"].values() if row["batch_id"] in batch_ids))
             if (saved.get("job") or {}).get("group") == group["key"]:
                 # Old request and result files remain immutable; only the completed job pointer is released.
                 saved["job"] = None
             save()
         report_progress("reference_preparation_finalizing", "준비한 기준 목소리 검증", eta_eligible=False)
-        batches = {group["key"]: _finished_initial_batches(root, saved, group, validation_goal=validation_goal)
-                   for group in saved["groups"]}
-        receipt = snapshot_json(root, _initial_preparation_receipt(saved, batches, validation_goal),
-                                "reference_initial_candidates")
-        status = preparation_status(root, saved, verify=False, validation_goal=validation_goal)
+        status = preparation_status(root, saved)
+        if status["completed_groups"] != 20:
+            raise ValueError("모든 분류의 첫 후보 다섯 개가 준비되지 않았습니다.")
+        batches = {group["key"]: _finished_initial_batch(root, saved, group, verify=False)["batch_id"] for group in saved["groups"]}
+        receipt = snapshot_json(root, {"kind": PREPARATION_KIND, "originals": saved["originals"],
+            "slot_ids": saved.get("slot_ids"), "source_binding": saved.get("source_binding"),
+            "initial_batches": batches, "scope": "Stored candidates only; no human judgment or reference admission"},
+            "reference_initial_candidates")
         result = {**status, "status": "completed", "receipt": receipt, "current": None}
         write_json(phase_path, {**phase, "status": "completed", "current": None, "receipt": receipt})
         write_json(progress_path, result)
@@ -935,15 +819,14 @@ def verify_initial_candidate_preparation(project, originals, binding):
     saved = read_json(root / ".studio/reference-candidates/state.json")
     validate_candidate_review(saved, originals)
     receipt = read_json(_inside(root, binding))
-    validation_goal = receipt.get("supplemental_validation_goal")
-    if validation_goal is not None and (type(validation_goal) is not int or validation_goal != VALIDATION_CANDIDATES_PER_GROUP):
-        raise ValueError("공통 평가용 기준 목소리 추가 준비 수량이 다릅니다.")
-    batches = {group["key"]: _finished_initial_batches(root, saved, group, validation_goal=validation_goal)
-               for group in saved["groups"]}
-    if receipt != _initial_preparation_receipt(saved, batches, validation_goal):
+    batches = {group["key"]: _finished_initial_batch(root, saved, group) for group in saved["groups"]}
+    expected = {"kind": PREPARATION_KIND, "originals": saved["originals"], "slot_ids": saved.get("slot_ids"),
+        "source_binding": saved.get("source_binding"),
+        "initial_batches": {key: plan["batch_id"] for key, plan in batches.items() if plan},
+        "scope": "Stored candidates only; no human judgment or reference admission"}
+    if len(expected["initial_batches"]) != 20 or receipt != expected:
         raise ValueError("준비한 기준 목소리 후보 묶음의 검증 기록이 다릅니다.")
-    return {**preparation_status(root, saved, verify=False, validation_goal=validation_goal),
-            "status": "completed", "receipt": binding}
+    return {**preparation_status(root, saved), "receipt": binding}
 
 
 def candidate_action(root, saved, action, *, group_key=None, candidate_id=None, sha256=None):
@@ -1120,10 +1003,6 @@ def _canonical_reference(slot, candidate):
 def _planned_slots(root, source):
     _verify_source(root, source)
     settings = {f"{split}_references": count for split, count in source["counts"].items()}
-    if "train_candidates_per_group" in source:
-        settings["reference_train_candidates_per_group"] = source["train_candidates_per_group"]
-    if "validation_candidates_per_group" in source:
-        settings["reference_validation_candidates_per_group"] = source["validation_candidates_per_group"]
     return source_slots(_inside(root, source["project"]), settings)
 
 

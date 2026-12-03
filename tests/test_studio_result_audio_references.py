@@ -176,8 +176,9 @@ def test_worker_scopes_reference_context_to_results_only(tmp_path, monkeypatch, 
         finally:
             active.pop()
     monkeypatch.setattr(site_module, "studio_result_audio", context, raising=False)
-    def run(*args):
+    def run(*args, pause_requested=None):
         assert bool(active) is expected
+        assert callable(pause_requested) is (stage == "features")
         return {"state": "completed"}
     monkeypatch.setattr(studio_steps, "run_stage", run)
     assert studio_worker._execute(request_path) == 0

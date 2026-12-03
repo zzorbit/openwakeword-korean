@@ -6,9 +6,9 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
-from .common import _retry_windows_sharing, digest, now, read_json, resolved, write_json
-from .project import load_project, validate_project
-from .runtime import verify_bundle, bundle_candidates, deployment_candidate
+from .common import _retry_windows_sharing, digest, now, read_json, resolved, write_json, writer_lock
+from .project import validate_project
+from .runtime import _verify_bundle_manifest, verify_bundle, bundle_candidates, deployment_candidate
 
 
 def _require_empty_bundle_destination(output, occupied_error):
@@ -95,14 +95,26 @@ def _stage_bundle(root, config, run, staged, project_sha256):
 
 
 def freeze(project, bundle, development_report, output=None):
-    root, config = load_project(project)
-    bundle, development_report = Path(bundle).resolve(), Path(development_report).resolve()
-    manifest = verify_bundle(bundle)
-    report = read_json(development_report)
-    completion = read_json(development_report.parent / "receipt.json")
-    if completion.get("report_sha256") != digest(development_report) or completion.get("clips_sha256") != digest(development_report.parent / "clips.json") or completion.get("bundle_sha256") != digest(bundle / "manifest.json"):
+    project, bundle, development_report = (Path(path).resolve() for path in (project, bundle, development_report))
+    root = project.parent
+    output = Path(output) if output else root / "final_lock.json"
+    if output.exists() or output.is_symlink():
+        raise ValueError("Final lock is immutable; create a new versioned experiment")
+
+    bundle_manifest = bundle / "manifest.json"
+    receipt = development_report.parent / "receipt.json"
+    clips = development_report.parent / "clips.json"
+    config, project_sha256 = _read_json_snapshot(project)
+    config = validate_project(config)
+    manifest, bundle_sha256 = _read_json_snapshot(bundle_manifest)
+    manifest = _verify_bundle_manifest(bundle, manifest)
+    report, report_sha256 = _read_json_snapshot(development_report)
+    completion, receipt_sha256 = _read_json_snapshot(receipt)
+    clips_sha256 = digest(clips)
+    if (completion.get("report_sha256") != report_sha256 or completion.get("clips_sha256") != clips_sha256
+            or completion.get("bundle_sha256") != bundle_sha256):
         raise ValueError("Development completion receipt no longer binds this report/model")
-    if report.get("stage") != "development" or report.get("bundle_manifest_sha256") != digest(bundle / "manifest.json"):
+    if report.get("stage") != "development" or report.get("bundle_manifest_sha256") != bundle_sha256:
         raise ValueError("Freeze requires the exact candidate's Development report")
     if report.get("smoke_test_only") or any(m.get("smoke_test_only") for m in manifest["members"]):
         raise ValueError("A functional smoke model/report cannot authorize Final")
@@ -124,18 +136,25 @@ def freeze(project, bundle, development_report, output=None):
     # Evidence may be under target. Preserve the explicit judgement rather than fabricate a pass.
     if not decision["passed"]:
         raise ValueError("Selected configuration does not pass declared Development adoption criteria")
-    from .final_integrity import freeze_input_bindings
+    from .final_integrity import _freeze_input_bindings
+    inputs = _freeze_input_bindings(root, config, development_report, report, report_sha256, clips_sha256)
     lock = {"schema_version": 2, "frozen_at": now(), "wakeword": config["wakeword"],
-        "bundle": str(bundle), "bundle_manifest_sha256": digest(bundle / "manifest.json"),
-        "development_report": str(development_report), "development_report_sha256": digest(development_report),
-        "project_config_sha256": digest(project), "runtime": config["runtime"],
+        "bundle": str(bundle), "bundle_manifest_sha256": bundle_sha256,
+        "development_report": str(development_report), "development_report_sha256": report_sha256,
+        "project_config_sha256": project_sha256, "runtime": config["runtime"],
         "selected_candidate": deployed,
-        "input_bindings": freeze_input_bindings(project, development_report),
+        "input_bindings": inputs,
         "independent_final_policy": "known_train_common_lineage_and_exact_pcm_v1",
         "generic_precomputed_original_mapping_available": False,
         "Final_used_for_selection": False}
-    output = Path(output) if output else root / "final_lock.json"
-    if output.exists():
-        raise ValueError("Final lock is immutable; create a new versioned experiment")
-    write_json(output, lock)
+    # The project and evidence hashes point to the bytes used for adoption.
+    # Serialize publication so a second freeze cannot replace the winner.
+    sources = ((project, project_sha256), (bundle_manifest, bundle_sha256), (receipt, receipt_sha256),
+               (development_report, report_sha256), (clips, clips_sha256))
+    with writer_lock(output.parent):
+        if output.exists() or output.is_symlink():
+            raise ValueError("Final lock is immutable; create a new versioned experiment")
+        if any(digest(path) != expected for path, expected in sources):
+            raise ValueError("Project, bundle or Development evidence changed before freeze publication")
+        write_json(output, lock)
     return lock

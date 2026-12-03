@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from textwrap import dedent
 import types
 import subprocess
 
@@ -10,6 +11,14 @@ import pytest
 from korean_openwakeword.storage import (
     local_tts_snapshot, project_storage, storage_environment, storage_paths,
 )
+
+
+def _directory_alias(link, target):
+    if sys.platform == "win32":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/j", str(link), str(target)],
+                       check=True, capture_output=True, timeout=15)
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 encoding regression")
@@ -24,6 +33,41 @@ def test_storage_script_is_readable_in_windows_powershell_51(tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     assert result.stdout.startswith("프로젝트 캐시: " + str(tmp_path / "storage/runtime_cache"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows cache bootstrap")
+def test_storage_script_diagnoses_dangling_hub_and_uses_explicit_override(tmp_path):
+    script = Path(__file__).parents[1] / "scripts" / "Use-ProjectStorage.ps1"
+    hub = tmp_path / "storage/runtime_cache/huggingface/hub"
+    hub.parent.mkdir(parents=True)
+    _directory_alias(hub, tmp_path / "unavailable_hub")
+    alternate = tmp_path / "alternate cache/huggingface/hub"
+    alternate.parent.mkdir(parents=True)
+    shared_hub = tmp_path / "existing_hub"
+    shared_hub.mkdir()
+    _directory_alias(alternate, shared_hub)
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    environment = dict(os.environ, KOWW_TEST_STORAGE_SCRIPT=str(script), KOWW_TEST_STORAGE_ROOT=str(tmp_path),
+                       KOWW_CACHE_ROOT="previous_value")
+    command = dedent('''
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        try {
+            . $env:KOWW_TEST_STORAGE_SCRIPT -ProjectRoot $env:KOWW_TEST_STORAGE_ROOT
+            exit 10
+        } catch {
+            if ($env:KOWW_CACHE_ROOT -ne 'previous_value') { exit 11 }
+            Write-Output $_.Exception.Message
+        }
+        . $env:KOWW_TEST_STORAGE_SCRIPT -ProjectRoot $env:KOWW_TEST_STORAGE_ROOT -CacheRoot 'alternate cache'
+        Write-Output $env:HF_HUB_CACHE
+    ''')
+    result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                            env=environment, capture_output=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert str(hub) in result.stdout and "-CacheRoot" in result.stdout
+    assert str(alternate) in result.stdout and alternate.samefile(shared_hub)
+    assert os.path.lexists(hub) and not hub.is_dir()
+    assert not (hub.parent.parent / "tmp").exists()
 
 
 def test_caches_and_previously_cached_temp_are_project_local_then_restored(tmp_path, monkeypatch):
@@ -48,6 +92,44 @@ def test_caches_and_previously_cached_temp_are_project_local_then_restored(tmp_p
     assert constants.HF_HUB_CACHE == "previous_hub"
 
 
+def test_hub_constants_first_loaded_from_unscoped_environment(tmp_path):
+    environment = dict(os.environ, HF_HOME=str(tmp_path / "previous_hf"),
+                       HF_HUB_CACHE=str(tmp_path / "previous_hub"), HF_XET_CACHE=str(tmp_path / "previous_xet"))
+    environment.pop("KOWW_CACHE_ROOT", None)
+    script = dedent('''
+        import os
+        from pathlib import Path
+        import sys
+        from korean_openwakeword.storage import storage_environment
+
+        assert "huggingface_hub.constants" not in sys.modules
+        previous = {key: os.environ[key] for key in ("HF_HOME", "HF_HUB_CACHE", "HF_XET_CACHE")}
+        root = Path(sys.argv[1])
+        with storage_environment(root) as outer:
+            from huggingface_hub import constants
+            assert constants.HF_HOME == str(outer["hf_home"])
+            with storage_environment(root / "another") as inner:
+                assert constants.HF_HUB_CACHE == str(inner["hf_hub"])
+            assert constants.HF_HUB_CACHE == str(outer["hf_hub"])
+        for key, expected in previous.items():
+            assert os.environ[key] == getattr(constants, key) == expected
+    ''')
+    result = subprocess.run([sys.executable, "-B", "-c", script, str(tmp_path / "project")],
+                            cwd=Path(__file__).resolve().parents[1], env=environment, capture_output=True,
+                            text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_storage_scope_works_without_optional_hub(tmp_path, monkeypatch):
+    def optional_module_missing(name):
+        raise ModuleNotFoundError(name=name)
+
+    monkeypatch.delenv("KOWW_CACHE_ROOT", raising=False)
+    monkeypatch.setattr("korean_openwakeword.storage.import_module", optional_module_missing)
+    with storage_environment(tmp_path) as paths:
+        assert Path(tempfile.gettempdir()) == paths["temp"]
+
+
 def test_explicit_shared_cache_and_codex_rejection(tmp_path, monkeypatch):
     shared = tmp_path / "shared"
     monkeypatch.setenv("KOWW_CACHE_ROOT", str(shared))
@@ -55,6 +137,41 @@ def test_explicit_shared_cache_and_codex_rejection(tmp_path, monkeypatch):
     monkeypatch.setenv("KOWW_CACHE_ROOT", str(tmp_path / ".codex" / "cache" / "wakeword"))
     with pytest.raises(ValueError, match=".codex"):
         storage_paths(tmp_path)
+
+
+@pytest.mark.parametrize("cache_subdir", ["cache", "cache/huggingface/hub"])
+def test_cache_alias_target_in_codex_is_rejected_before_creating_descendants(tmp_path, monkeypatch, cache_subdir):
+    monkeypatch.delenv("KOWW_CACHE_ROOT", raising=False)
+    project = tmp_path / "project"
+    alias = project / cache_subdir
+    alias.parent.mkdir(parents=True)
+    target = tmp_path / ".codex" / "blocked-cache"
+    target.mkdir(parents=True)
+    _directory_alias(alias, target)
+    with pytest.raises(ValueError, match=".codex"):
+        with storage_environment(project):
+            pytest.fail("Cache outside the permitted storage boundary")
+    assert list(target.iterdir()) == []
+    assert not (project / "cache/tmp").exists()
+
+
+def test_cache_scope_preserves_valid_aliases_and_diagnoses_unreachable_hub(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    alias = project / "cache/huggingface/hub"
+    alias.parent.mkdir(parents=True)
+    shared = tmp_path / "shared_hub"
+    _directory_alias(alias, shared)
+    monkeypatch.delenv("KOWW_CACHE_ROOT", raising=False)
+
+    with pytest.raises(ValueError, match="not a reachable directory") as caught:
+        with storage_environment(project):
+            pytest.fail("Unreachable cache")
+    assert str(alias) in str(caught.value) and os.path.lexists(alias)
+    assert not (project / "cache/tmp").exists()
+
+    shared.mkdir()
+    with storage_environment(project) as paths:
+        assert paths["hf_hub"] == alias and alias.samefile(shared)
 
 
 def test_remote_snapshot_uses_explicit_cache_and_pinned_revision(tmp_path, monkeypatch):

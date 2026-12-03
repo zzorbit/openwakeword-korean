@@ -5,16 +5,19 @@ admissions. Durations are unions of original recording intervals, not looped or
 summed model exposure. All large artifacts stay in the selected workspace.
 """
 from collections import Counter, defaultdict
+from functools import lru_cache
+from importlib.metadata import version
 from importlib.resources import files
 import hashlib
 import io
 import math
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import struct
 import tarfile
+from tempfile import TemporaryDirectory
 import zipfile
 
 import numpy as np
@@ -187,8 +190,21 @@ def _download_archive(asset, downloads, progress=None, *, verification_cache=Non
         receipt_path = target.with_name(target.name + ".receipt.json")
         if receipt_path.exists():
             previous = read_json(receipt_path)
-            if any(previous.get(key) != record[key] for key in ("path", "bytes", "publisher_md5", "sha256", "source_url")):
+            previous_path = previous.get("path")
+            # A copied receipt still describes where the bytes were originally verified.
+            source_fields = ("bytes", "publisher_md5", "sha256", "source_url")
+            if (not isinstance(previous_path, str) or PureWindowsPath(previous_path).name != target.name
+                    or any(previous.get(key) != record[key] for key in source_fields)):
                 raise ValueError("Existing publisher archive receipt differs; original evidence preserved")
+            if previous_path != record["path"]:
+                local_receipt = target.with_name(target.name + ".reused.receipt.json")
+                record["original_receipt_sha256"] = digest(receipt_path)
+                if local_receipt.exists():
+                    existing = read_json(local_receipt)
+                    if any(existing.get(key) != record[key] for key in (*source_fields, "path", "original_receipt_sha256")):
+                        raise ValueError("Existing local publisher archive receipt differs; original evidence preserved")
+                else:
+                    write_json(local_receipt, record)
         else:
             write_json(receipt_path, record)
     return target
@@ -382,6 +398,80 @@ def _normalize(source, destination, start, seconds):
             "noise_added": False, "original_sample_rate": info.samplerate}}
 
 
+@lru_cache(maxsize=1)
+def _normalization_implementation():
+    from . import audio, pool_review, studio_evaluation_data
+
+    files = {"evaluation_materials.py": digest(__file__)}
+    for module in (audio, pool_review, studio_evaluation_data):
+        files[Path(module.__file__).name] = digest(module.__file__)
+    return {
+        "numpy": np.__version__, "scipy": version("scipy"),
+        "soundfile": sf.__version__, "libsndfile": sf.__libsndfile_version__,
+        "files": files,
+    }
+
+
+def _original_file_state(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _read_shared_normalization(directory, request):
+    try:
+        receipt = read_json(directory / "normalization.json")
+    except ValueError as error:
+        raise RuntimeError("Invalid shared normalized audio receipt") from error
+    if (not isinstance(receipt, dict) or receipt.get("request") != request
+            or digest(directory / "audio.wav") != receipt.get("sha256")):
+        raise RuntimeError("Shared normalized evaluation audio or its receipt changed")
+    return receipt
+
+
+def _shared_normalization(source, cache, start, seconds):
+    """Reuse immutable PCM. Selection and Train exclusion stay project-specific."""
+    from .studio_evaluation_data import _pcm_hash
+
+    before = _original_file_state(source)
+    info = sf.info(source)
+    begin = round(start * info.samplerate)
+    frames = min(round(seconds * info.samplerate), info.frames - begin)
+    if frames <= 0:
+        raise ValueError("Common evaluation source interval is empty")
+    request = {
+        "schema": "common_pcm16_segment_v1", "original_sha256": digest(source),
+        "start_frame": begin, "frames": frames, "sample_rate": info.samplerate,
+        "implementation": _normalization_implementation(),
+    }
+    destination = cache / identity(request)
+    reused = destination.exists()
+    if reused:
+        result = _read_shared_normalization(destination, request)
+    else:
+        cache.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="preparing-", dir=cache) as temporary:
+            staged = Path(temporary) / "segment"
+            wav = staged / "audio.wav"
+            normal = _normalize(source, wav, start, seconds)
+            pcm_sha, count = _pcm_hash(wav)
+            if count != normal["normalized_frames"] or _original_file_state(source) != before:
+                raise RuntimeError("Common evaluation original changed during normalization")
+            result = {"request": request, "conversion_result": normal, "sha256": digest(wav),
+                      "normalized_pcm_sha256": pcm_sha, "normalized_frames": count}
+            write_json(staged / "normalization.json", result)
+            try:
+                staged.rename(destination)
+            except OSError:
+                if not destination.is_dir():
+                    raise
+                # Two projects can prepare the same unclaimed segment concurrently.
+                result = _read_shared_normalization(destination, request)
+                reused = True
+    if _original_file_state(source) != before:
+        raise RuntimeError("Common evaluation original changed while binding normalized audio")
+    return destination / "audio.wav", result, reused
+
+
 def _known_train(project, prepared):
     from .studio_evaluation_data import _known_train
     return list(_known_train(project, prepared or {}))
@@ -438,6 +528,7 @@ def prepare_common_sources(project, workspace, prepared=None, progress=None, str
         lambda asset, report: _download_archive(asset, downloads, report), progress=progress)
     paths = {asset["id"]: path for asset, path in zip(archives, downloaded)}
     rows, failures = [], []
+    normalization = Counter()
     with writer_lock(output):
         candidates = _candidate_rows(catalog, paths, stage, project, workspace, known, progress)
         used = set()
@@ -456,16 +547,27 @@ def prepare_common_sources(project, workspace, prepared=None, progress=None, str
                 row = read_json(check); bound_file(root, row)
                 if digest(original) != row["original_sha256"]: raise ValueError("Original common evaluation recording changed")
             else:
-                destination = output / "audio" / (token + ".wav")
+                start = candidate.get("selection_start_s", 0)
                 try:
-                    normalized = _normalize(original, destination, candidate.get("selection_start_s", 0), count)
+                    if strict_common_pool:
+                        destination, converted, reused = _shared_normalization(original, stage / "normalized_segments", start, count)
+                        normalized = converted["conversion_result"]
+                        wav_sha = converted["sha256"]
+                        original_sha = converted["request"]["original_sha256"]
+                        pcm, frames = converted["normalized_pcm_sha256"], converted["normalized_frames"]
+                        normalization["reused" if reused else "prepared"] += 1
+                    else:
+                        destination = output / "audio" / (token + ".wav")
+                        normalized = _normalize(original, destination, start, count)
                 except ValueError as exc:
                     failures.append({"source": source, "bucket": bucket, "reason": str(exc)})
                     return None
-                from .studio_evaluation_data import _pcm_hash
-                pcm, frames = _pcm_hash(destination)
-                row = {**candidate, **normalized, "path": str(destination), "sha256": digest(destination),
-                    "original_sha256": digest(original), "normalized_pcm_sha256": pcm,
+                if not strict_common_pool:
+                    from .studio_evaluation_data import _pcm_hash
+                    pcm, frames = _pcm_hash(destination)
+                    wav_sha, original_sha = digest(destination), digest(original)
+                row = {**candidate, **normalized, "path": str(destination), "sha256": wav_sha,
+                    "original_sha256": original_sha, "normalized_pcm_sha256": pcm,
                     "normalized_frames": frames, "sample_id": "common30_" + token, "split": "validation",
                     "technical_pass": True, "provenance": "public_dataset", "training_admitted": False,
                     "evaluation_only": True, "evaluation_content_approved": False,
@@ -539,6 +641,7 @@ def prepare_common_sources(project, workspace, prepared=None, progress=None, str
             "Final_accessed": False, "created_at": now(), "limitations": catalog["limitations"]}
         if strict_common_pool:
             receipt.update(kind="common_evaluation_materials_v2", source_pool_scope="common_30h_only",
+                normalized_audio_cache={"prepared": normalization["prepared"], "reused": normalization["reused"]},
                 core_coverage=core_coverage, duration_budget=duration_budget,
                 core_unique_original_seconds=core_coverage["actual_total_hours"] * 3600,
                 unique_original_seconds=coverage["actual_total_hours"] * 3600,

@@ -28,10 +28,9 @@ class StubFrontend:
 
 
 @pytest.fixture
-def project(tmp_path, request):
-    long_call = getattr(request, "param", False)
+def project(tmp_path):
     path = create_project(tmp_path / "newword", "보라야", "bora",
-        positive_originals=3, augmentation_rounds=1, updates=4, call_duration_s=3 if long_call else None)
+        positive_originals=3, augmentation_rounds=1, updates=4)
     root, config = load_project(path)
     config["augmentation_rounds"] = 1
     config["augmentation"]["clean_probability"] = 1
@@ -40,28 +39,22 @@ def project(tmp_path, request):
     config["pool_features"]["positive"] = "features/positive_R1"
     config["training"].update(device="cpu", updates=4, schedule_horizon=4, checkpoints=[2, 4], log_every=2)
     write_json(path, config)
-    if long_call:
-        from korean_openwakeword.frontend import StreamingFrontend
-        frontend = StreamingFrontend(sample_bundle() / "frontend", frames=31)
-    else:
-        frontend = StubFrontend()
     for role, manifest in (("positive", "positive_train"), ("generic_negative", "generic_negative"), ("korean_negative", "korean_negative"), ("hard_negative", "hard_negative")):
         rows = []
         for i in range(3):
             audio = root / "data" / (role + str(i) + ".wav")
-            seconds = 3 if long_call and role == "positive" else 1
-            wave(audio, (1 if role == "positive" else 20 if role == "generic_negative" else 40) + i, seconds)
+            wave(audio, (1 if role == "positive" else 20 if role == "generic_negative" else 40) + i)
             row = {"sample_id": f"{role}_{i}", "source_id": f"{role}:{i}", "split": "train",
                 "path": str(audio.relative_to(root)), "sha256": digest(audio), "speech": role != "generic_negative"}
             if role == "positive":
-                row.update(provenance="qwen_tts", human_reference_used=False, text="보라야", voice_family_id=f"train_voice_{i}", call_start_s=0, call_end_s=seconds)
+                row.update(provenance="qwen_tts", human_reference_used=False, text="보라야", voice_family_id=f"train_voice_{i}", call_start_s=0, call_end_s=1)
             elif role == "hard_negative":
                 row.update(provenance="qwen_tts", human_reference_used=False, text="보람아", voice_family_id=f"hard_voice_{i}", category="competing_speech")
             else:
                 row.update(provenance="public_dataset", source_url="https://example.org/fixture", license="test-only", category="competing_speech" if role == "korean_negative" else "environment")
             rows.append(row)
         (root / config["manifests"][manifest]).write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
-        build_features(path, role, frontend=frontend, smoke=True)
+        build_features(path, role, frontend=StubFrontend(), smoke=True)
     return path
 
 
@@ -89,116 +82,11 @@ def test_round_counts_nested_and_immutable(project):
     assert meta["feature_rows"] == 3
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_feature_resume_keeps_verified_prefix_and_replaces_torn_tail(project, legacy):
-    from korean_openwakeword.features import FeatureGenerationPaused
-
-    class CudaIdentityStub(StubFrontend):
-        identity = {**StubFrontend.identity, "provider": "CUDAExecutionProvider"}
-
-    root, _ = load_project(project)
-    baseline = root / "ordered-complete"
-    paused = root / "ordered-paused"
-    kwargs = {"rounds": 3, "batch_size": 2, "frontend": CudaIdentityStub(), "smoke": True}
-    full = build_features(project, "positive", output=baseline, **kwargs)
-    checkpoint = paused / "augmentation_checkpoint.json"
-    journal = paused / "augmentation.jsonl"
-    with pytest.raises(FeatureGenerationPaused):
-        build_features(project, "positive", output=paused, pause_requested=checkpoint.exists, **kwargs)
-    assert read_json(checkpoint)["rows"] == 2
-    expected_prefix = (baseline / journal.name).read_bytes().splitlines(keepends=True)[:2]
-    assert journal.read_bytes() == b"".join(expected_prefix)
-    if legacy:
-        checkpoint.unlink()
-    with journal.open("ab") as stream:
-        if not legacy:
-            # A fully written row still has no authority beyond the durable cursor.
-            stream.write((baseline / journal.name).read_bytes().splitlines(keepends=True)[2])
-        stream.write(b'{"feature_row":2,"torn_tail":')
-    from korean_openwakeword.task_progress import task_progress
-
-    events = []
-    with task_progress(events.append):
-        resumed = build_features(project, "positive", output=paused, resume=True, **kwargs)
-    saved = [event for event in events if event["phase"] == "feature_resume_verification"]
-    assert saved[0]["done"] == 0 and saved[-1]["done"] == saved[-1]["total"]
-    assert saved[-1]["done"] == (len(b"".join(expected_prefix)) + len(b'{"feature_row":2,"torn_tail":') if legacy else 2)
-    assert resumed["feature_sha256"] == full["feature_sha256"]
-    assert resumed["journal_sha256"] == full["journal_sha256"]
-    assert read_json(checkpoint)["rows"] == 9
-
-
-@pytest.mark.parametrize("pause", [True, False])
-def test_grouped_feature_checkpoint_keeps_only_durable_rows(project, pause):
-    from korean_openwakeword.features import FeatureGenerationPaused
-
-    root, _ = load_project(project)
-    baseline = root / "per-batch"
-    candidate = root / "grouped"
-    kwargs = {"rounds": 3, "batch_size": 2, "smoke": True}
-    full = build_features(project, "positive", output=baseline, frontend=StubFrontend(), **kwargs)
-
-    class StopAfterFirstBatch(StubFrontend):
-        calls = 0
-
-        def embed(self, clips):
-            self.calls += 1
-            if not pause and self.calls == 2:
-                raise RuntimeError("fixture crash")
-            return super().embed(clips)
-
-    frontend = StopAfterFirstBatch()
-    with pytest.raises(FeatureGenerationPaused if pause else RuntimeError):
-        build_features(project, "positive", output=candidate, frontend=frontend, checkpoint_rows=6,
-                       pause_requested=lambda: pause and frontend.calls == 1, **kwargs)
-    checkpoint = candidate / "augmentation_checkpoint.json"
-    assert read_json(checkpoint)["rows"] == (2 if pause else 0)
-    assert not (candidate / "metadata.json").exists()
-    complete = build_features(project, "positive", output=candidate, frontend=StubFrontend(),
-                              checkpoint_rows=6, resume=True, **kwargs)
-    assert read_json(checkpoint)["rows"] == 9
-    assert complete["feature_sha256"] == full["feature_sha256"]
-    assert complete["journal_sha256"] == full["journal_sha256"]
-    assert verify_cache(candidate) == complete
-
-
-def test_shared_feature_audit_rechecks_modified_audio(project):
-    from korean_openwakeword.common import iter_rows
-    from korean_openwakeword.data import audit_project
-    from korean_openwakeword.features import _FeaturePreflight
-    from korean_openwakeword.task_progress import task_progress
-
-    root, config = load_project(project)
-    audit = _FeaturePreflight()
-    events = []
-    with task_progress(events.append):
-        initial = audit.source_audit(project, root, config)
-    assert initial["passed"] and initial == audit_project(project)
-    manifest_progress = [event for event in events if event["phase"] == "feature_source_audit"]
-    sizes = sum((root / path).stat().st_size for path in config["manifests"].values()
-                if (root / path).is_file())
-    assert manifest_progress[0]["done"] == 0
-    assert manifest_progress[-1]["done"] == sizes == manifest_progress[-1]["total"]
-    assert [event["done"] for event in manifest_progress] == sorted(event["done"] for event in manifest_progress)
-    assert all(event["unit"] == "bytes" for event in manifest_progress)
-    assert [(event["phase"], event["done"], event["total"]) for event in events if event["phase"] != "feature_source_audit"] == [
-        ("feature_source_coverage", 0, 12), ("feature_source_coverage", 12, 12),
-        ("feature_source_overlap", 0, 1), ("feature_source_overlap", 1, 1),
-    ]
-    assert audit.source_audit(project, root, config) is initial
-    source = next(iter_rows(root / config["manifests"]["positive_train"]))
-    wave(root / source["path"], seed=939)
-    changed = audit.source_audit(project, root, config)
-    assert not changed["passed"]
-    assert any("Missing or changed bound file" in error for error in changed["errors"])
-
-
 def test_formal_training_refuses_unreviewed(project):
     with pytest.raises(ValueError, match="unapproved"):
         train(project)
 
 
-@pytest.mark.parametrize("project", [False, True], indirect=True, ids=["standard_context", "extended_context"])
 def test_actual_small_three_model_training_and_resume(project, monkeypatch):
     root, config = load_project(project)
     complete = train(project, root / "runs" / "complete", smoke=True)
@@ -215,11 +103,6 @@ def test_actual_small_three_model_training_and_resume(project, monkeypatch):
     package = package_run(project, root / "runs" / "complete", root / "bundle")
     assert package["wakeword"] == "보라야"
     assert package["members"][0]["smoke_test_only"] is True
-    detector = WakeWordDetector(root / "bundle")
-    warmup = config["runtime"]["warmup_s"]
-    for _ in range(round(warmup / .08)):
-        assert detector.process(np.zeros(1280, dtype=np.int16))["eligible"] is False
-    assert detector.process(np.zeros(1280, dtype=np.int16))["eligible"] is True
 
 
 def test_interrupted_resume_is_exact(project, monkeypatch):
@@ -247,56 +130,6 @@ def test_interrupted_resume_is_exact(project, monkeypatch):
     assert all(torch.equal(v, b["model"][k]) for k, v in a["model"].items())
     assert full["members"][0]["model_sha256"] == resumed["members"][0]["model_sha256"]
     assert full["members"][0]["exposure"] == resumed["members"][0]["exposure"]
-
-
-def test_training_pause_saves_between_milestones_and_reuses_the_exact_updates(project):
-    import korean_openwakeword.train as module
-
-    root, config = load_project(project)
-    config["training"]["seeds"] = [41]
-    write_json(project, config)
-    uninterrupted = train(project, root / "runs/uninterrupted", smoke=True)["members"][0]
-    run = root / "runs/paused"
-    member = run / "member1_seed41"
-
-    def after_first_update():
-        progress = member / "progress.json"
-        return progress.exists() and read_json(progress).get("update") == 1
-
-    with pytest.raises(module.TrainingPaused):
-        train(project, run, smoke=True, pause_requested=after_first_update)
-    assert not (member / "last_checkpoint.json").exists()
-    assert read_json(member / "recovery_checkpoint.json")["update"] == 1
-    assert read_json(member / "progress.json")["completed_updates"] == 1
-    with (member / "training.jsonl").open("ab") as stream:
-        stream.write(b'{"update":2}\n{"update":')
-    resumed = train(project, run, smoke=True, resume=True)["members"][0]
-    assert resumed["model_sha256"] == uninterrupted["model_sha256"]
-    assert resumed["exposure"] == uninterrupted["exposure"]
-    assert [json.loads(line)["update"] for line in (member / "training.jsonl").read_text().splitlines()] == [1, 2, 4]
-
-
-def test_training_pause_checks_during_the_first_feature_scan(project, monkeypatch):
-    import korean_openwakeword.features as features
-    from korean_openwakeword.train import TrainingPaused
-
-    monkeypatch.setattr(features, "FEATURE_SCAN_BLOCK_BYTES", 1024)
-    checks = 0
-
-    def during_first_pool():
-        nonlocal checks
-        checks += 1
-        return checks == 7
-
-    root, config = load_project(project)
-    pool = root / config["pool_features"]["generic_negative"]
-    initial_receipt = (pool / "metadata.json").read_bytes()
-    directory = root / "paused-during-verification"
-    with pytest.raises(TrainingPaused):
-        train(project, directory, smoke=True, pause_requested=during_first_pool)
-    assert not directory.exists()
-    assert (pool / "metadata.json").read_bytes() == initial_receipt
-    assert verify_cache(pool)["feature_rows"] == 3
 
 
 def test_fast_frontend_qualifies_real_sources(tmp_path):

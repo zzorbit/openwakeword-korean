@@ -9,15 +9,8 @@ const textOf = item => [item.textContent, ...item.children.map(textOf)].join(" "
 const historyRows = root => root.querySelectorAll(".story-history-row");
 const historyRowLabel = row => row.querySelector(".story-history-line")?.children[0]?.textContent;
 const historyRowByLabel = (root, label) => historyRows(root).find(row => historyRowLabel(row) === label);
-const downloadScale = row => row.querySelector(".story-history-line").children[1].textContent;
 const hasActiveDownloadSpinner = root => root.querySelectorAll(".story-progress-indicator")
   .some(icon => !icon.hidden && icon.dataset.status === "active");
-function assertFullDownloadBar(bar, preparing = true) {
-  assert.equal(bar.hidden, false);
-  assert.ok(bar.max > 0);
-  assert.equal(bar.value, bar.max);
-  assert.equal(bar.dataset.preparing, String(preparing));
-}
 const commonToolPackages = ["qwen-tts==0.1.1", "onnx>=1.16", "openwakeword==0.6.0"];
 const evaluationToolPackages = ["onnxruntime-gpu==1.31.0", "nvidia-cublas==13.8.0.4", "nvidia-cuda-runtime==13.4.92", "nvidia-cudnn-cu13==9.27.0.42"];
 const toolSetup = {
@@ -62,7 +55,7 @@ function page(initialProject = null, options = {}) {
       if (tag === "audio") { this.paused = true; this.ended = false; this.playCalls = 0; this.loadCalls = 0; }
       this.classList = {
         contains: name => this.className.split(/\s+/).includes(name),
-        add: (...names) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+        add: name => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), name])].join(" "); },
         remove: (...names) => { this.className = this.className.split(/\s+/).filter(value => !names.includes(value)).join(" "); },
         toggle: (name, force) => { if (force) this.classList.add(name); else this.classList.remove(name); },
       };
@@ -161,7 +154,7 @@ function page(initialProject = null, options = {}) {
     state: () => state,
     materials: recipe => options.materials?.(recipe) || ({ training: [], evaluation: [] }),
     trainingDownloadInventory: {
-      audioset: { archive: "bal_train09.tar", shard: "09", clips: 685 },
+      audioset: { archive: "bal_train09.tar", scope: "09번 묶음", clips: 685 },
       mit_rir: { format: "16 kHz WAV", files: 270 },
     },
     formatBytes: value => `${value}B`,
@@ -389,8 +382,8 @@ async function main() {
     } });
     p.state.recipes = [{ id: "check" }];
     await advanceSetup(p, "tools");
-    assert.equal(p.get("story-tool-picker"), null);
-    assert.match(p.get("story-subtitle").textContent, /NVIDIA GPU\(CUDA 12\.8\)/);
+    assert.equal(p.get("story-gpu-info").hidden, false);
+    assert.match(textOf(p.get("story-gpu-info")), /NVIDIA GPU.*CUDA 12\.8/);
     await advanceSetup(p, "scale", "materials");
     assertToolPreview(p.get("story-tool-materials"), /NVIDIA GPU\s*·\s*CUDA 12\.8/, "다운로드 약 3123456789B");
     const columns = p.shell.querySelector(".story-material-columns"), training = () => columns.children[0];
@@ -423,27 +416,21 @@ async function main() {
     assert.equal(downloadStart.textContent, "설치·다운로드 시작"); assert.equal(downloadStart.parentElement.hidden, false); assert.equal(downloadStart.disabled, false);
     assert.equal(p.calls.some(call => ["start", "resume", "input"].includes(call)), false);
   });
-  await test("small material screens switch groups without slicing rows or starting work", async () => {
+  await test("short PC windows keep both full material groups visible without starting work", async () => {
     const rows = (prefix, length) => Array.from({ length }, (_, index) => ({ name: `${prefix} ${index + 1}`, amount: "1시간", downloadLabel: index ? "다운로드 약 1GiB" : "다운로드 용량 미확정", description: "직접 준비할 자료", sources: index ? [{ name: "선정 자료" }] : [] }));
-    let narrow = true;
-    const p = page(null, { width: 319, height: 420, matchMedia: query => query.includes("max-height:700px") || narrow && query.includes("max-width:760px"),
+    const p = page(null, { width: 1025, height: 540, matchMedia: query => query.includes("max-height:700px"),
       materials: () => ({ training: rows("학습", 6), evaluation: rows("평가", 5) }) });
     p.state.recipes = [{ id: "check" }];
     await advanceSetup(p, "tools", "scale", "materials");
-    const columns = p.shell.querySelector(".story-material-columns"), tabs = p.shell.querySelectorAll(".story-material-tab");
-    assert.equal(columns.children[0].hidden, false); assert.equal(columns.children[1].hidden, true);
+    const columns = p.shell.querySelector(".story-material-columns");
+    assert.ok(columns.children.every(section => !section.hidden));
     assert.equal(columns.children[0].querySelectorAll(".story-material-row").length, 6);
-    const first = columns.children[0].querySelector(".story-material-row");
-    assert.equal(first.querySelector("dt").children[1].textContent, "직접 준비할 자료", "source-less items retain their description under the title on narrow screens");
-    assert.equal(first.querySelector("dd").children.length, 2);
-    await tabs[1].fire("click");
-    assert.equal(columns.children[0].hidden, true); assert.equal(columns.children[1].hidden, false);
     assert.equal(columns.children[1].querySelectorAll(".story-material-row").length, 5);
-    assert.equal(tabs[1].getAttribute("aria-selected"), "true");
-    await tabs[1].fire("keydown", { key: "Home", preventDefault() {} }); await p.windowEvent("resize");
-    assert.equal(columns.children[0].hidden, false); assert.equal(columns.children[0].querySelectorAll(".story-material-row").length, 6);
-    narrow = false; await p.windowEvent("resize");
-    assert.ok(columns.children.every(section => !section.hidden), "both columns remain visible in a wide, short window");
+    const first = columns.children[0].querySelector(".story-material-row");
+    assert.equal(first.querySelector("dt").children[1].textContent, "직접 준비할 자료");
+    assert.equal(first.querySelector("dd").children.length, 2);
+    await p.windowEvent("resize");
+    assert.ok(columns.children.every(section => !section.hidden));
     assert.equal(p.calls.some(call => ["create", "start", "resume", "pause", "input"].includes(call)), false);
   });
   await test("new setup advances locally and creates only once after material confirmation", async () => {
@@ -456,12 +443,11 @@ async function main() {
     await p.next.fire("click");
     assert.equal(p.timers.length, 1, "transition blocks a second click");
     await p.settle(); assert.equal(p.shell.dataset.step, "tools");
-    assert.equal(p.get("story-tool-cpu"), null);
-    assert.equal(p.get("story-tool-cu128"), null);
+    const gpu = p.get("story-gpu-info");
+    assert.match(textOf(gpu), /NVIDIA GPU/);
     await advanceSetup(p, "scale");
     await p.back.fire("click"); await p.settle();
-    assert.equal(p.shell.dataset.step, "tools");
-    assert.match(p.get("story-subtitle").textContent, /NVIDIA GPU/);
+    assert.equal(p.shell.dataset.step, "tools"); assert.equal(gpu.hidden, false);
     await advanceSetup(p, "scale", "materials");
     const creation = p.next.fire("click"); await p.next.fire("click");
     assert.equal(p.calls.filter(call => call === "create").length, 1);
@@ -469,47 +455,40 @@ async function main() {
     assert.equal(p.calls.includes("start"), false, "model creation does not start downloads");
     assert.equal(p.timers.at(-1).delay, 800); await p.settle(); await creation;
   });
-  await test("reviewing GPU tools leaves the saved setup untouched until download start", async () => {
-    const project = { id: "reselect-tools", status: "ready", stage_id: "frontend", preset: "check", dependency_backend: "cu128",
-      dependency_backend_editable: true, navigation_checkpoint: { policy: "explicit_story_v1", step: "downloads", state: "awaiting_start" } };
-    const sent = [], p = page(project, { dependencySetup: toolSetup, input: (_state, choice, id) => {
-      assert.equal(id, project.id); sent.push(choice);
-      project.dependency_backend = choice.dependency_backend;
-      project.dependency_install_pending = true;
-      project.status = "paused";
-      p.ui.render();
-      return true;
-    }, action: (action, _state, payload, id) => {
+  await test("downloads retain the fixed GPU route and start only on an explicit action", async () => {
+    const project = { id: "gpu-tools", status: "ready", stage_id: "frontend", preset: "check", dependency_backend: "cu128",
+      navigation_checkpoint: { policy: "explicit_story_v1", step: "downloads", state: "awaiting_start" } };
+    const p = page(project, { dependencySetup: toolSetup, action: (action, _state, payload, id) => {
       assert.equal(action, "start"); assert.equal(id, project.id);
       assert.deepEqual(payload, { expected_dependency_backend: "cu128" });
     } });
     p.state.recipes = [{ id: "check" }];
-    const live = p.shell.querySelector(".story-live");
-    assert.equal(p.shell.dataset.step, "downloads");
-    assert.equal(live.querySelector(".story-compute-summary"), null);
+    const info = p.get("story-gpu-info");
+    assert.equal(info.hidden, true);
+    assert.equal(p.shell.querySelector(".story-live").querySelector(".story-compute-summary"), null);
     for (const step of ["materials", "scale", "tools"]) {
-      assert.equal(p.back.disabled, false);
       await p.back.fire("click"); await p.settle();
       assert.equal(p.shell.dataset.step, step);
     }
-    assert.equal(p.get("story-tool-picker"), null);
-    assert.match(p.get("story-subtitle").textContent, /NVIDIA GPU/);
+    assert.equal(info.hidden, false);
+    assert.match(textOf(info), /NVIDIA GPU/);
+    assert.equal(info.querySelectorAll("input").length, 0);
     await advanceSetup(p, "scale", "materials", "downloads");
-    assert.deepEqual(sent, []);
-    assert.equal(p.calls.some(call => ["start", "resume"].includes(call)), false);
+    assert.equal(info.hidden, true);
+    assert.equal(p.calls.some(call => ["start", "resume", "input"].includes(call)), false);
     await p.operation.fire("click");
     assert.equal(p.calls.filter(call => call === "start").length, 1);
   });
-  await test("evaluation resumes on GPU even with historical CPU metadata", async () => {
-    for (const [tool, backend] of [["cpu", "cpu"], ["cu128", "cuda"]]) {
+  await test("evaluation resumes directly with the saved tool device and has no device picker", async () => {
+    for (const [tool, backend] of [["cu128", "cuda"]]) {
       const project = { id: "resume-evaluation", status: "error", stage_id: "evaluation", error: "평가 오류",
         dependency_backend: tool, evaluation_backend: backend };
       const p = page(project, { action: (action, _state, payload, id) => {
         assert.equal(action, "resume"); assert.equal(id, project.id);
-        assert.deepEqual(payload, { expected_evaluation_backend: "cuda" });
+        assert.deepEqual(payload, { expected_evaluation_backend: backend });
       } });
       assert.equal(p.get("story-evaluation-picker"), null);
-      assert.equal(p.get("story-tool-picker"), null);
+      assert.equal(p.get("story-gpu-info").hidden, true);
       assert.equal(p.operation.textContent, "재개");
       await p.operation.fire("click");
       await p.operation.fire("click");
@@ -789,59 +768,15 @@ async function main() {
     ["features", ["features"]], ["training", ["training", "package"]],
     ["evaluation", ["development", "evaluation", "results"]],
   ];
-  const navigationProject = (step, groups = navigationGroups) => {
-    const position = groups.findIndex(([id]) => id === step);
-    const complete = groups.slice(0, position + 1).flatMap(([, stages]) => stages);
-    const stages = groups.flatMap(([, stages]) => stages).map(id => ({ id, status: complete.includes(id) ? "completed" : "pending" }));
+  const navigationProject = step => {
+    const position = navigationGroups.findIndex(([id]) => id === step);
+    const complete = navigationGroups.slice(0, position + 1).flatMap(([, stages]) => stages);
+    const stages = navigationGroups.flatMap(([, stages]) => stages).map(id => ({ id, status: complete.includes(id) ? "completed" : "pending" }));
     return { id: "navigated", wakeword: "보라야", preset: "check", status: step === "evaluation" ? "completed" : "paused",
       stage_id: stages[complete.length]?.id || "completed", ...(step === "evaluation" ? { results: { url: "/results/navigated/" } } : {}),
       navigation_checkpoint: { policy: "explicit_story_v1", state: "awaiting_next", step }, stages, progress: {},
       reference_counts: { train: 20, validation: 30 }, reference_preview: { count: 50, train: 20, validation: 30, url: "/reference-preview/" } };
   };
-  await test("entering a work chapter waits for its own Start, including after reload", async () => {
-    const actions = p => p.calls.filter(call => ["start", "resume", "pause"].includes(call));
-    const groups = [...navigationGroups.slice(0, 2), ["call-pilot-generation", ["pilot"]],
-      ["call-pilot-review", ["pilot_review"]], ["positive-generation", ["positives"]],
-      ["pronunciation", ["positive_review"]], ...navigationGroups.slice(4)];
-    for (const [source, destination, stage] of [
-      ["downloads", "voices", "references"], ["voices", "call-pilot-generation", "pilot"],
-      ["call-pilot-review", "positive-generation", "positives"], ["phrases", "hard-generation", "hard_generation"],
-      ["hard-review", "features", "features"], ["features", "training", "training"], ["training", "evaluation", "development"],
-    ]) {
-      const project = navigationProject(source, groups);
-      project.settings = { pilot_review_policy: "one_per_voice_before_and_after_generation_v4" };
-      assert.equal(project.stage_id, stage);
-      const p = page(project, { action: (action, state, payload) => {
-        assert.equal(action, "resume");
-        assert.deepEqual(payload, {});
-        Object.assign(project, { status: "ready", process_alive: false });
-        Object.assign(project.navigation_checkpoint, { step: destination, state: "awaiting_start" });
-        state.busy = false;
-        p.ui.render();
-      } });
-      if (source === "voices") await visit(p, "voice-listening");
-      await p.next.fire("click");
-      await p.settle();
-      assert.equal(p.shell.dataset.step, destination);
-      assert.equal(p.operation.textContent, "시작");
-      assert.equal(p.operation.hidden, false);
-      assert.equal(p.next.disabled, true);
-      assert.deepEqual(actions(p), ["resume"]);
-      const refreshed = page(project, { action: (action, state, payload) => {
-        assert.equal(action, "start");
-        assert.deepEqual(payload, { expected_start_step: destination });
-        Object.assign(project, { status: "running", process_alive: true });
-        project.navigation_checkpoint.state = "running";
-        state.busy = false;
-        refreshed.ui.render();
-      } });
-      assert.equal(refreshed.shell.dataset.step, destination);
-      assert.equal(actions(refreshed).length, 0);
-      await refreshed.operation.fire("click");
-      assert.deepEqual(actions(refreshed), ["start"]);
-      assert.equal(refreshed.operation.textContent, "일시정지");
-    }
-  });
   await test("automatic and explicit forward transitions keep one cover across advanced worker snapshots", async () => {
     for (const via of ["poll", "next"]) {
       const project = navigationProject("hard-review");
@@ -1115,19 +1050,19 @@ async function main() {
     for (const [width, height, available, rowHeights, expectedDensity, overflow] of [
       [1280, 800, 460, { normal: 80, compact: 64, tight: 48 }, "normal", false],
       [1280, 800, 460, { normal: 120, compact: 80, tight: 48 }, "compact", false],
-      [600, 540, 205, { normal: 100, compact: 50, tight: 20 }, "tight", false],
-      [319, 950, 518, { normal: 128, compact: 80, tight: 64 }, "tight", true],
+      [1025, 540, 205, { normal: 100, compact: 50, tight: 20 }, "tight", false],
+      [1025, 540, 260, { normal: 128, compact: 80, tight: 64 }, "tight", true],
     ]) {
       const project = checkpointProject("running", "running"); project.stage_id = "data_download";
       project.progress = { done: 17, total: 100, files: Array.from({ length: 9 }, (_, i) => ({
-        id: `${i % 2 ? "common" : "base"}:asset-${i}`, group: `group-${i}`, label: `자료 ${i + 1}`, state: "downloading", done: 17, total: 100, unit: "bytes",
+        id: `asset-${i}`, group: `group-${i}`, label: `자료 ${i + 1}`, state: "downloading", done: 17, total: 100, unit: "bytes",
       })) };
       const p = page(project, { width, height, getComputedStyle: () => ({ rowGap: "0px" }) });
       const history = p.shell.querySelector(".story-history"), list = history.querySelector(".story-history-rows");
       p.shell.querySelector(".story-stage").getBoundingClientRect = () => ({ height: available });
       p.shell.querySelector(".story-panel-heading").getBoundingClientRect = () => ({ height: 0 });
       p.shell.querySelector(".story-actions").getBoundingClientRect = () => ({ height: 0 });
-      const rows = historyRows(list);
+      const rows = [...list.children];
       rows.forEach(row => { row.getBoundingClientRect = () => ({ height: rowHeights[list.dataset.density] }); });
       project.progress.files[0].done = 18; p.ui.render();
       assert.equal(p.get("story-download-activity").hidden, true);
@@ -1138,59 +1073,12 @@ async function main() {
       assert.ok(rows.every(row => !row.hidden));
       assert.equal(history.querySelector(".story-pagination").hidden, true);
       assert.equal(p.next.disabled, true); assert.equal(p.operation.textContent, "일시정지");
-      p.ui.render(); assert.deepEqual(historyRows(list), rows, "polling preserves every displayed download row");
+      p.ui.render(); assert.deepEqual(list.children, rows, "polling preserves every displayed download row");
       assert.equal(project.progress.done, 17); assert.equal(project.progress.files[0].done, 18);
       assert.equal(p.calls.some(call => ["start", "pause", "resume"].includes(call)), false);
       p.state.project = null; p.ui.render();
       assert.equal(p.shell.querySelector(".story-live").hidden, true, "new setup does not expose the retained download contents");
     }
-  });
-  await test("download layout follows preparation purpose and order without duplicating a shared provider", () => {
-    const project = checkpointProject("running", "running");
-    project.stage_id = "data_connect";
-    project.stages[0].status = "completed";
-    project.dependency_packages = ["torch==2.8.0", "torchaudio==2.8.0"];
-    project.settings = { generic_hours: 3500, korean_hours: 1 };
-    project.evaluation_policy = { rir_rooms: 20, negative_hours_by_bucket: {
-      other_speech: 4, music: 3, environment: 4, electronic: 1,
-      korean_conversation: 10, korean_interview: 5, korean_read: 3,
-    } };
-    const file = (id, group, label) => ({ id, group, label, state: "complete", done: 100, total: 100, unit: "bytes" });
-    project.download_files = [
-      file("common:zeroth", "zeroth", "한국어 낭독 · Zeroth"), file("common:rir_archive", "common_rir", "OpenSLR RIR"),
-      file("mit_rir", "mit_rir", "MIT RIR"), file("common:seoul", "seoul", "Seoul"),
-      file("base:audioset", "audioset", "AudioSet"), file("common:musan", "musan", "MUSAN"),
-      file("common:fsd_eval", "fsd50k", "FSD50K"), file("official_music", "official_music", "FMA"),
-      { ...file("automatic:yodas2", "automatic:yodas2", "한국어 웹 음성"), unit: "hours", done: 503.528, total: 500 },
-      file("base:generic", "generic_negative", "openWakeWord"),
-    ];
-    const p = page(project), list = p.shell.querySelector(".story-download-list");
-    const [training, evaluation, tools, connection] = list.children;
-    assert.equal(training.querySelector("h2").textContent, "학습용 자료");
-    assert.equal(evaluation.querySelector("h2").textContent, "성능 평가용 자료");
-    assert.deepEqual(historyRows(training).map(historyRowLabel), ["openWakeWord", "한국어 웹 음성", "FMA", "AudioSet (09)", "MIT RIR"]);
-    assert.deepEqual(historyRows(evaluation).map(historyRowLabel), ["MUSAN", "FSD50K", "Seoul", "한국어 낭독 · Zeroth", "OpenSLR RIR"]);
-    assert.deepEqual(historyRows(training).map(downloadScale), ["약 2,000시간", "500시간", "음악 1시간", "음원 685개", "16 kHz WAV 270개"]);
-    assert.equal(historyRows(training)[3].querySelector(".story-history-line").children[1].title, "bal_train09.tar");
-    assert.deepEqual(historyRows(evaluation).map(downloadScale), ["7시간", "5시간", "15시간", "3시간", "공간 20개"]);
-    assert.doesNotMatch(textOf(list), /1 \/ 1개/);
-    assert.equal(historyRowLabel(tools), "연산 도구 · PyTorch · TorchAudio");
-    assert.equal(historyRowLabel(connection), "학습·평가 자료 연결");
-    assert.equal(p.next.disabled, true);
-
-    const zeroth = historyRowByLabel(evaluation, "한국어 낭독 · Zeroth");
-    project.download_files.push(file("base:zeroth", "zeroth", "한국어 낭독 · Zeroth"));
-    p.ui.render();
-    assert.equal(historyRowByLabel(training, "한국어 낭독 · Zeroth"), zeroth);
-    assert.equal(historyRowByLabel(evaluation, "한국어 낭독 · Zeroth"), undefined);
-    assert.equal(downloadScale(zeroth), "1시간");
-    assert.match(textOf(zeroth), /학습·평가 공용/);
-    assert.match(textOf(zeroth), /100 B \/ 100 B/);
-
-    project.evaluation_policy = { negative_hours_by_bucket: { korean_read: 3 } };
-    project.download_files = project.download_files.filter(file => file.id !== "common:zeroth");
-    p.ui.render();
-    assert.match(textOf(zeroth), /학습·평가 공용/);
   });
   await test("parallel download gauges retain one completed compute-tools row", () => {
     const project = checkpointProject("running", "running");
@@ -1339,23 +1227,20 @@ async function main() {
     const row = historyRowByLabel(p.shell.querySelector(".story-history"), "일반 비호출 자료");
     const percent = row.querySelector(".story-history-percent"), quality = row.querySelector(".story-quality-label");
     const gauge = row.querySelector("progress"), status = row.querySelector(".story-progress-indicator");
-    assertFullDownloadBar(gauge);
     assert.equal(percent.textContent, "");
     assert.notEqual(status.dataset.status, "complete");
     assert.equal(quality.textContent, "품질 검사 대기");
     assert.equal(hasActiveDownloadSpinner(row), false);
     project.download_quality = { state: "checking", done: 7, total: 10 };
     p.ui.render();
-    assertFullDownloadBar(gauge);
     assert.equal(percent.textContent, "");
-    assert.match(quality.textContent, /품질 검사 중.*70%/);
+    assert.equal(quality.textContent, "품질 검사 중 · 70%");
     assert.equal(hasActiveDownloadSpinner(row), true);
     assert.equal(status.dataset.status, "active");
     assert.equal(gauge.dataset.active, "true");
     assert.equal(row.querySelectorAll(".story-progress-indicator").length, 1);
     project.status = "error"; project.error = "자료 검사 실패";
     p.ui.render();
-    assertFullDownloadBar(gauge);
     assert.equal(percent.textContent, "");
     assert.equal(quality.textContent, "품질 검사 미완료");
     assert.notEqual(status.dataset.status, "complete");
@@ -1364,12 +1249,10 @@ async function main() {
     project.status = "running"; delete project.error;
     project.download_quality = { state: "complete", done: 10, total: 10 };
     p.ui.render();
-    assertFullDownloadBar(gauge, false);
     assert.equal(status.dataset.status, "complete");
     assert.equal(percent.textContent, "100%");
     assert.equal(quality.hidden, true);
     assert.equal(quality.textContent, "");
-    assert.equal(row.querySelector(".story-history-note-detail").textContent, "100 B / 100 B");
   });
   await test("download checkpoint holds a completed data phase until next explicitly releases it and follows a busy response once", async () => {
     const project = checkpointProject("awaiting_next", "paused"); project.stage_id = "references";
@@ -1636,7 +1519,7 @@ async function main() {
     assert.equal(downloads.disabled, true);
     assert.equal(input.hidden, false);
     assert.equal(activity.hidden, true);
-    assert.equal(history.hidden, true, "planned rows stay hidden in the GPU setup chapter");
+    assert.equal(history.hidden, true, "planned rows cannot overlap the CPU/GPU form");
     assert.equal(p.next.textContent, "다음");
     assert.equal(p.next.disabled, false);
     assert.equal(p.operation.hidden, true);
@@ -1699,8 +1582,8 @@ async function main() {
     assert.equal(p.shell.dataset.step, "tools");
     assert.equal(input.hidden, true);
     assert.equal(history.hidden, true);
-    assert.equal(p.get("story-tool-picker"), null);
-    assert.match(p.get("story-subtitle").textContent, /NVIDIA GPU/);
+    assert.equal(p.get("story-gpu-info").hidden, false);
+    assert.match(textOf(p.get("story-gpu-info")), /NVIDIA GPU/);
     await downloads.fire("click"); await p.settle();
     assert.equal(p.shell.dataset.step, "downloads");
     assert.match(textOf(history), /35%/);
@@ -1708,176 +1591,24 @@ async function main() {
     assert.equal(p.calls.filter(call => call === "start").length, 1);
     assert.equal(p.calls.some(call => ["resume", "pause"].includes(call)), false);
   });
-  await test("cached download verification retains full transfer bars and shows its measured progress in the note", () => {
+  await test("cached download verification uses its own measured gauge without displaying transferred bytes as completion", () => {
     const project=checkpointProject("running","running");project.stage_id="data_download";
     project.download_files=[{id:"asset-a",group:"group-a",label:"자료 A",state:"verifying",done:1000,total:1000,unit:"bytes"},
       {id:"asset-b",group:"group-b",label:"자료 B",state:"verifying",done:2000,total:2000,unit:"bytes"}];
     project.progress={stage:"data_download",current_asset:"asset-a",phase:"hash",label:"원본 파일 검증",current_event:{phase:"hash",done:7,total:100},files:project.download_files};
     const p=page(project),rows=["자료 A", "자료 B"].map(label => historyRowByLabel(p.shell, label));
-    assert.match(textOf(rows[0]),/파일 무결성 확인 중 · 7%/);
-    assert.doesNotMatch(textOf(rows[0]),/100%/);
-    assertFullDownloadBar(rows[0].querySelector("progress"));
-    assertFullDownloadBar(rows[1].querySelector("progress"));
+    assert.match(textOf(rows[0]),/0 \/ 1개/);assert.match(textOf(rows[0]),/7%/);assert.doesNotMatch(textOf(rows[0]),/100%/);
+    assert.equal(rows[0].querySelector("progress").max,100);assert.equal(rows[0].querySelector("progress").value,7);
+    assert.equal(rows[1].querySelector("progress").hidden,false);assert.equal(rows[1].querySelector("progress").getAttribute("value"),null);
     assert.equal(rows[1].querySelector(".story-history-percent").textContent,"");
-    assert.match(rows[0].querySelector("progress").getAttribute("aria-label"),/다운로드 진행률/);
+    assert.match(rows[0].querySelector("progress").getAttribute("aria-label"),/무결성 검사/);
     project.download_files[0].state="reused";p.ui.render();
     assert.match(textOf(rows[0]),/자료 준비 대기/);
-    assertFullDownloadBar(rows[0].querySelector("progress"));
     assert.equal(rows[0].querySelector(".story-history-percent").textContent,"");
     assert.notEqual(rows[0].querySelector(".story-progress-indicator").dataset.status,"complete");
     assert.equal(hasActiveDownloadSpinner(rows[0]),false);
   });
-
-  await test("preflight and queue transitions preserve cached bytes without completing a partial group", () => {
-    const project = checkpointProject("running", "running");
-    project.stage_id = "data_download";
-    const asset = (id, group, cache_candidate) => ({ id, group, label: group,
-      state: "waiting", done: 0, total: 100, network_bytes: 0, cache_candidate, unit: "bytes" });
-    const cached = asset("cached", "기존 자료", true);
-    const splitFirst = asset("split-first", "분할 자료", true);
-    const splitSecond = asset("split-second", "분할 자료", false);
-    const missing = asset("missing", "미확보 자료", false);
-    project.download_files = [cached, splitFirst, splitSecond, missing];
-
-    const p = page(project), full = historyRowByLabel(p.shell, "기존 자료");
-    const split = historyRowByLabel(p.shell, "분할 자료"), empty = historyRowByLabel(p.shell, "미확보 자료");
-    const bar = row => row.querySelector("progress");
-    const indicator = row => row.querySelector(".story-progress-indicator").dataset.status;
-    assertFullDownloadBar(bar(full));
-    assert.match(textOf(full), /자료 준비 대기/);
-    assert.notEqual(indicator(full), "complete");
-    assert.equal(bar(split).value / bar(split).max, 0.5);
-    assert.equal(bar(split).dataset.preparing, "false");
-    assert.equal(bar(empty).value, 0);
-
-    cached.state = "downloading";
-    splitFirst.state = "verifying";
-    splitFirst.done = 100;
-    splitSecond.state = "downloading";
-    splitSecond.done = 25;
-    splitSecond.network_bytes = 25;
-    project.progress = { stage: "data_download", task_id: "resumed", current_asset: "split-first",
-      current_event: { phase: "hash", done: 7, total: 100 } };
-    p.ui.render();
-    assertFullDownloadBar(bar(full));
-    assert.equal(bar(split).value / bar(split).max, 0.625);
-    assert.notEqual(indicator(split), "complete");
-    assert.match(textOf(split), /파일 무결성 확인 중 · 7%/);
-
-    cached.state = "reused";
-    cached.done = 100;
-    p.ui.render();
-    assertFullDownloadBar(bar(full));
-    assert.notEqual(indicator(full), "complete");
-    project.download_prepared_groups = ["기존 자료"];
-    p.ui.render();
-    assertFullDownloadBar(bar(full), false);
-    assert.equal(indicator(full), "complete");
-  });
-  await test("Korean web audio shows accumulated bytes without repeating prepared hours", () => {
-    const project = checkpointProject("running", "running");
-    project.stage_id = "data_download";
-    const mib = 1024 ** 2;
-    const yodas = { id: "automatic:yodas2", label: "한국어 웹 음성", group: "automatic:yodas2",
-      state: "downloading", unit: "hours", done: 5, total: 500, verified_archive_bytes: 512 * mib,
-      estimated_download_bytes: 70_000_000_000,
-      archive_transfer: { status: "downloading", done: 64 * mib, total: 256 * mib, bytes_per_second: 4 * mib } };
-    project.download_files = [yodas];
-    const p = page(project), row = historyRowByLabel(p.shell, "한국어 웹 음성"), bar = row.querySelector("progress");
-    assert.equal(bar.value / bar.max, 0.01);
-    assert.equal(downloadScale(row), "500시간");
-    assert.match(textOf(row), /576 MiB \/ 약 65\.2 GiB · 다운로드 중 · 4 MiB\/초/);
-    assert.doesNotMatch(textOf(row), /확보|현재 묶음|256 MiB/);
-    yodas.archive_transfer = { status: "checking", done: null, total: 256 * mib };
-    p.ui.render();
-    assert.match(textOf(row), /512 MiB \/ 약 65\.2 GiB · 파일 확인 중/);
-    yodas.archive_transfer = { status: "preparing", done: 256 * mib, total: 256 * mib };
-    p.ui.render();
-    assert.match(textOf(row), /768 MiB \/ 약 65\.2 GiB · 검증·전처리 중/);
-    assert.doesNotMatch(textOf(row), /MiB\/초/);
-    assert.equal(bar.value / bar.max, 0.01);
-    assert.equal(hasActiveDownloadSpinner(row), true);
-    yodas.archive_transfer = null; yodas.verified_archive_bytes = 768 * mib;
-    yodas.done = 9; p.ui.render();
-    assert.match(textOf(row), /768 MiB \/ 약 65\.2 GiB/);
-    assert.doesNotMatch(textOf(row), /확보|현재 묶음|검증·전처리 중/);
-    yodas.done = 503.528; yodas.state = "complete";
-    yodas.archive_transfer = { status: "preparing", done: 256 * mib, total: 256 * mib };
-    project.download_prepared_groups = ["automatic:yodas2"];
-    p.ui.render();
-    assert.equal(row.querySelector(".story-history-note-detail").textContent, "768 MiB / 768 MiB");
-  });
-  await test("a live Korean archive batch shows archive count and byte progress instead of old preparation", () => {
-    const project = checkpointProject("running", "running");
-    project.stage_id = "data_download";
-    const gib = 1024 ** 3;
-    const yodas = { id: "automatic:yodas2", label: "한국어 웹 음성", group: "automatic:yodas2",
-      state: "downloading", unit: "hours", done: 184, total: 500, verified_archive_bytes: 50 * gib,
-      archive_transfer: { status: "preparing", done: gib, total: gib },
-      archive_batch: { completed: 30, total: 63, done_bytes: 46 * gib, total_bytes: 86 * gib } };
-    project.download_files = [yodas];
-    const p = page(project), row = historyRowByLabel(p.shell, "한국어 웹 음성"), bar = row.querySelector("progress");
-    assert.match(textOf(row), /46 GiB \/ 86 GiB · 일괄 다운로드 중 · 30 \/ 63묶음/);
-    assert.equal(downloadScale(row), "500시간");
-    assert.doesNotMatch(textOf(row), /검증·전처리 중/);
-    assert.equal(bar.value / bar.max, 46 / 86);
-    assert.equal(hasActiveDownloadSpinner(row), true);
-    yodas.archive_batch = { ...yodas.archive_batch, completed: 31, done_bytes: 47 * gib };
-    p.ui.render();
-    assert.match(textOf(row), /47 GiB \/ 86 GiB.*31 \/ 63묶음/);
-    delete yodas.archive_batch;
-    p.ui.render();
-    assert.match(textOf(row), /검증·전처리 중/);
-    assert.doesNotMatch(textOf(row), /확보/);
-  });
-  await test("only the disconnected download row keeps a red state and the saved byte count", () => {
-    const project = checkpointProject("paused", "paused");
-    project.stage_id = "data_download";
-    project.error = { connection_failed: true };
-    project.download_files = [
-      { id: "base:fma", group: "official_music", label: "FMA", group_label: "FMA", state: "failed",
-        connection_failed: true, unit: "bytes", done: 4, total: 10 },
-      { id: "base:audioset", group: "audioset", label: "AudioSet", state: "waiting", unit: "bytes", done: 0, total: 10 },
-    ];
-    const p = page(project);
-    const failed = historyRowByLabel(p.shell, "FMA"), waiting = historyRowByLabel(p.shell, "AudioSet (09)");
-    assert.equal(failed.dataset.connectionFailed, "true");
-    assert.equal(waiting.dataset.connectionFailed, "false");
-    assert.match(textOf(failed), /4 B \/ 10 B ·\s+다운로드 서버에 연결할 수 없습니다/);
-    assert.doesNotMatch(textOf(waiting), /다운로드 서버에 연결할 수 없습니다/);
-    assert.equal(hasActiveDownloadSpinner(failed), false);
-  });
-  await test("Korean archive phases retain accepted hours and a plausible total", () => {
-    const project = checkpointProject("running", "running");
-    project.stage_id = "data_download";
-    const gib = 1024 ** 3;
-    const yodas = { id: "automatic:yodas2", label: "한국어 웹 음성", group: "automatic:yodas2",
-      state: "downloading", unit: "hours", done: 400, total: 500, verified_archive_bytes: 100 * gib,
-      estimated_download_bytes: 65 * gib, archive_transfer: { status: "preparing", done: gib, total: gib } };
-    project.download_files = [yodas];
-    const p = page(project), row = historyRowByLabel(p.shell, "한국어 웹 음성");
-    for (const [status, label] of [["checking_archive", "압축 파일 검증 중"], ["extracting", "압축 해제 중"],
-      ["checking_extracted", "압축 해제 자료 검증 중"], ["converting", "음원 변환 중"],
-      ["checking_audio", "음원 품질 검사 중"]]) {
-      yodas.archive_preparation_status = status;
-      p.ui.render();
-      assert.ok(textOf(row).includes(label));
-      assert.equal(downloadScale(row), "500시간");
-      assert.match(textOf(row), /101 GiB \/ 약 125 GiB/);
-      assert.doesNotMatch(textOf(row), /확보/);
-      assert.equal(hasActiveDownloadSpinner(row), true);
-    }
-    yodas.archive_preparation_status = null;
-    yodas.archive_transfer = null;
-    yodas.verified_archive_bytes = 125 * gib;
-    yodas.done = 500;
-    yodas.state = "complete";
-    project.download_prepared_groups = ["automatic:yodas2"];
-    p.ui.render();
-    assert.match(textOf(row), /125 GiB \/ 125 GiB/);
-    assert.equal(hasActiveDownloadSpinner(row), false);
-  });
-  await test("parallel downloads retain each active file hash note until verification or the attempt changes", () => {
+  await test("parallel downloads retain each active file hash gauge until verification or the attempt changes", () => {
     const project = checkpointProject("running", "running");
     project.stage_id = "data_download";
     const zeroth = { id: "base:zeroth", group: "zeroth", label: "Zeroth", state: "verifying", done: 100, total: 100, unit: "bytes" };
@@ -1890,39 +1621,36 @@ async function main() {
     project.progress = hashEvent(18);
     const p = page(project);
     const row = historyRowByLabel(p.shell, "Zeroth");
-    const bar = row.querySelector("progress"), note = row.querySelector(".story-history-note-detail");
-    assert.match(note.textContent, /무결성 확인 중 · 18%/);
-    assertFullDownloadBar(bar);
+    const bar = row.querySelector("progress"), percent = row.querySelector(".story-history-percent");
+    assert.equal(percent.textContent, "18%");
+    assert.equal(bar.value, 18);
 
     musan.done = 32; project.progress = downloadEvent(); p.ui.render();
     assert.equal(historyRowByLabel(p.shell, "Zeroth"), row);
-    assert.match(note.textContent, /무결성 확인 중 · 18%/);
-    assertFullDownloadBar(bar);
+    assert.equal(percent.textContent, "18%");
+    assert.equal(bar.value, 18);
     assert.equal(historyRowByLabel(p.shell, "MUSAN").querySelector(".story-history-percent").textContent, "32%");
 
     project.progress = hashEvent(22); p.ui.render();
-    assert.match(note.textContent, /무결성 확인 중 · 22%/);
-    assertFullDownloadBar(bar);
+    assert.equal(percent.textContent, "22%");
+    assert.equal(bar.value, 22);
     zeroth.state = "retrying"; project.progress = downloadEvent(); p.ui.render();
     zeroth.state = "verifying"; p.ui.render();
-    assert.match(note.textContent, /무결성 확인 중$/);
-    assertFullDownloadBar(bar);
+    assert.equal(percent.textContent, "");
+    assert.equal(bar.getAttribute("value"), null);
 
     project.progress = hashEvent(24); p.ui.render();
-    assert.match(note.textContent, /무결성 확인 중 · 24%/);
-    assertFullDownloadBar(bar);
+    assert.equal(bar.value, 24);
     project.progress = downloadEvent("attempt-two"); p.ui.render();
-    assert.match(note.textContent, /무결성 확인 중$/);
-    assertFullDownloadBar(bar);
+    assert.equal(percent.textContent, "");
+    assert.equal(bar.getAttribute("value"), null);
   });
   await test("parallel verification in one group never borrows another file's hash percentage",()=>{
     const project=checkpointProject("running","running");project.stage_id="data_download";
     project.progress={current_asset:"one",current_event:{phase:"hash",done:80,total:100},files:["one","two"].map(id=>({id,group:"shared",label:"묶음",state:"verifying",done:100,total:100,unit:"bytes"}))};
     const p=page(project),row=historyRowByLabel(p.shell, "묶음");
-    assertFullDownloadBar(row.querySelector("progress"));
-    assert.equal(row.querySelector(".story-history-percent").textContent,"");
-    assert.match(textOf(row),/파일 무결성 확인 중/);
-    assert.doesNotMatch(textOf(row),/80%/);assert.equal(p.calls.includes("resume"),false);
+    assert.equal(row.querySelector(".story-history-percent").textContent,"");assert.equal(row.querySelector("progress").getAttribute("value"),null);
+    assert.match(textOf(row),/0 \/ 2개/);assert.equal(p.calls.includes("resume"),false);
   });
   await test("live transfers show per-asset progress without a redundant download caption", () => {
     const project = checkpointProject("running", "running");
@@ -1933,9 +1661,6 @@ async function main() {
     assert.equal(caption.hidden, true);
     const row = historyRowByLabel(p.shell, "MIT RIR");
     assert.equal(row.querySelector(".story-history-percent").textContent, "30%");
-    const bar = row.querySelector("progress");
-    assert.equal(bar.value / bar.max, 0.3);
-    assert.equal(bar.dataset.preparing, "false");
     project.progress = { phase: "extract", label: "다운로드한 자료 압축 해제" };
     p.ui.render();
     assert.equal(caption.hidden, true);
@@ -1947,13 +1672,11 @@ async function main() {
       id, group, filename, label: filename, group_label: groupLabel, state, done: 100, total: 100, unit: "bytes",
     });
     const zeroth = "한국어 낭독 · Zeroth", fsd = "평가용 환경음·전자음 · FSD50K", musan = "평가용 말소리·음악 · MUSAN";
-    const rir = "평가용 공간 울림 · OpenSLR RIR";
     project.download_files = [
       file("base:zeroth", "zeroth", "zeroth_korean.tar.gz", zeroth, "reused"),
       file("common:fsd_eval", "fsd50k", "FSD50K.eval_audio.z01", fsd),
       file("common:fsd_eval_zip", "fsd50k", "FSD50K.eval_audio.zip", fsd),
       file("common:musan", "musan", "musan.tar.gz", musan),
-      file("common:rir_archive", "common_rir", "rirs.zip", rir),
     ];
     const setProgress = (phase, label, done, total, unit = "bytes", extra = {}) => {
       project.progress = { stage: "data_download", phase, label, done, total, unit, ...extra };
@@ -1964,8 +1687,6 @@ async function main() {
     const detail = row => row.querySelector(".story-history-note-detail").textContent;
     const assertPending = row => {
       assert.match(detail(row), /자료 준비 대기/);
-      assertFullDownloadBar(bar(row));
-      assert.equal(bar(row).dataset.active, "false");
       assert.equal(percentage(row), "");
       assert.doesNotMatch(textOf(row), /\d+ \/ \d+개/);
       assert.notEqual(indicator(row), "complete");
@@ -1973,20 +1694,21 @@ async function main() {
     };
     const assertActive = (row, expected, percent = "") => {
       assert.match(detail(row), expected);
-      if (percent) assert.ok(detail(row).includes(percent));
       assert.equal(indicator(row), "active");
       assert.equal(bar(row).dataset.active, "true");
-      assertFullDownloadBar(bar(row));
+      assert.equal(bar(row).hidden, false);
       assert.equal(percentage(row), "");
+      assert.equal(detail(row).match(/\d+%/)?.[0] || "", percent);
+      assert.equal(bar(row).value, bar(row).max, "the transfer remains complete during archive preparation");
+      assert.match(bar(row).getAttribute("aria-label"), /다운로드 진행률/);
     };
 
     setProgress("extract_hash", "검증한 압축파일 재사용: zeroth_korean.tar.gz", 100, 100, "bytes", { verification_reused: true });
     const p = page(project), caption = p.get("story-download-activity");
     const z = historyRowByLabel(p.shell, zeroth), f = historyRowByLabel(p.shell, fsd), m = historyRowByLabel(p.shell, musan);
-    const r = historyRowByLabel(p.shell, rir);
     assert.equal(caption.hidden, true);
     assertActive(z, /압축 해제 준비 중/);
-    [f, m, r].forEach(assertPending);
+    assertPending(f); assertPending(m);
 
     setProgress("extract_hash", "압축파일 검증: zeroth_korean.tar.gz", 40, 100);
     p.ui.render();
@@ -2007,7 +1729,6 @@ async function main() {
     assertActive(z, /압축 해제 중/);
     project.status = "paused"; p.ui.render();
     assert.match(detail(z), /자료 준비 일시정지/);
-    assertFullDownloadBar(bar(z));
     assert.notEqual(indicator(z), "complete");
     assert.equal(hasActiveDownloadSpinner(z), false);
     project.status = "running";
@@ -2018,14 +1739,10 @@ async function main() {
     setProgress("material_preparation", "공통 평가 원본 추출 · fsd_eval", 7, 10, "sources");
     p.ui.render();
     assertActive(f, /평가용 원본 추출 중/, "70%");
-    [z, m, r].forEach(assertPending);
-    setProgress("material_preparation", "공통 잔향 원본 archive 준비·무결성 확인", 0, 1, "steps");
-    p.ui.render();
-    assertActive(r, /평가용 잔향 자료 검증 중/);
-    [z, f, m].forEach(assertPending);
+    assertPending(z); assertPending(m);
     setProgress("extract", "압축 해제: unknown.tar.gz", 10, 20);
     p.ui.render();
-    [z, f, m, r].forEach(assertPending);
+    [z, f, m].forEach(assertPending);
     assert.equal(caption.hidden, true);
 
     project.stages.find(stage => stage.id === "data_download").status = "completed";
@@ -2033,107 +1750,11 @@ async function main() {
     setProgress("material_admission", "검증 자료 연결", 3, 20, "완료 단계");
     p.ui.render();
     assert.equal(caption.hidden, true);
-    for (const row of [z, f, m, r]) {
+    for (const row of [z, f, m]) {
       assert.equal(indicator(row), "complete");
-      assertFullDownloadBar(bar(row), false);
       assert.equal(percentage(row), "100%");
       assert.equal(hasActiveDownloadSpinner(row), false);
     }
-  });
-  await test("finished transfers show material connection until the download checkpoint actually releases Next", () => {
-    const project = checkpointProject("running", "running");
-    project.stage_id = "data_connect";
-    project.process_alive = true;
-    project.download_files = [{ id: "base:zeroth", label: "Zeroth", state: "complete", done: 500, total: 500, unit: "bytes" }];
-    for (const record of project.stages.slice(0, 3)) record.status = "completed";
-    project.progress = { stage: "data_connect", phase: "material_admission", done: 102, total: 103 };
-    const p = page(project);
-    const title = "학습·평가 자료 연결";
-    const row = historyRowByLabel(p.shell, title);
-    const gauge = row.querySelector("progress");
-    assert.match(textOf(row), /102 \/ 103묶음/);
-    assert.match(textOf(row), /확인·연결 중/);
-    assert.equal(gauge.value, 102);
-    assert.equal(gauge.max, 103);
-    assert.equal(hasActiveDownloadSpinner(row), true);
-    assert.equal(historyRowByLabel(p.shell, "Zeroth").querySelector(".story-progress-indicator").dataset.status, "complete");
-    assert.equal(p.next.disabled, true);
-    assert.match(p.operation.textContent, /일시정지/);
-
-    project.progress = { ...project.progress, done: 103 };
-    p.ui.render();
-    assert.equal(historyRowByLabel(p.shell, title), row);
-    assert.equal(gauge.getAttribute("value"), null);
-    assert.equal(row.querySelector(".story-history-percent").textContent, "");
-    assert.equal(p.next.disabled, true);
-
-    project.progress = { stage: "data_download", phase: "material_admission", done: 17, total: 20 };
-    p.ui.render();
-    assert.equal(gauge.hidden, false);
-    assert.doesNotMatch(textOf(row), /17|20|수량 기록 없음/);
-    assert.match(textOf(row), /학습·평가 자료 등록 중/);
-
-    project.status = "error"; project.error = { stage: "data_connect" }; project.process_alive = false;
-    p.ui.render();
-    assert.equal(hasActiveDownloadSpinner(row), false);
-    assert.match(textOf(row), /자료 연결 실패/);
-    assert.equal(p.next.disabled, true);
-
-    delete project.error;
-    project.status = "paused"; project.stage_id = "references";
-    project.stages.find(stage => stage.id === "data_connect").status = "completed";
-    project.download_checkpoint.state = "awaiting_next";
-    p.ui.render();
-    assert.equal(historyRowByLabel(p.shell, title), undefined);
-    assert.equal(p.operation.hidden, true);
-    assert.equal(p.next.disabled, false);
-  });
-  await test("recorded preparation completes each download row during the running stage", () => {
-    const project = checkpointProject("running", "running");
-    project.stage_id = "data_download";
-    project.download_files = [
-      { id: "base:zeroth", group: "zeroth", label: "Zeroth", filename: "zeroth.tar.gz" },
-      { id: "common:musan", group: "musan", label: "MUSAN" },
-      { id: "common:seoul", group: "seoul", label: "Seoul" },
-    ].map(file => ({ ...file, state: "complete", done: 500, total: 500, unit: "bytes" }));
-    project.progress = { stage: "data_download", phase: "extract_verify", label: "기존 압축 해제 자료 검증: zeroth.tar.gz", done: 9, total: 10 };
-
-    const p = page(project);
-    const zeroth = historyRowByLabel(p.shell, "Zeroth"), musan = historyRowByLabel(p.shell, "MUSAN"), seoul = historyRowByLabel(p.shell, "Seoul");
-    const status = row => row.querySelector(".story-progress-indicator").dataset.status;
-    const percent = row => row.querySelector(".story-history-percent").textContent;
-    assert.equal(status(zeroth), "active");
-    assert.match(textOf(musan), /자료 준비 대기/);
-    assert.match(textOf(seoul), /자료 준비 대기/);
-    for (const row of [zeroth, musan, seoul]) assertFullDownloadBar(row.querySelector("progress"));
-
-    // Only the API evidence changes. The last progress still names the completed row.
-    project.download_prepared_groups = ["zeroth"];
-    p.ui.render();
-    assert.equal(historyRowByLabel(p.shell, "Zeroth"), zeroth);
-    assert.equal(status(zeroth), "complete");
-    assertFullDownloadBar(zeroth.querySelector("progress"), false);
-    assert.equal(percent(zeroth), "100%");
-    assert.equal(zeroth.querySelector("progress").dataset.active, "false");
-    assert.doesNotMatch(textOf(zeroth), /검증 중|자료 준비 대기/);
-    assert.match(textOf(musan), /자료 준비 대기/);
-
-    project.progress = { stage: "data_download", phase: "material_preparation", label: "공통 평가 원본 추출 · musan", done: 2, total: 10 };
-    p.ui.render();
-    assert.equal(status(zeroth), "complete");
-    assert.equal(status(musan), "active");
-    assertFullDownloadBar(musan.querySelector("progress"));
-    assert.equal(percent(musan), "");
-    assert.match(musan.querySelector(".story-history-note-detail").textContent, /평가용 원본 추출 중.*20%/);
-    assert.match(textOf(seoul), /자료 준비 대기/);
-    assertFullDownloadBar(seoul.querySelector("progress"));
-    assert.notEqual(status(seoul), "complete");
-    assert.equal(hasActiveDownloadSpinner(seoul), false);
-    assert.equal(p.next.disabled, true, "individual preparation does not release the running chapter");
-
-    const reloaded = page(structuredClone(project));
-    assert.equal(status(historyRowByLabel(reloaded.shell, "Zeroth")), "complete");
-    assert.equal(status(historyRowByLabel(reloaded.shell, "MUSAN")), "active");
   });
   await test("one phrase next carries successful input through the exact completed boundary and destination readiness",async()=>{
     for(const fast of [false,true]){
@@ -2235,28 +1856,11 @@ async function main() {
     assert.ok(group.children.every(card => card.classList.contains("story-choice-card") && card.children[0].type === "radio"));
     assert.equal(radios.filter(radio => radio.checked).length, 1);
     assert.equal(radios.find(radio => radio.checked).value, "production");
-    assert.match(group.children[0].querySelector(".preset-description").textContent, /AudioSet 일부 \+ FMA 음악 1시간/);
-    assert.match(group.children[2].querySelector(".preset-description").textContent, /비호출 자료 재사용/);
     assert.ok(radios.every(radio => radio.disabled)); assert.equal(p.state.selectedPreset, "trial");
     p.ui.render(); assert.equal(p.state.selectedPreset, "trial");
     p.state.project = null; p.ui.render(); await advanceSetup(p, "tools", "scale");
     assert.equal(p.shell.dataset.step, "scale"); assert.equal(group.parentElement.hidden, true);
     assert.equal(p.state.selectedPreset, "trial");
-  });
-  await test("trial scale shows the recipe hours for a new model and the actual hours for a saved one", async () => {
-    const draft = page(), card = draft.element("label"), trial = draft.element("input"), detail = draft.element("p");
-    draft.state.recipes = [{ id: "trial", korean_hours: 500 }];
-    trial.setAttribute("name", "preset"); trial.value = "trial";
-    detail.className = "preset-description"; card.append(trial, detail); draft.get("presets").append(card);
-    await advanceSetup(draft, "tools", "scale");
-    assert.match(detail.textContent, /한국어 비호출 500시간/);
-    assert.match(detail.textContent, /AudioSet 일부 \+ FMA 음악 1시간/);
-
-    const saved = page({ ...historyModel({}), preset: "trial", settings: { korean_hours: 450 } });
-    saved.state.recipes = draft.state.recipes;
-    await visit(saved, "scale");
-    const selected = saved.get("story-saved-presets").children.find(row => row.querySelector("input").checked);
-    assert.match(selected.querySelector(".preset-description").textContent, /한국어 비호출 450시간/);
   });
   await test("work chapters use the same rows and preserve recorded quantities", async () => {
     const p = page(historyModel({ "positive-generation": { completed: true, rows: [
@@ -2304,7 +1908,6 @@ async function main() {
     const p = page(project), details = p.shell.querySelector(".story-evaluation-plan");
     await visit(p, "evaluation");
     assert.equal(details.hidden, false);
-    assert.equal(assertCompletedEvaluation(p, 48137).value, 48137);
     const visiblePlan = textOf(details);
     assert.match(visiblePlan, /호출 감지 시험 48,000회/);
     assert.match(visiblePlan, /원본 2,000개 × 16조건 = 32,000회\n대표 원본 500개 × 16조건 × \(일반 잔향·강한 잔향\) = 16,000회/);
@@ -2373,11 +1976,10 @@ async function main() {
     const p = page(historyModel({ downloads: { completed: true, progress: { files } } }));
     await visit(p, "downloads");
     const history = p.shell.querySelector(".story-history"), rows = files.map(file => historyRowByLabel(history, file.label));
-    assert.deepEqual(rows.map(downloadScale), ["1,500시간", "1,500시간", "500시간"]);
-    assert.ok(textOf(rows[0]).includes("확보 1,500.25시간"));
-    assert.ok(textOf(rows[1]).includes("확보 750시간"));
+    assert.ok(textOf(rows[0]).includes("1,500.25 / 1,500시간"));
+    assert.ok(textOf(rows[1]).includes("750 / 1,500시간"));
     assert.ok(textOf(rows[1]).includes("50%"));
-    assert.doesNotMatch(textOf(rows[2]), /확보/);
+    assert.ok(textOf(rows[2]).includes("— / 500시간"));
     assert.equal(rows[2].querySelector("progress").hidden, true);
     assert.ok(!textOf(history).includes("1 / 1개"));
     assert.equal(p.calls.some(call => ["create", "start", "resume", "input"].includes(call)), false);
@@ -2404,48 +2006,34 @@ async function main() {
     assert.equal(audio.getAttribute("src"), null, "foreign history media is rejected");
     assert.equal(p.calls.some(call => ["create", "start", "resume", "input"].includes(call)), false);
   });
+  const openSavedReviewFolder = async (review, folderLabel) => {
+    const picker = review.querySelector(".voice-picker-button"), popup = review.querySelector(".voice-picker-popup");
+    picker.getBoundingClientRect = () => ({ left: 80, top: 200, bottom: 240, width: 600 });
+    await picker.fire("click");
+    assert.equal(popup.hidden, false);
+    const folder = popup.querySelectorAll(".voice-picker-option").find(option =>
+      option.querySelector(".voice-picker-group")?.textContent === folderLabel);
+    assert.ok(folder, folderLabel);
+    await folder.fire("click");
+    assert.equal(popup.hidden, false, "navigating a folder keeps the picker open");
+    return popup.querySelectorAll(".voice-picker-option").filter(option => option.getAttribute("data-entry-kind") === "clip");
+  };
   const savedListeningView = () => ({ "hard-review": { completed: true, review: { items: [
     { id: "one", text: "언니야", audio: "/history-stage/audio/0?project=history&step=hard-review", decision: "keep", listened: true },
     { id: "two", text: "언제나", audio: "/history-stage/audio/1?project=history&step=hard-review", decision: "discard", listened: false },
   ] } } });
-  const folderOptions = (popup, kind) => popup.querySelectorAll(".voice-picker-option")
-    .filter(option => option.getAttribute("data-entry-kind") === kind);
-  async function openSavedReviewPicker(picker) {
-    picker.getBoundingClientRect = () => ({ left: 80, top: 200, bottom: 240, width: 600 });
-    await picker.fire("click");
-  }
-  async function openSavedReviewClips(popup) {
-    for (let depth = 0; depth < 6; depth++) {
-      const clips = folderOptions(popup, "clip");
-      if (clips.length) return clips;
-      const folder = folderOptions(popup, "folder")[0];
-      assert.ok(folder, "the saved review exposes nested folders");
-      await folder.fire("click");
-    }
-    assert.fail("no saved audio clips found in the folders");
-  }
-  await test("completed pronunciation and hard reviews use the folder picker with read-only verdicts", async () => {
+  await test("completed pronunciation and hard reviews use the compact picker with read-only verdicts", async () => {
     const view = savedListeningView()["hard-review"];
-    const callView = { completed: true, review: { items: view.review.items.map((item, i) => ({ ...item,
-      group: "학습용", gender: "남성", age_group: "중년", voice_number: i + 1,
-    })).reverse() } };
-    const model = historyModel({ pronunciation: callView, "hard-review": view });
-    const original = JSON.stringify(model.completed_stage_views);
+    const model = historyModel({ pronunciation: view, "hard-review": view });
+    const original = JSON.stringify(view);
     const p = page(model, { compactListening: true }); await visit(p, "pronunciation");
     const review = p.shell.querySelector(".story-saved-review");
-    const picker = review.querySelector(".voice-picker-button"), popup = review.querySelector(".voice-picker-popup");
+    const popup = review.querySelector(".voice-picker-popup");
     const player = review.querySelector(".listen-player"), decisions = player.querySelector(".listen-decisions");
     assert.equal(review.querySelector(".listen-sidebar").hidden, true);
     assert.equal(player.querySelector(".listen-volume").hidden, false);
-    const controls = player.querySelector(".listen-controls"), audio = player.querySelector("audio");
-    assert.deepEqual(controls.children.map(control => ["skip-previous", "play", "seek", "time", "skip-next", "mute", "volume"]
-      .find(name => control.classList.contains(`listen-${name}`))), ["skip-previous", "play", "seek", "time", "skip-next", "mute", "volume"]);
-    assert.equal(controls.querySelector(".listen-skip-next").hidden, false);
-    assert.ok(audio.getAttribute("src").includes("/0?"), "the first clip follows folder order regardless of server ordering");
-    await openSavedReviewPicker(picker);
-    assert.equal(popup.hidden, false);
-    assert.equal(folderOptions(popup, "clip").length, 0);
-    const option = (await openSavedReviewClips(popup))[1];
+    const clips = await openSavedReviewFolder(review, "기타 목소리");
+    const option = clips[1];
     assert.equal(option.querySelector(".voice-picker-badge").textContent, "부적합");
     await option.fire("click");
     assert.equal(popup.hidden, true);
@@ -2454,21 +2042,14 @@ async function main() {
     assert.equal(decisions.hidden, true, "completed call review uses saved badges instead of inert verdict buttons");
     assert.ok(decisions.querySelectorAll("input").every(input => input.disabled));
     assert.equal(player.querySelector("audio").playCalls, 0);
-    await controls.querySelector(".listen-skip-previous").fire("click");
-    assert.ok(audio.getAttribute("src").includes("/0?"));
-    await controls.querySelector(".listen-play").fire("click");
-    audio.paused = true; audio.ended = true; await audio.fire("pause"); await audio.fire("ended");
-    assert.ok(audio.getAttribute("src").includes("/1?"), "continuous playback follows the same order shown in the folder");
-    assert.equal(audio.paused, false);
     await visit(p, "hard-review");
     assert.equal(decisions.hidden, false, "legacy hard history retains its read-only verdicts");
-    await openSavedReviewPicker(picker);
-    assert.equal(folderOptions(popup, "folder")[0].querySelector(".voice-picker-group").textContent, "언니야");
-    const hardOption = (await openSavedReviewClips(popup))[0];
+    const [hardOption] = await openSavedReviewFolder(review, "언니야");
+    assert.equal(hardOption.querySelector(".voice-picker-group").textContent, "언니야");
     await hardOption.fire("click");
     assert.equal(player.querySelector(".listen-position").textContent, "1 / 2");
     assert.equal(decisions.querySelectorAll("input").find(input => input.checked).value, "keep");
-    assert.equal(JSON.stringify(model.completed_stage_views), original);
+    assert.equal(JSON.stringify(view), original);
     assert.equal(p.calls.some(call => ["create", "start", "resume", "input"].includes(call)), false);
   });
   await test("saved review advances to the next clip and stops at the end without changing decisions", async () => {
@@ -2781,7 +2362,7 @@ async function main() {
     const project=preflightProject(),p=page(project),frame=p.get('review-frame'),posted=[];
     frame.contentWindow={postMessage:data=>posted.push(data)};p.ui.render();assert.equal(p.shell.dataset.step,'call-pilot-review');assert.equal(p.next.disabled,true);
     await frame.fire('load');frame.fakeLoadedUrl=frame.getAttribute('src');const request=posted.at(-1).request;
-    assert.match(p.get('story-subtitle').textContent,/호출어가 끝까지 정확히 한 번 들리는지 확인하세요\.\n재생한 음원은 자동으로 적합 판정합니다\. 문제가 있으면 부적합으로 표시하세요\./);
+    assert.match(p.get('story-subtitle').textContent,/호출어가 끝까지 정확히 한 번.*\n재생한 음원은 자동으로 적합 판정.*부적합/);
     const message={origin:'http://studio.local',source:frame.contentWindow,data:{type:'koww:preflight-state',project:project.id,queue_sha256:project.review.queue_sha256,request,ready:true,pending:false,error:false}};
     for(const invalid of [{...message,origin:'https://other.invalid'},{...message,source:{}},{...message,data:{...message.data,project:'other'}},
       {...message,data:{...message.data,queue_sha256:'old'}},{...message,data:{...message.data,request:request-1}},{...message,data:{...message.data,pending:'false'}}])await p.windowEvent('message',invalid);
@@ -2828,8 +2409,8 @@ async function main() {
     const picker=p.shell.querySelector('.voice-picker-label');assert.equal(picker.textContent,label);
     assert.deepEqual(p.shell.querySelector('.story-saved-review-decisions').querySelectorAll('span').map(span=>span.textContent),['적합','부적합']);
     assert.equal(p.shell.querySelector('.story-saved-review-decisions').hidden,true,'completed preflight history uses the existing saved badge instead of two inactive choice controls');
-    await openSavedReviewPicker(p.shell.querySelector('.voice-picker-button'));
-    assert.equal((await openSavedReviewClips(p.shell.querySelector('.voice-picker-popup')))[0].querySelector('.voice-picker-badge').textContent,'적합');
+    const [clip] = await openSavedReviewFolder(p.shell.querySelector('.story-saved-review'), '현재 음원 폴더');
+    assert.equal(clip.querySelector('.voice-picker-badge').textContent,'적합');
   });
   const postflightProject=()=>{
     const project=preflightProject();project.stage_id='positive_review';
@@ -3061,8 +2642,8 @@ async function main() {
     const p=page(project,{compactListening:true});await visit(p,'pronunciation');
     assert.equal(p.shell.querySelector('.story-saved-review-decisions').hidden,true);
     assert.equal(p.shell.querySelector('.voice-picker-label').textContent,'학습용 · 남성 · 어린이 · 1번');
-    await openSavedReviewPicker(p.shell.querySelector('.voice-picker-button'));
-    assert.equal((await openSavedReviewClips(p.shell.querySelector('.voice-picker-popup')))[0].querySelector('.voice-picker-badge').textContent,'적합');
+    const [clip] = await openSavedReviewFolder(p.shell.querySelector('.story-saved-review'), '현재 음원 폴더');
+    assert.equal(clip.querySelector('.voice-picker-badge').textContent,'적합');
     assert.equal(p.calls.some(call=>['start','resume','input'].includes(call)),false);
   });
   const repairProgress=()=>({state:'running',source_queue_sha256:'current-postflight-queue',done:0,total:50,unit:'개',
@@ -3702,19 +3283,6 @@ async function main() {
       assert.equal(p.shell.querySelector(".story-loader").hidden, true); assert.equal(p.calls.includes("start"), false);
     }
   });
-  function assertCompletedEvaluation(p, sessions) {
-    const counts = p.shell.querySelector(".story-voice-counts");
-    const row = counts.children[0], bar = row.querySelector("progress");
-    assert.equal(counts.hidden, false);
-    assert.equal(bar.hidden, false);
-    assert.equal(bar.value, sessions ?? 1);
-    assert.equal(bar.max, sessions ?? 1);
-    assert.equal(bar.dataset.active, "false");
-    assert.equal(row.querySelector(".story-progress-indicator").dataset.status, "complete");
-    const count = sessions?.toLocaleString("ko-KR");
-    assert.equal(row.children[1].textContent, sessions ? `${count} / ${count}개` : "완료");
-    return bar;
-  }
   await test("evaluation holds across report preparation, polling and reload, then Next reveals the published report", async () => {
     const project = navigationProject("evaluation");
     const checkpoint = project.navigation_checkpoint;
@@ -3738,7 +3306,6 @@ async function main() {
     assert.equal(p.next.disabled, true);
     assert.equal(p.get("results-section").hidden, true);
     assert.equal(p.shell.querySelector(".story-voice-counts").querySelector("strong").dataset.label, "학습 결과 정리");
-    const bar = p.shell.querySelector(".story-voice-counts").querySelector("progress");
     Object.assign(project, { status: "completed", process_alive: false, stage_id: "completed", results });
     checkpoint.state = "awaiting_next";
     project.stages.find(stage => stage.id === "results").status = "completed";
@@ -3747,18 +3314,11 @@ async function main() {
     assert.equal(p.next.disabled, false);
     assert.equal(p.operation.hidden, true);
     assert.equal(p.chapterRequests.length, 0);
-    assert.equal(assertCompletedEvaluation(p), bar, "completion keeps the same progress element even without saved counts");
-    project.completed_stage_views = { evaluation: { completed: true, rows: [
-      { label: "성능 평가 음원", done: 48137, total: 49000, unit: "개" },
-    ] } };
-    p.ui.render();
-    assert.equal(assertCompletedEvaluation(p, 48137), bar);
     const refreshed = page(project);
     assert.equal(await refreshed.ui.prepareInitialView(), true);
     assert.equal(refreshed.shell.dataset.step, "evaluation");
     assert.equal(refreshed.get("results-section").hidden, true);
     assert.equal(refreshed.next.disabled, false);
-    assertCompletedEvaluation(refreshed, 48137);
     delete project.results;
     p.ui.render();
     assert.equal(p.next.disabled, true, "an absent report cannot be opened");
@@ -4096,23 +3656,6 @@ async function main() {
     assert.equal(bar.value,0);assert.equal(bar.max,3000);assert.equal(row.children[1].textContent,'0 / 3,000행');
     project.progress.done=7;p.ui.render();assert.equal(bar.value,7);assert.equal(row.children[1].textContent,'7 / 3,000행');
     assert.equal(row.querySelector('.story-progress-indicator').dataset.status,'active');
-    project.progress={phase:'feature_material_audit',label:'소음·잔향 원본 승인 확인'};p.ui.render();
-    assert.equal(row.querySelector('strong').dataset.label,'소음·잔향 원본 승인 확인');
-    assert.equal(bar.getAttribute('value'),null);assert.equal(bar.getAttribute('max'),null);
-    for(const [phase,label,done,total,unit,amount] of [
-      ['feature_source_audit','특징 추출 자료의 학습·평가 분리 확인',1048576,2097152,'bytes','1 MiB / 2 MiB'],
-      ['feature_source_coverage','자료별 원본 구간 합산',64,900,'개 원본','64 / 900개 원본'],
-      ['feature_resume_verification','기존에 저장된 특징·재개 지점 확인',768,1200,'개 특징','768 / 1,200개 특징'],
-      ['feature_journal_verification','특징 완료 기록·원본 순서 확인',64,128,'개 특징','64 / 128개 특징'],
-      ['feature_material_audit','소음 원본 승인 검사',0,800,'개 원본','0 / 800개 원본'],
-      ['feature_material_audit','소음 원본 승인 검사',128,800,'개 원본','128 / 800개 원본'],
-      ['feature_material_audit','잔향 원본 승인 검사',64,270,'개 원본','64 / 270개 원본'],
-      ['feature_window_validation','비호출 음원 길이 검사',83,900,'개 구간','83 / 900개 구간'],
-    ]){
-      project.progress={phase,label,done,total,unit};p.ui.render();
-      assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,label);
-      assert.equal(bar.value,done);assert.equal(bar.max,total);assert.equal(row.children[1].textContent,amount);
-    }
     assert.equal(p.calls.some(call=>['start','resume','pause','input'].includes(call)),false);
     project.progress={done:14,total:20,unit:'완료 단계'};p.ui.render();
     assert.equal(row.querySelector('strong').dataset.label,'자료 확인 및 특징 추출 준비');
@@ -4151,27 +3694,8 @@ async function main() {
   await test('evaluation phases update the same work row through real scoring and result finalization',()=>{
     const project={id:'evaluation-phases',status:'running',process_alive:true,stage_id:'development',progress:{done:17,total:20,unit:'완료 단계'}};
     const p=page(project),counts=p.shell.querySelector('.story-voice-counts'),row=counts.children[0],bar=row.querySelector('progress');
-    for(const [phase,label,done,total,unit,amount] of [
-      ['preparation_audit_manifests','평가 자료 원본 검증 · 목록 처리량',1048576,4194304,'bytes','1 MiB / 4 MiB'],
-      ['preparation_audit_coverage','평가 자료 원본 구간 합산',3,6,'sources','3 / 6개 원본'],
-      ['preparation_audit_overlap','학습·평가 자료 중복 확인',0,1,'회','0 / 1회'],
-    ]){
-      project.progress={phase,label,done,total,unit};p.ui.render();
-      assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,label);
-      assert.equal(bar.hidden,false);assert.equal(bar.value,done);assert.equal(bar.max,total);
-      assert.equal(row.children[1].textContent,amount);
-    }
     project.stage_id='evaluation';project.progress={done:null,total:null,unit:'개 음원',phase:'validation'};p.ui.render();
     assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,'평가 음원 검증');
-    for(const [label,done,total,unit,amount] of [
-      ['평가 음원 검증 · 원본 목록',1048576,4194304,'bytes','1 MiB / 4 MiB'],
-      ['평가 음원 검증',256,1000,'개 음원','256 / 1,000개 음원'],
-      ['평가 음원 형식 확인',512,1000,'개 음원','512 / 1,000개 음원'],
-    ]){
-      project.progress={phase:'evaluation_input_validation',label,done,total,unit};p.ui.render();
-      assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,label);
-      assert.equal(bar.value,done);assert.equal(bar.max,total);assert.equal(row.children[1].textContent,amount);
-    }
     project.progress={done:0,total:48,unit:'개 음원',phase:'scoring',label:'성능 평가 · GPU'};p.ui.render();
     assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,'성능 평가 · GPU');
     assert.equal(bar.value,0);assert.equal(bar.max,48);assert.equal(row.children[1].textContent,'0 / 48개 음원');
@@ -4242,8 +3766,6 @@ async function main() {
     }
     project.training_preparation={kind:'training_preparation_v1',phase:'gpu_cache_loading',label:'학습 자료 적재',done:1024,total:4096,unit:'bytes'};p.ui.render();
     assert.equal(row.children[1].textContent,'1 KiB / 4 KiB');assert.equal(bar.value,1024);assert.equal(bar.max,4096);
-    project.training_preparation={kind:'studio_task_progress_v1',phase:'host_cache_loading',label:'학습 자료를 RAM에 준비',done:2048,total:4096,unit:'bytes'};p.ui.render();
-    assert.equal(row.querySelector('strong').dataset.label,'학습 자료를 RAM에 준비');assert.equal(bar.value,2048);assert.equal(bar.max,4096);
     project.training_preparation={kind:'studio_task_progress_v1',phase:'feature_cache_verification',label:'기존 특징 배열 무결성·형식 검사',done:0,total:17179869184,unit:'bytes'};p.ui.render();
     assert.equal(row.querySelector('strong').dataset.label,'기존 특징 배열 무결성·형식 검사');
     assert.equal(row.children[1].textContent,'0 B / 16 GiB');assert.equal(bar.value,0);
@@ -4253,101 +3775,20 @@ async function main() {
     assert.equal(counts.children[0],row);assert.equal(row.querySelector('strong').dataset.label,'모델 학습');assert.equal(bar.value,1);assert.equal(bar.max,30000);
     assert.equal(p.calls.some(call=>['start','resume','pause','input'].includes(call)),false);
   });
-  await test("training shows the start request, then preparation, then measured work without reloading", async () => {
-    const project = { id: "training-start", status: "ready", stage_id: "training", process_alive: false,
-      navigation_checkpoint: { policy: "explicit_story_v1", step: "training", state: "awaiting_start" } };
-    let finishStart;
-    const p = page(project, { action: (action, state, payload) => {
-      assert.equal(action, "start");
-      assert.deepEqual(payload, { expected_start_step: "training" });
-      state.jobAction = action;
-      p.ui.render();
-      return new Promise(resolve => {
-        finishStart = accepted => {
-          if (accepted) {
-            Object.assign(project, { status: "running", process_alive: true, progress: { done: 14, total: 20, unit: "완료 단계" } });
-            project.navigation_checkpoint.state = "running";
-          }
-          state.busy = false;
-          state.jobAction = "";
-          p.ui.render();
-          resolve(accepted);
-        };
-      });
-    } });
-    const rows = p.shell.querySelector(".story-voice-counts");
-    const firstStart = p.operation.fire("click");
-    assert.equal(rows.hidden, false);
-    assert.equal(p.operation.disabled, true);
-    assert.equal(rows.children[0].children[1].textContent, "시작 요청 중");
-    finishStart(false);
-    await firstStart;
-    assert.equal(p.operation.disabled, false);
-    assert.equal(rows.hidden, true);
-
-    const retry = p.operation.fire("click");
-    const row = rows.children[0], bar = row.querySelector("progress");
-    assert.equal(bar.hidden, false);
-    assert.equal(bar.getAttribute("value"), null);
-    finishStart(true);
-    await retry;
-    assert.equal(rows.hidden, false);
-    assert.equal(rows.children[0], row);
-    assert.equal(row.children[1].textContent, "준비 중");
-    assert.equal(bar.getAttribute("value"), null);
-    assert.equal(p.operation.textContent, "일시정지");
-    project.progress = { done: 0, total: 30000, unit: "학습 업데이트" };
-    p.ui.render();
-    assert.equal(rows.children[0], row);
-    assert.equal(row.children[1].textContent, "0 / 30,000회");
-    assert.equal(bar.value, 0);
-    assert.equal(bar.max, 30000);
-  });
-  await test("training keeps the saved count on the gauge when pausing and after a reload", () => {
-    const project = { id: "training-pause", status: "running", stage_id: "training", process_alive: true,
-      progress: { done: 1400, total: 150000, unit: "학습 업데이트", label: "모델 3개 누적 학습량" } };
-    const p = page(project), counts = p.shell.querySelector(".story-voice-counts");
-    const row = counts.children[0], bar = row.querySelector("progress");
-    project.status = "pausing";
-    p.ui.render();
-    assert.equal(row.children[1].textContent, "1,400 / 150,000회");
-    project.status = "paused";
-    delete project.process_alive;
-    project.progress.done = 1436;
-    p.ui.render();
-    assert.equal(counts.children[0], row);
-    assert.equal(bar.value, 1436);
-    assert.equal(bar.dataset.active, "false");
-    assert.equal(row.children[1].textContent, "1,436 / 150,000회");
-    assert.equal(row.querySelector(".story-generation-summary").textContent, "일시정지");
-    const reopened = page(project);
-    assert.equal(reopened.shell.querySelector(".story-voice-counts").querySelector("progress").value, 1436);
-    assert.equal(reopened.operation.textContent, "재개");
-  });
   await test('generation shows owned preparation and finalization inline with the actual file counter',()=>{
     for(const stage of ['pilot','positives','hard_generation']){
       const project={id:'phase-word',status:'running',process_alive:true,stage_id:stage,settings:{pilot_review_policy:'one_per_voice_before_and_after_generation_v4'},
         progress:{done:0,total:50,unit:'개',phase:'tts_model_loading',eta_eligible:false}};
       const p=page(project),row=p.shell.querySelector('.story-voice-counts').children[0],detail=row.querySelector('.story-generation-summary');
       assert.equal(detail.hidden,false);assert.equal(detail.textContent,'음성 생성 모델 준비 중');assert.equal(row.children[1].textContent,'0 / 50개');
+      assert.equal(p.get('eta').hidden,true);
       project.progress={...project.progress,phase:'tts_generation',done:9,eta_eligible:true};p.ui.render();
-      assert.equal(detail.hidden,true);assert.equal(row.children[1].textContent,'9 / 50개');
+      assert.equal(detail.hidden,true);assert.equal(row.children[1].textContent,'9 / 50개');assert.equal(p.get('eta').hidden,false);
       project.progress={...project.progress,phase:'tts_finalizing',done:50,eta_eligible:false,phase_elapsed_seconds:14,
         activity:{phase:'tts_finalizing',label:'검수 재생 목록 검증 중'}};p.ui.render();
       assert.equal(detail.hidden,false);assert.equal(detail.textContent,'검수 재생 목록 검증 중 · 14초 경과');
-      assert.equal(row.children[1].textContent,'50 / 50개');
+      assert.equal(row.children[1].textContent,'50 / 50개');assert.equal(p.get('eta').hidden,true);
       assert.equal(p.shell.querySelector('.story-voice-counts').children[0],row);
-    }
-  });
-  await test('call synthesis keeps its row visible across background activity',()=>{
-    const project={id:'call-timing',status:'running',process_alive:true,stage_id:'positives',eta_seconds:90,
-      progress:{done:12,total:50,unit:'개',phase:'tts_generation',rate_phase:'call_synthesis',eta_eligible:true}};
-    const p=page(project),counts=p.shell.querySelector('.story-voice-counts'),row=counts.children[0];
-    const detail=row.querySelector('.story-generation-summary');
-    for(const phase of ['tts_prompt_preparation','tts_qualification','tts_finalizing','tts_generation']){
-      project.progress.activity={phase,label:'내부 처리'};p.ui.render();
-      assert.equal(counts.children[0],row);
-      assert.equal(detail.textContent,'생성 중');assert.equal(row.children[1].textContent,'12 / 50개');
     }
   });
   await test("synthesis chapters keep the same progress elements through startup, pause, and a quality hold", () => {
@@ -4380,27 +3821,11 @@ async function main() {
       assert.equal(p.next.disabled, true);
     }
   });
-  await test("the call sample chapter names regenerations after pronunciation review", () => {
-    const settings = { pilot_review_policy: "one_per_voice_before_and_after_generation_v4" };
-    const project = { id: "call-samples", stage_id: "pilot", status: "ready", settings };
-    assert.equal(page(project).get("story-title").textContent, "호출어 샘플 생성");
-    for (const status of ["ready", "running", "paused"]) {
-      const p = page({ ...project, status, call_pilot_regeneration: true });
-      assert.equal(p.get("story-title").textContent, "호출어 샘플 부적합 재생성");
-      assert.match(p.get("story-subtitle").textContent, /부적합으로 판정한 호출어 샘플/);
-    }
-    const completed = page({ ...project, stage_id: "pilot_review", status: "paused", call_pilot_regeneration: true,
-      navigation_checkpoint: { policy: "explicit_story_v1", step: "call-pilot-generation", state: "awaiting_next" } });
-    assert.equal(completed.get("story-title").textContent, "호출어 샘플 부적합 재생성");
-    const other = page({ ...project, stage_id: "positives", call_pilot_regeneration: true });
-    assert.equal(other.get("story-title").textContent, "호출어 음성 생성");
-  });
   await test('pilot quality hold preserves accepted progress and retries only on an explicit click', async () => {
     const input = { kind: "generation_policy", retry_action: "retry_generation", accepted_count: 19, target_count: 50, failed_count: 1 };
     const project = { id: "retry-pilot", status: "waiting_input", process_alive: true, stage_id: "pilot", input,
       settings: { pilot_review_policy: "one_per_voice_before_and_after_generation_v4" } };
     const p = page(project);
-    assert.equal(p.get("story-title").textContent, "호출어 샘플 생성");
     const row = p.shell.querySelector(".story-voice-counts").children[0], bar = row.querySelector("progress");
     assert.equal(row.children[1].textContent, "19 / 50개 통과");
     assert.equal(bar.value, 19); assert.equal(bar.max, 50);

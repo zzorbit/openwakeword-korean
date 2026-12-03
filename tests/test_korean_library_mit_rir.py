@@ -7,8 +7,9 @@ import wave
 
 import pytest
 
-from korean_openwakeword import studio_data as module
+from korean_openwakeword import material_downloads, studio_data as module
 from korean_openwakeword.common import digest, read_json, write_json
+from korean_openwakeword.downloads import verify_checksum
 
 
 PINNED_REVISION = "b824a1ef2821f112fda0b9cb26e4278c62b425bb"
@@ -47,7 +48,7 @@ class Response:
 def mock_downloads(monkeypatch, rows, directory):
     expected = {RESOLVE_ROOT + row["path"]: row for row in rows}
     calls = []
-    def checked(url, target, checksum, size, *, progress=None):
+    def checked(url, target, checksum, size, *, progress=None, verification_cache=None):
         assert url in expected
         row = expected[url]
         assert Path(target) == directory / row["path"]
@@ -59,13 +60,17 @@ def mock_downloads(monkeypatch, rows, directory):
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists():
             target.write_bytes(body)
-        assert digest(target) == checksum
-        if progress:
-            progress({"phase": "hash", "done": size, "total": size, "unit": "bytes"})
+        verify_checksum(target, "sha256", checksum, progress=progress, verification_cache=verification_cache)
         calls.append((url, str(target), checksum, size))
         return {"path": str(target), "sha256": checksum, "bytes": size}
-    monkeypatch.setattr(module, "download_checked", checked)
+    monkeypatch.setattr(material_downloads, "download_checked", checked)
     return calls
+
+
+def prepare_mit(workspace, progress=None):
+    with material_downloads.MaterialDownloads(workspace, progress) as downloads:
+        downloads.prepare([], {}, {})
+        return downloads.mit_directory
 
 
 def test_all_recipe_sizes_use_the_same_actual_mit_count_without_network(tmp_path, monkeypatch):
@@ -88,27 +93,29 @@ def test_exact_270_wavs_pass_pinned_checks_and_resume_metadata_without_network(t
         fetches.append(url)
         return Response(provider_rows)
     monkeypatch.setattr(module.requests, "get", get)
-    calls = mock_downloads(monkeypatch, rows, tmp_path / "mit_rir")
+    directory = tmp_path / "shared/mit_rir"
+    calls = mock_downloads(monkeypatch, rows, directory)
     batches = []
-    real_download_many = module.download_many
+    real_download_many = material_downloads.download_many
     def download_batch(items, worker, **kwargs):
         batches.append(list(items))
         return real_download_many(items, worker, **kwargs)
-    monkeypatch.setattr(module, "download_many", download_batch)
+    monkeypatch.setattr(material_downloads, "download_many", download_batch)
     progress = []
-    result = module._fetch_mit(tmp_path, progress=progress.append)
-    assert result == tmp_path / "mit_rir/16khz"
+    result = prepare_mit(tmp_path, progress=progress.append)
+    assert result == directory / "16khz"
     assert len(calls) == 270 and fetches == [API_URL]
     assert len(list(result.glob("*.wav"))) == 270
-    assert progress[-1]["done"] == progress[-1]["total"] == 270
-    assert [item["id"] for item in batches[0]] == [row["path"] for row in rows]
+    assert progress[-1]["verified_count"] == progress[-1]["asset_count"] == 270
+    assert progress[-1]["done"] == progress[-1]["total"] == sum(row["size"] for row in rows)
+    assert [item["id"] for item in batches[0]] == ["mit:" + row["path"] for row in rows]
     assert any((event.get("current_event") or {}).get("phase") == "hash" for event in progress)
-    manifest = tmp_path / "mit_rir/provider_tree.json"
+    manifest = directory / "provider_tree.json"
     before = manifest.read_bytes()
     assert read_json(manifest)["entries"] == provider_rows
     file_hashes = {path.name: digest(path) for path in result.glob("*.wav")}
     monkeypatch.setattr(module.requests, "get", lambda *a, **k: pytest.fail("Use pinned metadata cache"))
-    assert module._fetch_mit(tmp_path) == result
+    assert prepare_mit(tmp_path) == result
     assert sorted(calls[:270]) == sorted(calls[270:])  # Existing WAVs still reach checksum verification.
     assert batches[0] == batches[1]
     assert manifest.read_bytes() == before
@@ -125,49 +132,49 @@ def test_incomplete_extra_or_duplicate_wavs_fail_before_audio_download(tmp_path,
     else:
         rows[-1] = rows[0].copy()
     monkeypatch.setattr(module.requests, "get", lambda *a, **k: Response(rows))
-    monkeypatch.setattr(module, "download_checked", lambda *a, **k: pytest.fail("Invalid inventory downloads no audio"))
+    monkeypatch.setattr(material_downloads, "download_checked", lambda *a, **k: pytest.fail("Invalid inventory downloads no audio"))
     with pytest.raises(ValueError, match="exactly 270 WAVs"):
-        module._fetch_mit(tmp_path)
-    assert not list((tmp_path / "mit_rir").rglob("*.wav"))
+        prepare_mit(tmp_path)
+    assert not list((tmp_path / "shared/mit_rir").rglob("*.wav"))
 
 
 def test_changed_cached_revision_fails_without_overwriting_metadata_or_network(tmp_path, monkeypatch):
-    manifest = tmp_path / "mit_rir/provider_tree.json"
+    manifest = tmp_path / "shared/mit_rir/provider_tree.json"
     write_json(manifest, {"source_url": API_URL.replace(PINNED_REVISION, "old-revision"),
                           "entries": inventory(), "retrieved_at": "fixture"})
     before = manifest.read_bytes()
     monkeypatch.setattr(module.requests, "get", lambda *a, **k: pytest.fail("Do not replace changed cache"))
-    monkeypatch.setattr(module, "download_checked", lambda *a, **k: pytest.fail("No audio after revision mismatch"))
+    monkeypatch.setattr(material_downloads, "download_checked", lambda *a, **k: pytest.fail("No audio after revision mismatch"))
     with pytest.raises(ValueError, match="MIT cached provider revision changed"):
-        module._fetch_mit(tmp_path)
+        prepare_mit(tmp_path)
     assert manifest.read_bytes() == before
 
 
 def test_mit_batch_checks_all_missing_bytes_before_audio_and_counts_partial_resume(tmp_path, monkeypatch):
     rows = inventory()
     monkeypatch.setattr(module.requests, "get", lambda *args, **kwargs: Response(rows))
-    monkeypatch.setattr(module, "download_many", lambda *args, **kwargs: pytest.fail("Space preflight must finish first"))
+    monkeypatch.setattr(material_downloads, "download_many", lambda *args, **kwargs: pytest.fail("Space preflight must finish first"))
     expected = sum(row["size"] for row in rows)
     usage_type = type(module.shutil.disk_usage(tmp_path))
     monkeypatch.setattr(module.shutil, "disk_usage", lambda path: usage_type(expected * 2, expected, expected - 1))
     with pytest.raises(ValueError, match="space for the pinned MIT"):
-        module._fetch_mit(tmp_path)
-    target = tmp_path / "mit_rir" / rows[0]["path"]
+        prepare_mit(tmp_path)
+    shared = tmp_path / "shared"
+    target = shared / "mit_rir" / rows[0]["path"]
     target.parent.mkdir(parents=True)
     target.with_name(target.name + ".part").write_bytes(b"x")
-    batches = []
-    monkeypatch.setattr(module, "download_many", lambda items, worker, **kwargs: batches.append(list(items)))
-    assert module._fetch_mit(tmp_path) == tmp_path / "mit_rir/16khz"
-    assert len(batches) == 1 and len(batches[0]) == 270
+    directory, requests = module._mit_download_plan(shared)
+    assert directory == shared / "mit_rir/16khz"
+    assert [request["id"] for request in requests] == [row["path"] for row in rows]
 
 
 def test_paginated_inventory_fails_before_cache_commit_or_audio(tmp_path, monkeypatch):
     monkeypatch.setattr(module.requests, "get", lambda *a, **k: Response(
         inventory(), {"next": {"url": "https://example.org/unexpected-next"}}))
-    monkeypatch.setattr(module, "download_checked", lambda *a, **k: pytest.fail("Incomplete page downloads no audio"))
+    monkeypatch.setattr(material_downloads, "download_checked", lambda *a, **k: pytest.fail("Incomplete page downloads no audio"))
     with pytest.raises(ValueError, match="unexpectedly paginated"):
-        module._fetch_mit(tmp_path)
-    assert not (tmp_path / "mit_rir/provider_tree.json").exists()
+        prepare_mit(tmp_path)
+    assert not (tmp_path / "shared/mit_rir/provider_tree.json").exists()
 
 
 @pytest.mark.parametrize("change", ["missing_sha", "invalid_sha", "oversized", "zero", "negative", "bool", "invalid_last_sha"])
@@ -184,6 +191,6 @@ def test_real_file_hash_and_size_guards_remain_enabled(tmp_path, monkeypatch, ch
     else:
         rows[0]["size"] = 8 * 1024**2 + 1
     monkeypatch.setattr(module.requests, "get", lambda *a, **k: Response(rows))
-    monkeypatch.setattr(module, "download_checked", lambda *a, **k: pytest.fail("Invalid first WAV downloads no audio"))
+    monkeypatch.setattr(material_downloads, "download_checked", lambda *a, **k: pytest.fail("Invalid first WAV downloads no audio"))
     with pytest.raises(ValueError, match="bounded LFS SHA256"):
-        module._fetch_mit(tmp_path)
+        prepare_mit(tmp_path)

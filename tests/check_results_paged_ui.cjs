@@ -4,8 +4,7 @@ const fs = require("node:fs"), path = require("node:path"), vm = require("node:v
 const script = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources/results_paged.js"), "utf8");
 const staticScript = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources/results.js"), "utf8");
 const presentation = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources/results_ui.js"), "utf8");
-const pagedHtml = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources/results_paged.html"), "utf8");
-const staticHtml = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources/results.html"), "utf8");
+const html = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources/results.html"), "utf8");
 const flush = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
 const tests = [];
 async function test(name, run) { await run(); tests.push(name); }
@@ -27,7 +26,6 @@ function browser(tuples, {deferPages = false, pageFailure = false, indexFailure 
     removeAttribute(name) { this[name] = ""; }
     setAttribute(name, value) { this.attributes[name] = value; }
   }
-  const html = staticViewer ? staticHtml : pagedHtml;
   for (const match of html.matchAll(/id="([^"]+)"/g)) elements.set(match[1], new Element());
   for (const id of ["storySummary", "conditions", "responses"]) elements.get(id).tBodies = [new Element("tbody")];
   const row = (tuple, sourceIndex) => ({sample_id: tuple[0], path: `audio/${sourceIndex}.wav`, sha256: `sha${sourceIndex}`, kind: tuple[1], category: tuple[2], snr_db: tuple[3], reverb_condition: tuple[4], original_id: tuple[5], original_order: tuple[6], duration_s: tuple[7], calls: tuple[1] === "positive" ? [{start_s: 2, end_s: 3}] : [], noise_eval_label: "시험 배경", results: {mean: {success: true, false_activations: 0, max_score: 0.999, clean_score_drop: 0.01, latency_s: 0.08}}});

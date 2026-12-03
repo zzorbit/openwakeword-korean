@@ -2,82 +2,68 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources/results_ui.js"), "utf8");
+const html = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources/results.html"), "utf8");
 const cases = [];
 function test(name, run) { run(); cases.push(name); }
-test("both frozen result layouts support the shared picker and playback controls", () => {
-  for (const name of ["results.html", "results_paged.html"]) {
-    const html = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources", name), "utf8");
-    assert.match(html, /results\.css[\s\S]*audio_listening\.css/);
-    for (const className of ["listen-player", "listen-heading", "listen-title", "listen-position", "listen-audio", "listen-controls"]) assert.ok(html.includes(className), name + " " + className);
-    assert.match(html, /id="start"[^>]*hidden/); assert.match(html, /id="pause"[^>]*hidden/);
-    const controls = html.match(/<div class="playback-controls listen-controls">([\s\S]*?)<\/div>/)[1];
-    assert.deepEqual([...controls.matchAll(/id="([^"]+)"/g)].map(match => match[1]), ["prev", "resume", "next", "result-volume"]);
-    assert.match(html, /id="result-clip-picker-button"[^>]*aria-controls="result-clip-picker-list"/);
-    assert.match(html, /id="result-clip-picker-popup"/);
-    assert.match(html, /class="listening-grid results-listening-main"/);
-    assert.match(html, /src="listening_player\.js"[\s\S]*src="results(?:_paged)?\.js"/);
-    assert.doesNotMatch(html, /data-value="(?:keep|discard|review)"/);
-  }
+test("the shared result layout supports the shared picker and playback controls", () => {
+  assert.match(html, /results\.css[\s\S]*audio_listening\.css/);
+  for (const className of ["listen-player", "listen-heading", "listen-title", "listen-position", "listen-audio", "listen-controls"]) assert.ok(html.includes(className), className);
+  assert.match(html, /id="start"[^>]*hidden/); assert.match(html, /id="pause"[^>]*hidden/);
+  const controls = html.match(/<div class="playback-controls listen-controls">([\s\S]*?)<\/div>/)[1];
+  assert.deepEqual([...controls.matchAll(/id="([^"]+)"/g)].map(match => match[1]), ["prev", "resume", "next", "result-volume"]);
+  assert.match(html, /id="result-clip-picker-button"[^>]*aria-controls="result-clip-picker-list"/);
+  assert.match(html, /id="result-clip-picker-popup"/);
+  assert.match(html, /class="listening-grid results-listening-main"/);
+  assert.match(html, /src="listening_player\.js"[\s\S]*src="results(?:_paged)?\.js"/);
+  assert.doesNotMatch(html, /data-value="(?:keep|discard|review)"/);
   const css = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources/results.css"), "utf8");
   assert.match(css, /data-audio-view="reactions"\] \.audio-player\{display:contents/);
 });
 test("report navigation keeps only model comparison, noise results, and audio", () => {
-  for (const name of ["results.html", "results_paged.html"]) {
-    const html = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources", name), "utf8");
-    const navigation = html.match(/<nav class="dashboard-tabs"[^>]*>([\s\S]*?)<\/nav>/)[1];
-    assert.deepEqual([...navigation.matchAll(/id="results-tab-([^"]+)"/g)].map(match => match[1]), ["models", "conditions", "audio"]);
-    assert.doesNotMatch(html, /평가 정보|scope-disclosure|id="scope"/);
-    assert.doesNotMatch(html, /results-(?:tab|panel)-criteria|searchCriteria/);
-  }
+  const navigation = html.match(/<nav class="dashboard-tabs"[^>]*>([\s\S]*?)<\/nav>/)[1];
+  assert.deepEqual([...navigation.matchAll(/id="results-tab-([^"]+)"/g)].map(match => match[1]), ["models", "conditions", "audio"]);
+  assert.doesNotMatch(html, /평가 정보|scope-disclosure|id="scope"/);
+  assert.doesNotMatch(html, /results-(?:tab|panel)-criteria|searchCriteria/);
 });
 test("noise and audio panels retain labelled controls without the extra disclosures", () => {
-  for (const name of ["results.html", "results_paged.html"]) {
-    const html = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources", name), "utf8");
-    const conditions = html.slice(html.indexOf('id="results-panel-conditions"'), html.indexOf('id="results-panel-audio"'));
-    const audio = html.slice(html.indexOf('id="results-panel-audio"'));
-    assert.match(conditions, /role="tabpanel"[^>]*aria-labelledby="results-tab-conditions"/);
-    assert.match(audio, /role="tabpanel"[^>]*aria-labelledby="results-tab-audio"/);
-    for (const id of ["condition-model", "condition-reverb", "condition-snr", "conditions", "conditionMetrics"]) {
-      assert.match(conditions, new RegExp(`id="${id}"`));
-    }
-    assert.doesNotMatch(html, /표 안내|시험에 쓴 배경 소리|condition-clean|conditions-help|noiseCoverage|coverage-details/);
+  const conditions = html.slice(html.indexOf('id="results-panel-conditions"'), html.indexOf('id="results-panel-audio"'));
+  const audio = html.slice(html.indexOf('id="results-panel-audio"'));
+  assert.match(conditions, /role="tabpanel"[^>]*aria-labelledby="results-tab-conditions"/);
+  assert.match(audio, /role="tabpanel"[^>]*aria-labelledby="results-tab-audio"/);
+  for (const id of ["condition-model", "condition-reverb", "conditions"]) {
+    assert.match(conditions, new RegExp(`id="${id}"`));
   }
+  assert.doesNotMatch(html, /표 안내|시험에 쓴 배경 소리|condition-clean|conditions-help|noiseCoverage|coverage-details/);
 });
 test("the audio folder picker replaces separate filter, extra and list controls", () => {
-  for (const name of ["results.html", "results_paged.html"]) {
-    const html = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources", name), "utf8");
-    const audio = html.slice(html.indexOf('id="results-panel-audio"'));
-    for (const id of ["audio-filter-details", "snr", "category", "reverb", "extra", "extra-prev", "extra-next",
-      "item", "clip-list", "clip-list-prev", "clip-list-next", "original", "original-go", "clipInfo", "scores", "sample-id", "download", "hash"]) {
-      assert.doesNotMatch(audio, new RegExp(`id="${id}"`));
-    }
-    assert.match(audio, /class="clip-heading[^>]*>[\s\S]*?id="result-clip-picker-button"/);
-    assert.match(audio, /id="responses"/);
-    assert.doesNotMatch(audio, /clip-select-details|음성 번호 · 정보|상세 점수와 파일 정보/);
-    assert.match(audio, /id="playState"[^>]*role="status"[^>]*>\s*<\/p>/);
+  const audio = html.slice(html.indexOf('id="results-panel-audio"'));
+  for (const id of ["audio-filter-details", "snr", "category", "reverb", "extra", "extra-prev", "extra-next",
+    "item", "clip-list", "clip-list-prev", "clip-list-next", "original", "original-go", "clipInfo", "scores", "sample-id", "download", "hash"]) {
+    assert.doesNotMatch(audio, new RegExp(`id="${id}"`));
   }
+  assert.match(audio, /class="clip-heading[^>]*>[\s\S]*?id="result-clip-picker-button"/);
+  assert.match(audio, /id="responses"/);
+  assert.doesNotMatch(audio, /clip-select-details|음성 번호 · 정보|상세 점수와 파일 정보/);
+  assert.match(audio, /id="playState"[^>]*role="status"[^>]*>\s*<\/p>/);
 });
-test("both report layouts put the comparison metrics in the models panel", () => {
-  for (const name of ["results.html", "results_paged.html"]) {
-    const html = fs.readFileSync(path.join(__dirname, "../korean_openwakeword/resources", name), "utf8");
-    const models = html.slice(html.indexOf('id="results-panel-models"'), html.indexOf('id="results-panel-conditions"'));
-    for (const id of ["overview-source", "overview-model", "storySummary", "storySummaryMetrics"]) {
-      assert.match(models, new RegExp(`id="${id}"`));
-    }
-    assert.doesNotMatch(html, /result-full-details|상세 결과|model-tab-|targetComparison|id="summary"|id="recommendations"/);
-    assert.deepEqual([...models.matchAll(/<th scope="col"[^>]*>([\s\S]*?)<\/th>/g)]
-      .map(match => match[1].replace(/<[^>]+>/g, "").trim()), [
-      "모델", "종합 감지율", "소음·울림 없음", "강한 소음·울림", "최악 조건", "오호출/시간", "반응 시간", "기본 감지 기준"
-    ]);
-    assert.deepEqual([...models.matchAll(/<button[^>]+data-overview-help="([^"]+)"/g)].map(match => match[1]), ["criteria", "hard", "worst", "fa", "latency", "settings"]);
-    assert.doesNotMatch(models, /overview-note|overview-latency-note|발화 종료/);
-    assert.match(models, /id="overview-criteria"[^>]+data-overview-help="criteria"/);
-    assert.doesNotMatch(models, /평가 목표|충족|미달/);
-    assert.doesNotMatch(html, /evaluationCriteria|기존 평가 목표/);
-    assert.match(html, /id="overview-help"[^>]*popover="auto"[^>]*role="dialog"[^>]*aria-labelledby="overview-help-title"/);
-    for (const id of ["overview-help", "overview-help-content", "overview-help-close"]) {
-      assert.equal([...html.matchAll(new RegExp(`id="${id}"`, "g"))].length, 1);
-    }
+test("the shared result layout puts the comparison metrics in the models panel", () => {
+  const models = html.slice(html.indexOf('id="results-panel-models"'), html.indexOf('id="results-panel-conditions"'));
+  for (const id of ["overview-source", "storySummary"]) {
+    assert.match(models, new RegExp(`id="${id}"`));
+  }
+  assert.doesNotMatch(html, /result-full-details|상세 결과|model-tab-|targetComparison|id="summary"|id="recommendations"/);
+  assert.deepEqual([...models.matchAll(/<th scope="col"[^>]*>([\s\S]*?)<\/th>/g)]
+    .map(match => match[1].replace(/<[^>]+>/g, "").trim()), [
+    "모델", "종합 감지율", "소음·울림 없음", "강한 소음·울림", "최악 조건", "오호출/시간", "반응 시간", "기본 감지 기준"
+  ]);
+  assert.deepEqual([...models.matchAll(/<button[^>]+data-overview-help="([^"]+)"/g)].map(match => match[1]), ["criteria", "hard", "worst", "fa", "latency", "settings"]);
+  assert.doesNotMatch(models, /overview-note|overview-latency-note|발화 종료/);
+  assert.match(models, /id="overview-criteria"[^>]+data-overview-help="criteria"/);
+  assert.doesNotMatch(models, /평가 목표|충족|미달/);
+  assert.doesNotMatch(html, /evaluationCriteria|기존 평가 목표/);
+  assert.match(html, /id="overview-help"[^>]*popover="auto"[^>]*role="dialog"[^>]*aria-labelledby="overview-help-title"/);
+  for (const id of ["overview-help", "overview-help-content", "overview-help-close"]) {
+    assert.equal([...html.matchAll(new RegExp(`id="${id}"`, "g"))].length, 1);
   }
 });
 const fullText = element => [element.textContent, ...element.children.map(fullText)].filter(Boolean).join(" ");
@@ -117,7 +103,7 @@ function browser({dashboard = false, fetch} = {}) {
     hidePopover() { this.open = false; this.dispatch("toggle", {newState: "closed"}); }
   }
   const elements = new Map();
-  for (const id of ["responses", "condition-model", "condition-reverb", "conditions", "storySummary", "overview-source", "overview-model", "storySummaryMetrics", "condition-snr", "conditionMetrics", "overview-help", "overview-help-title", "overview-help-content", "overview-help-close"]) {
+  for (const id of ["responses", "condition-model", "condition-reverb", "conditions", "storySummary", "overview-source", "overview-help", "overview-help-title", "overview-help-content", "overview-help-close"]) {
     elements.set(id, new Element());
   }
   const headers = ["hard", "worst", "fa", "latency", "settings"].map(key => {
@@ -127,7 +113,6 @@ function browser({dashboard = false, fetch} = {}) {
   criteria.dataset.overviewHelp = "criteria";
   elements.set("overview-criteria", criteria);
   for (const id of ["storySummary", "responses", "conditions"]) elements.get(id).tBodies = [new Element("tbody")];
-  elements.get("condition-snr").value = "10";
   if (dashboard) {
     for (const name of ["models", "conditions", "audio"])
       for (const kind of ["tab", "panel"]) elements.set(`results-${kind}-${name}`, new Element());
@@ -244,11 +229,10 @@ test("hourly false alarms trim only unnecessary trailing zeros", () => {
   ui.renderSummary(report);
   assert.deepEqual(rows("storySummary").map(row => row[5]), ["0.033회", "1.2회", "0회", "0.101회"]);
 });
-test("runtime model and evaluation selection are not conflated", () => {
+test("the conditions table starts with the selected evaluation model", () => {
   const {ui, elements} = browser(), report = sample();
   report.selected_candidate = "member2_seed2";
-  ui.renderSummary(report); ui.renderConditions(report);
-  assert.equal(elements.get("overview-model").value, "mean");
+  ui.renderConditions(report);
   assert.equal(elements.get("condition-model").value, "member2_seed2");
 });
 test("the shared evaluation guide shows reference levels without grading or listing model results", () => {
@@ -425,22 +409,9 @@ test("one comparison shows measured settings and fixed acoustic means in both la
   assert.equal(modelCells()[0].children.length, 0);
   assert.equal(modelCells()[4].children.length, 0);
   assert.equal(modelCells()[7].children.length, 0);
-  const mobileMetrics = () => elements.get("storySummaryMetrics").children.map(item =>
-    [fullText(item.children[0]), item.children[1].textContent]);
-  assert.deepEqual(mobileMetrics()[2], ["강한 소음·울림", "70.00%"]);
-  elements.get("overview-model").value = "member2_seed2"; elements.get("overview-model").onchange();
-  assert.deepEqual(mobileMetrics(), [
-    ["종합 감지율", "69.00%"], ["소음·울림 없음", "98.55%"], ["강한 소음·울림", "58.33%"],
-    ["최악 조건", "50.00%"], ["오호출/시간", "1.2회"], ["반응 시간", "0.44초"],
-    ["추천 감지 기준", "0.99 · 5회"]
-  ]);
-  assert.equal(elements.get("storySummaryMetrics").children[6].children[1].children.length, 0);
-  assert.equal(elements.get("storySummaryMetrics").children[3].children[1].children.length, 0);
   elements.get("overview-source").value = "baseline"; elements.get("overview-source").onchange();
   assert.deepEqual(rows("storySummary")[1], ["모델 2", "93.33%", "99.90%", "83.33%", "70.00%", "9.4회", "0.20초", "0.5 · 1회"]);
-  assert.deepEqual(mobileMetrics()[6], ["기본 감지 기준", "0.5 · 1회"]);
   assert.equal(modelCells()[7].children.length, 0);
-  assert.equal(mobileMetrics()[0][0], "종합 감지율");
   assert.equal(JSON.stringify(report), before);
 
   report.runtime_recommendations.candidates[1].baseline.runtime = {...report.runtime, consecutive_frames: 2};
@@ -514,7 +485,7 @@ test("false-alarm heading shows the general limit while per-model measurements s
   assert.match(content(), /오호출 상한은 시간당 1회/);
   assert.doesNotMatch(content(), /모델 [123]/);
 });
-test("the response-time heading explains P95 for desktop and compact without changing measured values", () => {
+test("the response-time heading explains P95 without changing measured values", () => {
   const {ui, elements, headers, rows} = browser(), report = sample();
   ui.renderSummary(report);
   assert.equal(rows("storySummary")[1][6], "0.20초");
@@ -525,15 +496,9 @@ test("the response-time heading explains P95 for desktop and compact without cha
   assert.match(content(), /P95/);
   assert.match(content(), /감지에 성공한 호출의 약 95%/);
   assert.match(content(), /발화 종료 시점.*발화가 끝나기 전에/s);
-  const desktopHelp = content();
-  elements.get("overview-help-close").dispatch("click");
-  const mobile = elements.get("storySummaryMetrics").children[5].children;
-  assert.equal(mobile[1].textContent, "0.16초");
-  assert.equal(mobile[1].children.length, 0);
-  mobile[0].children[0].dispatch("click");
-  assert.equal(content(), desktopHelp);
+
 });
-test("the detection menu, desktop and mobile headings, and help use the selected setting's name", () => {
+test("the detection menu, heading, and help use the selected setting's name", () => {
   const {ui, elements, headers, rows} = browser(), report = sample();
   report.runtime = {threshold: .5, consecutive_frames: 1};
   report.runtime_recommendations = {schema_version: 1, recommendation_criteria: {fa_per_hour: 1},
@@ -541,13 +506,10 @@ test("the detection menu, desktop and mobile headings, and help use the selected
   ui.renderSummary(report);
   const content = () => fullText(elements.get("overview-help-content"));
   const title = () => fullText(elements.get("overview-help-title"));
-  const close = () => elements.get("overview-help-close").dispatch("click");
-  const compactMetric = () => elements.get("storySummaryMetrics").children[6].children;
   assert.deepEqual(elements.get("overview-source").children.map(option => [option.value, option.textContent]), [
     ["recommended", "추천 감지 기준"], ["baseline", "기본 감지 기준"]
   ]);
   assert.equal(headers[4].textContent, "추천 감지 기준");
-  assert.equal(compactMetric()[0].children[0].textContent, "추천 감지 기준");
   headers[4].dispatch("click");
   assert.equal(title(), "추천 감지 기준");
   assert.match(content(), /임계값.*연속/s);
@@ -556,30 +518,16 @@ test("the detection menu, desktop and mobile headings, and help use the selected
   assert.match(content(), /평균 감지율.*가장 높/s);
   assert.match(content(), /추천 비교에 기록된 소음·울림 시험 조건/);
   assert.match(content(), /오호출이 가장 적은/);
-  const recommendedHelp = content();
   assert.equal(rows("storySummary")[3][7], "0.9 · 3회");
-  assert.equal(compactMetric()[1].textContent, "0.9 · 3회");
-  assert.equal(compactMetric()[1].children.length, 0);
-  close();
-  compactMetric()[0].children[0].dispatch("click");
-  assert.equal(title(), "추천 감지 기준");
-  assert.equal(content(), recommendedHelp);
   elements.get("overview-source").value = "baseline"; elements.get("overview-source").onchange();
   assert.equal(elements.get("overview-help").open, false);
   assert.equal(headers[4].textContent, "기본 감지 기준");
-  assert.equal(compactMetric()[0].children[0].textContent, "기본 감지 기준");
   headers[4].dispatch("click");
   assert.equal(title(), "기본 감지 기준");
   assert.match(content(), /성능 평가.*설정|평가 당시.*설정/s);
   assert.doesNotMatch(content(), /시간당 1회 이하|오호출이 가장 적은/);
   assert.deepEqual(overviewHelpRows(elements), []);
-  const baselineHelp = content();
   assert.equal(rows("storySummary")[3][7], "0.5 · 1회");
-  assert.equal(compactMetric()[1].textContent, "0.5 · 1회");
-  close();
-  compactMetric()[0].children[0].dispatch("click");
-  assert.equal(title(), "기본 감지 기준");
-  assert.equal(content(), baselineHelp);
 });
 test("metric help opens only from headings and describes the fixed displayed acoustic conditions", () => {
   const {ui, elements, headers} = browser(), report = sample();
@@ -611,11 +559,8 @@ test("metric help opens only from headings and describes the fixed displayed aco
   const content = () => fullText(elements.get("overview-help-content"));
   const close = () => elements.get("overview-help-close").dispatch("click");
   const desktopRow = () => elements.get("storySummary").tBodies[0].children[3].children;
-  const mobileRow = name => elements.get("storySummaryMetrics").children.find(row => fullText(row.children[0]) === name);
-  const mobileCell = name => mobileRow(name).children[1];
   function checkPlainValues(hard, worst) {
-    for (const [cell, expected] of [[desktopRow()[3], hard], [desktopRow()[4], worst],
-      [mobileCell("강한 소음·울림"), hard], [mobileCell("최악 조건"), worst]]) {
+    for (const [cell, expected] of [[desktopRow()[3], hard], [desktopRow()[4], worst]]) {
       assert.equal(cell.textContent, expected);
       assert.equal(cell.children.length, 0);
       assert.equal(cell.title, undefined);
@@ -633,7 +578,6 @@ test("metric help opens only from headings and describes the fixed displayed aco
     "울림: 보통 울림, 강한 울림\n소음 크기: 호출어보다 10 dB 또는 5 dB 작게, 또는 호출어와 같은 크기 (SNR 10 dB, 5 dB, 0 dB)",
     "총 18가지 조건의 감지율을 같은 비중으로 평균합니다."
   ]);
-  const hardHelp = content();
   close();
   assert.equal(dialog.open, false);
   assert.equal(headers[0].attributes["aria-expanded"], "false");
@@ -646,29 +590,15 @@ test("metric help opens only from headings and describes the fixed displayed aco
   assert.doesNotMatch(content(), /가장 낮|보통 울림|SNR 10|추천값 결과|평가 당시 결과|모델 [123]|앙상블|%/);
   assert.equal(elements.get("overview-help-content").children.some(child => child.className === "overview-help-models"), false);
   const worstHelp = content();
-  close();
-
-  const compactLabel = mobileRow("최악 조건").children[0].children.find(node => node.tagName === "button");
-  assert.ok(compactLabel);
-  compactLabel.dispatch("click");
-  assert.equal(dialog.open, true);
-  assert.equal(content(), worstHelp);
   const source = elements.get("overview-source");
   source.value = "baseline"; source.onchange();
   assert.equal(dialog.open, false);
-  assert.equal(compactLabel.attributes["aria-expanded"], "false");
+  assert.equal(headers[1].attributes["aria-expanded"], "false");
   checkPlainValues("60.00%", "60.00%");
   headers[1].dispatch("click");
   assert.equal(dialog.open, true);
   assert.equal(content(), worstHelp);
   close();
-  const compactHard = mobileRow("강한 소음·울림").children[0].children.find(node => node.tagName === "button");
-  compactHard.dispatch("click");
-  assert.equal(dialog.open, true);
-  assert.equal(content(), hardHelp);
-  elements.get("overview-model").value = "member2_seed2"; elements.get("overview-model").onchange();
-  assert.equal(dialog.open, false);
-  assert.equal(compactHard.attributes["aria-expanded"], "false");
   assert.equal(JSON.stringify(report), saved);
 });
 test("fixed worst-case help describes its definition even when legacy records lack results", () => {
@@ -780,9 +710,6 @@ test("recommended detection help discloses the recorded search and protection cr
     ["우선 비교", "강한 소음·울림 · 18가지"]
   ];
   assert.deepEqual(overviewHelpRows(elements), expected);
-  elements.get("overview-help-close").dispatch("click");
-  elements.get("storySummaryMetrics").children[6].children[0].children[0].dispatch("click");
-  assert.deepEqual(overviewHelpRows(elements), expected);
 
   delete policy.coarse_thresholds;
   delete criteria.minimum_negative_hours;
@@ -799,12 +726,11 @@ test("recommended detection help discloses the recorded search and protection cr
   assert.ok(overviewHelpRows(elements).every(([, value]) => value === "기록 없음"));
   assert.doesNotMatch(fullText(elements.get("overview-help-content")), /98|0\.01|18가지|20시간|시간당 1회/);
 });
-test("compact condition rows use the same stored cells as the full table for each noise selection", () => {
-  const {ui, elements} = browser(), report = sample(), before = JSON.stringify(report);
+test("the conditions table shows counts for every recorded noise level without changing the report", () => {
+  const {ui, rows} = browser(), report = sample(), before = JSON.stringify(report);
   ui.renderConditions(report);
-  assert.equal(elements.get("conditionMetrics").children[0].children[1].textContent, "83.33%\n10 / 12회");
-  elements.get("condition-snr").value = "0"; elements.get("condition-snr").onchange();
-  assert.equal(elements.get("conditionMetrics").children[0].children[1].textContent, "0.00%\n0 / 12회");
+  assert.equal(rows("conditions")[0][3], "83.33%\n10 / 12회");
+  assert.equal(rows("conditions")[0][5], "0.00%\n0 / 12회");
   assert.equal(JSON.stringify(report), before);
 });
 async function testArchivedDiagnosticLoading() {

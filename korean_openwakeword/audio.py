@@ -57,19 +57,6 @@ def rms(samples: np.ndarray, mask: np.ndarray | None = None) -> float:
     return float(np.sqrt(np.mean(np.square(values))))
 
 
-def intervals_mask(length: int, intervals_s: list[list[float]],
-                   sample_rate: int = SAMPLE_RATE) -> np.ndarray:
-    mask = np.zeros(length, dtype=bool)
-    for start_s, end_s in intervals_s:
-        start, end = round(start_s * sample_rate), round(end_s * sample_rate)
-        if not 0 <= start < end <= length:
-            raise ValueError(f"Active interval [{start_s}, {end_s}] exceeds audio")
-        mask[start:end] = True
-    if not mask.any():
-        raise ValueError("At least one nonempty active interval is required")
-    return mask
-
-
 def active_speech_mask(samples: np.ndarray, call_start_s: float,
                        call_end_s: float, relative_db: float = -40.0) -> np.ndarray:
     """20-ms RMS mask inside explicit call bounds; computed on clean speech only.
