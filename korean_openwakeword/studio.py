@@ -1720,13 +1720,37 @@ _REFACTOR_TARGET_CONTRACTS = {
 }
 
 
+_OPTIONAL_HARD_AUDIO_UPDATES = {
+    # Exact predecessor and destination contracts for the four-pool workflow.
+    # Preserve the frozen workload until the user explicitly submits no phrases.
+    ("1b59f80983499e7cb3d5f79c7141c760f1db6c33422e73844c7b3f0389bf13ed",
+     "dad1fcf500be8032fa6586eafe3b731777471cc8c80440cf1f7cb28f566b8b53"):
+        ("b9f5c67f05d4b1330b2108ba14c0282e32c00eccac088b91c67fd4862992c1c5",
+         "cfc7afd41d318f05d3f41dfc2d9175c2e56ac4cd3b1720841fa2f931d1bc5324"),
+    ("812356f2306b1185798048abce0118c84f78ea541d06d78812207cc3111c6ac3",
+     "70a1650f347f51273b828fe358fd3205259463f5f275d9f49928f5b921bbc2d6"):
+        ("c7a5e85a65891222dc8916be79a4e616a2ad481f6b9b25dfcbef9346b2f96101",
+         "1b250dce07b0ec9bae320abe7e6b5b7c30ffbe9c944e9c5924212907d3ab1100"),
+    ("b00f707ad5072543c87a4005ca217f8eba2805a73fe3110b0b7ac6e7479ef1a1",
+     "1bd46f1353355c8239be9fbde92152148541a09d44be5cd98643f03e1e72de86"):
+        ("a04e553b988fce4d4f55d7a152d5efe881052b8019652a50a9f87da76e449424",
+         "b9e1e008f5a876ed207c1b53605b76954f6e2ed5415a77598316811f5b947aba"),
+}
+
+
 def _audited_refactor_update(previous, current):
     """Accept only fully audited source and destination execution contracts."""
-    source = _REFACTOR_SOURCE_CONTRACTS.get(previous.get("computation_sha256"))
-    target = _REFACTOR_TARGET_CONTRACTS.get(current.get("computation_sha256"))
-    if source is None or target is None:
-        return None
-    source_stages, scope = source
+    previous_sha, current_sha = previous.get("computation_sha256"), current.get("computation_sha256")
+    optional_hard = _OPTIONAL_HARD_AUDIO_UPDATES.get((previous_sha, current_sha))
+    if optional_hard:
+        source_stages, target = optional_hard
+        scope = "stable_workflow"
+    else:
+        source = _REFACTOR_SOURCE_CONTRACTS.get(previous_sha)
+        target = _REFACTOR_TARGET_CONTRACTS.get(current_sha)
+        if source is None or target is None:
+            return None
+        source_stages, scope = source
     for contract, stages in ((previous, source_stages), (current, target)):
         files = contract.get("files")
         if (contract.get("schema_version") != 1 or not isinstance(files, dict)
@@ -1921,6 +1945,7 @@ class StudioManager:
         state = read_json(self._path(project_id))
         if state.get("id") != project_id or state.get("workspace") != str(self.workspace):
             raise ValueError("저장된 모델 학습의 실행 근거가 일치하지 않습니다.")
+        self._finish_no_hard_batch(state)
         return state
 
     def _save(self, state):
@@ -2860,7 +2885,9 @@ class StudioManager:
             positive_groups = (("pronunciation", ("pilot", "pilot_review")), ("positive-generation", ("positives",)))
         else:
             positive_groups = (("positive-generation", ("positives",)), ("pronunciation", ("pilot_review",)))
-        if "hard_pilot" in plan:
+        if state["settings"].get("omit_hard_audio") is True:
+            hard_groups = ()
+        elif "hard_pilot" in plan:
             hard_groups = (("hard-review", ("hard_pilot", "hard_review")),
                            ("hard-generation", ("hard_generation", "hard_connect")))
         else:
@@ -3005,6 +3032,57 @@ class StudioManager:
         state.setdefault("started_at", now())
         self._save(state)
 
+    def _finish_no_hard_batch(self, state):
+        pending = state.get("pending_no_hard_batch")
+        if not pending:
+            return
+        project = Path(state["project"])
+        replacement = bound_file(project.parent, pending["replacement"])
+        target = state["config_sha256"]
+        if pending["replacement"]["sha256"] != target:
+            raise ValueError("유사어 제외 학습 설정의 저장 기록이 다릅니다.")
+        current = digest(project)
+        if current != target:
+            if current != pending["previous_config_sha256"]:
+                raise ValueError("유사어 사용 여부를 저장하는 동안 학습 설정이 바뀌었습니다.")
+            write_json(project, read_json(replacement))
+            if digest(project) != target:
+                raise ValueError("유사어 제외 학습 설정을 적용하지 못했습니다.")
+        state.pop("pending_no_hard_batch")
+        self._save(state)
+
+    def _apply_no_hard_batch(self, state, worker_result, current_hash):
+        from .project import BATCH, NO_HARD_BATCH
+        from .studio_steps import HARD_AUDIO_STAGES
+
+        output = worker_result["result"].get("result", {})
+        replacement = output.get("project_without_hard")
+        inputs = state["inputs"]
+        skipped = inputs.get("hard_phrases_approved") is True and inputs.get("hard_phrases") == []
+        if not skipped and replacement is None:
+            return
+        if (not skipped or output.get("user_approved") is not True or output.get("phrases") != []
+                or not isinstance(replacement, dict) or replacement not in worker_result.get("artifact_bindings", [])
+                or current_hash != worker_result["config_sha256"]):
+            raise ValueError("유사어를 사용하지 않는다는 선택의 완료 기록이 올바르지 않습니다.")
+        root, config = load_project(state["project"])
+        path = bound_file(root, replacement)
+        reduced = {**config, "batch": dict(NO_HARD_BATCH), "hard_negative_samples": 0}
+        if config["batch"] != BATCH or read_json(path) != reduced:
+            raise ValueError("유사어 사용 여부 외의 학습 설정이 변경되었습니다.")
+        manifest = resolved(root, config["manifests"]["hard_negative"])
+        if manifest.exists() and manifest.stat().st_size:
+            raise ValueError("학습에 연결된 유사어 자료가 있으면 유사어를 생략할 수 없습니다.")
+        # Persist the transaction and the new plan together before installing the
+        # verified configuration. Recovery finishes an interrupted commit once.
+        state["pending_no_hard_batch"] = {"replacement": replacement, "previous_config_sha256": current_hash}
+        state["config_sha256"] = replacement["sha256"]
+        state["settings"]["omit_hard_audio"] = True
+        state["plan"] = [entry for entry in state["plan"] if entry["id"] not in HARD_AUDIO_STAGES]
+        if "execution_contract" in state:
+            state["execution_contract"].update(settings_sha256=identity(state["settings"]),
+                                               plan_sha256=identity(state["plan"]))
+
     def _finish_job(self, state):
         job = state.get("job") or {}
         if not job.get("directory"):
@@ -3045,6 +3123,8 @@ class StudioManager:
             elif phase == "waiting_input":
                 state.update(status=phase, next_action=output.get("message", "아래 선택을 확인하세요."))
             elif phase == "completed":
+                if stage == "hard_phrases":
+                    self._apply_no_hard_batch(state, result, current_hash)
                 state["index"] += 1
                 state.update(status="completed" if state["index"] >= len(state["plan"]) else "ready", next_action="다음 단계를 준비합니다.")
                 if state["status"] == "completed":
@@ -3094,6 +3174,7 @@ class StudioManager:
                     state.update(status="paused", auto_continue=False,
                                  next_action="이 단계의 작업을 마쳤습니다. 다음을 누르세요.")
         self._save(state)
+        self._finish_no_hard_batch(state)
         return True
 
     def _pilot_generation_retry(self, state):
@@ -3529,11 +3610,12 @@ class StudioManager:
                 if state["plan"][state["index"]]["id"] != "hard_phrases":
                     raise ValueError("유사어 문구를 입력하는 단계가 아닙니다.")
                 phrases = payload["phrases"]
-                if not isinstance(phrases, list) or not phrases or any(not isinstance(p, str) for p in phrases):
+                if not isinstance(phrases, list) or any(not isinstance(p, str) for p in phrases):
                     raise ValueError("유사어를 한 줄에 하나씩 입력하세요.")
                 from .hard_tts import _phrases
                 _, config = load_project(state["project"])
-                phrases = _phrases(phrases, config["wakeword"])
+                if phrases:
+                    phrases = _phrases(phrases, config["wakeword"])
                 if state.get("hard_phrase_edit"):
                     self._guard_config(state)
                     if not self._apply_hard_phrase_edit(state, phrases):
@@ -6052,6 +6134,7 @@ class StudioManager:
         index, plan = state["index"], state["plan"]
         stage = plan[index] if index < len(plan) else {"id": "completed", "label": "완료"}
         view = {key: state.get(key) for key in ("id", "wakeword", "preset", "status", "error", "next_action", "created_at")}
+        view["hard_phrases_skipped"] = state["settings"].get("omit_hard_audio") is True
         dependency_backend = state.get("inputs", {}).get("dependency_backend")
         view["dependency_backend"] = dependency_backend
         view["dependency_setup_selected"] = state.get("dependency_setup_selected") is True
@@ -6190,12 +6273,12 @@ class StudioManager:
                 view["next_action"] = description
             if input_kind == "hard_phrases":
                 per_phrase = state["settings"].get("hard_samples_per_phrase")
-                view["next_action"] = "유사어 문구를 입력하고 저장하세요."
+                view["next_action"] = "유사어 문구를 입력하거나 비워 둔 채 다음을 누르세요."
                 view["input"] = {**view["input"], "title": "유사어 문구 선택",
                     "description": (f"문구마다 {per_phrase:,}개의 유사어 음성을 만듭니다." if per_phrase is not None else
                                     f"입력한 문구로 총 {state['settings']['hard_originals']:,}개의 유사어 음성을 만듭니다."),
                     "label": "유사어 문구",
-                    "hint": "문구 수는 직접 정하세요. 한글 1~16자, 띄어쓰기와 중복 없이 입력하세요.",
+                    "hint": "모두 비워 두면 유사어 없이 진행합니다. 문구는 공백 없이 한글 1~16자로 입력하세요.",
                     **({"samples_per_phrase": per_phrase, "voice_count": state["settings"]["train_references"]}
                        if per_phrase is not None else {})}
         final = state["results"].get("results", {})

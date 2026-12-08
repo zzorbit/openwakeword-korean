@@ -5,10 +5,10 @@ from pathlib import Path
 import pytest
 
 from korean_openwakeword import studio_steps as steps
-from korean_openwakeword.common import digest, identity, read_json, read_rows, write_json
+from korean_openwakeword.common import bound_file, digest, identity, read_json, read_rows, write_json
 from korean_openwakeword.hard_phrase_policy import validate_noncall_text
 from korean_openwakeword.pilot import PREPOST_PILOT_POLICY, TRAIN_PILOT_POLICY
-from korean_openwakeword.project import BATCH, create_project
+from korean_openwakeword.project import BATCH, NO_HARD_BATCH, create_project, load_project
 from korean_openwakeword.review import apply_review
 
 
@@ -881,6 +881,45 @@ def test_development_requires_real_heldout_negative_audio(project):
     assert not (project.parent / "reports/studio_paired").exists()
 
 
+def test_optional_hard_stages_require_an_explicit_empty_approval(project):
+    assert run(project, "hard_phrases", {"inputs": {"hard_phrases": []}})["state"] == "waiting_input"
+    assert run(project, "hard_phrases", {"inputs": {"hard_phrases_approved": True}})["state"] == "waiting_input"
+    config = read_json(project)
+    source_hash = digest(project)
+    context = {"inputs": {"hard_phrases": [], "hard_phrases_approved": True}}
+    stage = run(project, "hard_phrases", context)
+    assert stage["state"] == "completed"
+    assert stage["result"]["total"] == 0
+    replacement = bound_file(project.parent, stage["result"]["project_without_hard"])
+    assert str(replacement) in stage["artifacts"]
+    assert load_project(replacement)[1] == {**config, "batch": NO_HARD_BATCH, "hard_negative_samples": 0}
+    assert digest(project) == source_hash
+    assert run(project, "hard_phrases", context) == stage
+
+    settings = steps.preset_settings()
+    standard = steps.workflow_plan(settings)
+    assert steps.workflow_plan({**settings, "omit_hard_audio": True}) == [
+        entry for entry in standard if entry["id"] not in {"hard_pilot", "hard_review", "hard_generation", "hard_connect"}]
+    with pytest.raises(ValueError, match="approved Studio settings"):
+        run(project, "features", settings={**settings, "omit_hard_audio": True})
+
+
+@pytest.mark.parametrize("protected", ["training", "connected_hard"])
+def test_optional_hard_omission_preserves_locked_training_inputs(project, protected):
+    root = project.parent
+    if protected == "training":
+        write_json(root / "runs/studio_run/member1/contract.json", {"batch": BATCH})
+        message = "학습이 시작된 뒤"
+    else:
+        manifest = root / read_json(project)["manifests"]["hard_negative"]
+        manifest.write_text("{}\n", encoding="utf-8")
+        message = "학습에 연결된 유사어"
+    context = {"inputs": {"hard_phrases": [], "hard_phrases_approved": True}}
+    with pytest.raises(ValueError, match=message):
+        run(project, "hard_phrases", context)
+    assert not list((root / ".studio").glob("project-without-hard-*.json"))
+
+
 def test_unknown_stages_and_invalid_settings_fail_before_work(project):
     with pytest.raises(ValueError, match="Unknown studio stage"):
         run(project, "freeze")
@@ -892,7 +931,8 @@ def test_unknown_stages_and_invalid_settings_fail_before_work(project):
         steps.workflow_plan(settings)
 
 
-def test_actual_small_features_train_package_evaluate_site_without_downloads(tmp_path, monkeypatch):
+@pytest.mark.parametrize("omit_hard_audio", [False, True], ids=["four_pools", "three_pools"])
+def test_actual_small_features_train_package_evaluate_site_without_downloads(tmp_path, monkeypatch, omit_hard_audio):
     """Exercise the real post-admission pipeline, never a performance claim.
 
     Procedural tones stand in for reviewed training audio only in this isolated
@@ -921,6 +961,14 @@ def test_actual_small_features_train_package_evaluate_site_without_downloads(tmp
     config = read_json(path)
     config["augmentation"].update(clean_probability=1, moderate_probability=0, rir_probability=0)
     write_json(path, config)
+    if omit_hard_audio:
+        stages = {"inputs": {"hard_phrases_approved": True, "hard_phrases": []}}
+        approved = run(path, "hard_phrases", stages, settings=settings)
+        replacement = bound_file(root, approved["result"]["project_without_hard"])
+        config = read_json(replacement)
+        write_json(path, config)
+        assert digest(path) == approved["result"]["project_without_hard"]["sha256"]
+        settings["omit_hard_audio"] = True
     assets.prepare_frontend(root / config["frontend_dir"])
 
     def wave(name, seconds=1, **extra):
@@ -930,7 +978,7 @@ def test_actual_small_features_train_package_evaluate_site_without_downloads(tmp
         sf.write(wav, .11 * np.sin(2 * np.pi * frequency * samples), 16000, subtype="PCM_16")
         return {"sample_id": name, "source_id": name, "path": str(wav), "sha256": digest(wav), **extra}
 
-    for role in BATCH:
+    for role in config["batch"]:
         rows = []
         for i in range(2):
             row = wave(role + str(i), split="train", speech=True)
@@ -1007,4 +1055,7 @@ def test_actual_small_features_train_package_evaluate_site_without_downloads(tmp
     assert read_json(result["noise_coverage"]["path"])["originals_used"] == 1
     assert result["independent_Final_completed"] is False and not (root / "final_lock.json").exists()
     assert context["results"]["features"]["result"]["positive_actual_rows"] == 2
-    assert all(r["exposure"]["positive"]["drawn"] == 100 for r in context["results"]["training"]["result"]["members"])
+    assert set(context["results"]["features"]["result"]["pools"]) == config["batch"].keys()
+    for receipt in context["results"]["training"]["result"]["members"]:
+        assert set(receipt["exposure"]) == config["batch"].keys()
+        assert receipt["exposure"]["positive"]["drawn"] == 100

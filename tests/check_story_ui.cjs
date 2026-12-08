@@ -1859,6 +1859,85 @@ async function main() {
       p.ui.render();await p.flush();assert.equal(resumes,1,"polling cannot replay the released boundary");
     }
   });
+  await test("committed empty phrases lead to the feature start without showing hard audio steps", async () => {
+    const removedStages = ["hard_pilot", "hard_generation", "hard_review", "hard_connect"];
+    for (const fast of [false, true]) {
+      const project = navigationProject("phrases");
+      Object.assign(project, { status: "waiting_input", stage_id: "hard_phrases",
+        input: { kind: "hard_phrases", suggestions: [] } });
+      project.navigation_checkpoint.state = "running";
+      project.stages.find(stage => stage.id === "hard_phrases").status = "pending";
+      const complete = () => {
+        Object.assign(project, { hard_phrases_skipped: true, status: "paused", stage_id: "features", process_alive: false });
+        delete project.input;
+        project.navigation_checkpoint.state = "awaiting_next";
+        project.stages = project.stages.filter(stage => !removedStages.includes(stage.id));
+        project.stages.find(stage => stage.id === "hard_phrases").status = "completed";
+      };
+      let finishSave;
+      const p = page(project, {
+        input: () => new Promise(resolve => { finishSave = resolve; }),
+        action: (action, state) => {
+          assert.equal(action, "resume");
+          Object.assign(project, { status: "ready", navigation_checkpoint: {
+            policy: "explicit_story_v1", step: "features", state: "awaiting_start",
+          } });
+          state.busy = false;
+          p.ui.render();
+          return true;
+        },
+      });
+      assert.ok(p.ticks.find(tick => tick.dataset.step === "hard-generation"));
+      const waiting = p.next.fire("click");
+      await p.flush();
+      if (fast) complete();
+      else {
+        Object.assign(project, { status: "running", process_alive: true });
+        delete project.input;
+      }
+      finishSave(true);
+      await waiting;
+      await p.flush();
+      if (!fast) {
+        assert.deepEqual(p.calls.filter(call => ["input", "resume", "start"].includes(call)), ["input"]);
+        complete();
+        p.ui.render();
+      }
+      await p.settle();
+      assert.equal(p.shell.dataset.step, "features");
+      assert.equal(p.operation.textContent, "시작");
+      p.ui.render();
+      await p.flush();
+      assert.deepEqual(p.calls.filter(call => ["input", "resume", "start"].includes(call)), ["input", "resume"]);
+      const reopened = page(project);
+      assert.equal(reopened.shell.dataset.step, "features");
+      assert.ok(reopened.ticks.find(tick => tick.dataset.step === "phrases"));
+      assert.equal(reopened.ticks.some(tick => ["hard-review", "hard-generation"].includes(tick.dataset.step)), false);
+    }
+  });
+  await test("completed features can release training with the skipped hard audio stages absent", async () => {
+    const project = navigationProject("features");
+    project.hard_phrases_skipped = true;
+    project.stages = project.stages.filter(stage => !["hard_pilot", "hard_generation", "hard_review", "hard_connect"].includes(stage.id));
+    const p = page(project, {
+      action: (action, state) => {
+        assert.equal(action, "resume");
+        Object.assign(project, { status: "ready", stage_id: "training", navigation_checkpoint: {
+          policy: "explicit_story_v1", step: "training", state: "awaiting_start",
+        } });
+        state.busy = false;
+        p.ui.render();
+        return true;
+      },
+    });
+    assert.equal(p.shell.dataset.step, "features");
+    assert.equal(p.next.disabled, false);
+    await p.next.fire("click");
+    await p.settle();
+    assert.equal(p.shell.dataset.step, "training");
+    assert.deepEqual(p.calls.filter(call => ["resume", "start"].includes(call)), ["resume"]);
+    assert.equal(p.operation.textContent, "시작");
+  });
   await test("Previous waits for a generation pause and opens the saved phrases for editing", async () => {
     for (const [stage, restoredStatus] of [["hard_generation", "paused"], ["hard_pilot", "paused"], ["hard_generation", "waiting_input"]]) {
       const project = navigationProject("phrases"), sample = stage === "hard_pilot";
