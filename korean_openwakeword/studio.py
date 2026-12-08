@@ -88,6 +88,7 @@ def _model_choice(word, preset, settings):
             "voice_design_policy": settings.get("voice_design_policy"),
             "pilot_review_policy": settings.get("pilot_review_policy"),
             "hard_review_policy": settings.get("hard_review_policy"),
+            **({"call_duration_s": settings["call_duration_s"]} if "call_duration_s" in settings else {}),
             **{key: settings[key] for key in ("originals", "rounds", "updates")},
             **{key: float(settings[key]) for key in ("generic_hours", "korean_hours")}}
 
@@ -285,8 +286,8 @@ def _execution_contract(*, legacy_reference_review=False, legacy_reference_dispa
         # These audited versions preserve the qualified CUDA and CPU scores
         # and their checkpoint identity.
         bindings["gpu_evaluation.py"] = _GPU_LOADER_COMPATIBLE_DIGESTS[gpu_loader]
-    for name in _COMPUTE_DISPATCH_COMPATIBLE_DIGESTS:
-        bindings[name] = _compute_dispatch_compatible_digest(name, bindings[name])
+    for name, aliases in _COMPUTE_DISPATCH_COMPATIBLE_DIGESTS.items():
+        bindings[name] = aliases.get(bindings[name], bindings[name])
     bindings["calibration.py"] = _CALIBRATION_REPORT_COMPATIBLE_DIGESTS.get(bindings["calibration.py"], bindings["calibration.py"])
     material_policy = bindings["material_policy.py"]
     bindings["material_policy.py"] = _MATERIAL_ARCHIVE_PATH_COMPATIBLE_DIGESTS.get(material_policy, material_policy)
@@ -819,8 +820,67 @@ _EVALUATION_STARTUP_COMPATIBLE_DIGESTS = {
 }
 
 
-def _compute_dispatch_compatible_digest(name, sha256):
-    return _COMPUTE_DISPATCH_COMPATIBLE_DIGESTS[name].get(sha256, sha256)
+_CONTEXT_WRITER_COMPATIBLE_DIGESTS = {
+    "frontend.py": {
+        "f9cb97d014e38c7c4bdc84b1e22faeed28ce3a5cedc378041b98c74796354cd2": (
+            "80dbd4e00b3bfc28b33602b97a7013fcf5b1eff8ec8c0e1babda01bca6433835",
+            "4a8a52d10e6cadbfdebdeab284cce32ba0b49489bb96031d060eb47fb2c934fb"),
+        "21a8224e2b8c006702d5bc9e9549f270ffaadfb21ca52b4a2cbc03f8512fb4b4": (
+            "8ea5f7001e97b5a374705409f09d9ce413d156fe056eb1c49d06abec559fe8fb",
+            "b2dcc404b1ca8113d892a4de46e40f2d5a4308d6ce5f3c64bcf51ed32f1eb415"),
+    },
+    "features.py": {
+        "211808571b1fd656d2b8b6a5c2e3069402060f0ce99877191c9b63556a1ba4c9": (
+            "aaee1ffdd833a881ee2379e4547b015a0423af5cb34faf72634b23e6e69a5627",
+            "250875cb96cdacc944d84ade17ebef6db89a71575712c94b5729e5c33b7a5f9d"),
+        "2a9cb8afe02032fa0bfc53a13b73febedea342ed4ecee3012be2efbbb92dab20": (
+            "ac375b3d7ba60b2fe360440f58a558d604c076f7248d38f883163719cfe3df80",
+            "250875cb96cdacc944d84ade17ebef6db89a71575712c94b5729e5c33b7a5f9d"),
+    },
+    "gpu_features.py": {
+        "70a669b2ad5cb86c38f2c7c73fcdea86a08bfd40db31397ff2f3dedd8ae3af81": (
+            "daca8435b943e6efad8d877f232b5a0d408276a3e09191dbff03a7d992790eb8",
+            "200ca34fc56bc26b172cd49a31575e0198aaddee5b81d37bda22ffb19c1a3479"),
+    },
+    "train.py": {
+        "7015eff22d87265cc3c6f0562978bcebab1294832ad548f670206d09f9c2fb1c": (
+            "df61837471a4768378f96cf0c5fcab825292515e10c3aca678ec7510ec2a87da",
+            "c1ac1c6aa4b6cc37041c1bf800b2fa766a0d950f740b19dd85601976a1e26939"),
+        "bf886a0e6a9ed12b9da83c0e50c517490dd07d0606d0cd28b1f4d9922369dcd8": (
+            "3a7e30e8f5965b0a1cc43008bc8be09f3c5007326dcba57ce70955e27621718b",
+            "c1ac1c6aa4b6cc37041c1bf800b2fa766a0d950f740b19dd85601976a1e26939"),
+    },
+    "tts.py": {
+        "03b9fd5fef59006faa35b49be5cf0c727eee62a5419bf2ac4abcb3794dd8c2dd": (
+            "35e797140ce4bc13235a0d9e259b129d63b7bbd66aac23fe2b1f8f624d9808bf", None),
+        "173076c191d44e31e15b450689cf41492c9a7c9da7576ee6fa7a1e69a6810bb7": (
+            "b3f039ee460a2d72508ed6f9745530181eb554d19b1b1fb70d9d0ab924e31713", None),
+    },
+    "hard_tts.py": {
+        "1f4bb7854ff3c5fcec71a044f17b279db18244ab6dcd447bd64fdf8f3cb2085b": (
+            "bd75d7e028246ac3da21722510b5250691461f968a14776d8511720439109350", None),
+        "dd86284a913b9e868b9e9383c3234b37df6f2c77d18b96c2a7d1cd1b90077222": (
+            "eda33f2a8bb50505e6927873ee4fc93adb81a531e769db73e7f2e6fdb8c64fad", None),
+    },
+    "hard_pilot.py": {
+        "22099e3cd094063c7a548c05cbca5a286dcb3f3124feb272ff4d020be0f9c47b": (
+            "8a0a0f170a8cd2a170d48c8c2a0683430941ebfdc15193cd47392fc6a67db6fe", None),
+        "5dc00bcc7e03dfbccdbe3a50fc32578a82ac167e3a7ae680177e68de499519cc": (
+            "cf2eb014dcc70277492221d41e99e633aab0a9b8c2ae3960d76444fa41e8ece5", None),
+    },
+}
+
+
+def _compute_dispatch_compatible_digest(name, sha256, *, context_frames=16):
+    # Preserve exact on-disk writer formats without projecting the workflow
+    # execution fingerprint of a release that changes computation elsewhere.
+    aliases = _CONTEXT_WRITER_COMPATIBLE_DIGESTS.get(name, {}).get(sha256)
+    if aliases:
+        fixed, extended = aliases
+        return fixed if context_frames == 16 else (extended or sha256)
+    if context_frames == 16:
+        return _COMPUTE_DISPATCH_COMPATIBLE_DIGESTS.get(name, {}).get(sha256, sha256)
+    return sha256
 
 
 _REFERENCE_WORKER_IDLE_SECONDS = 120
@@ -1933,6 +1993,7 @@ class StudioManager:
     def _recover(self):
         for project_id in self.registry["projects"]:
             state = self._load(project_id)
+            self._finish_trial_material_budget_change(state)
             if state["status"] in ("running", "pausing"):
                 job = state.get("job") or {}
                 if not self._job_alive(job):
@@ -1960,6 +2021,10 @@ class StudioManager:
                                      fma_acquisition_policy=settings.get("fma_acquisition_policy"),
                                      material_review_policy=settings.get("material_review_policy"),
                                      official_noise_acquisition_policy=settings.get("official_noise_acquisition_policy"))
+            if key == "trial" and settings.get("material_acquisition_policy") == "automatic_v3":
+                batch = read_json(files("korean_openwakeword") / "resources/yodas2_trial_500_v1.json")
+                recipe["yodas2_initial_batch"] = {"target_hours": batch["target_hours"],
+                                                  "archive_bytes": batch["archive_bytes"]}
             if key == "production":
                 from .storage_budget import commercial_storage_budget
                 recipe["storage_budget"] = commercial_storage_budget(
@@ -1987,20 +2052,27 @@ class StudioManager:
         if payload.get("reference_voice_review") is True:
             # New interactive projects choose candidate voices directly. Older
             # matched projects retain their frozen source-bank policy.
+            from .reference_candidates import TRAIN_CANDIDATES_PER_GROUP, VALIDATION_CANDIDATES_PER_GROUP
             settings["reference_selection_policy"] = "candidate_pool_v3"
             settings["reference_preparation_policy"] = "initial_candidate_batches_v1"
+            settings["reference_train_candidates_per_group"] = TRAIN_CANDIDATES_PER_GROUP[settings["train_references"]]
+            settings["reference_validation_candidates_per_group"] = VALIDATION_CANDIDATES_PER_GROUP
         overrides = payload.get("advanced") or {}
         if not isinstance(overrides, dict):
             raise ValueError("세부 설정 형식이 올바르지 않습니다.")
         if payload.get("directory") not in (None, ""):
             raise ValueError("모델 저장 폴더는 자동으로 정해집니다. 저장 경로를 입력하지 마세요.")
         mapping = {"positive_originals": "originals", "augmentation_rounds": "rounds", "updates": "updates",
-                   "generic_hours": "generic_hours", "korean_hours": "korean_hours"}
+                   "generic_hours": "generic_hours", "korean_hours": "korean_hours", "call_duration_s": "call_duration_s"}
         if set(overrides) - set(mapping):
             raise ValueError("지원하지 않는 세부 설정입니다.")
         for key, value in overrides.items():
             if value is not None and value != "":
                 settings[mapping[key]] = value
+        if "call_duration_s" in settings:
+            from .training_context import DEFAULT_FEATURE_FRAMES, frames_for_call
+            if frames_for_call(settings["call_duration_s"]) == DEFAULT_FEATURE_FRAMES:
+                settings.pop("call_duration_s")
         if type(settings["rounds"]) is not int:
             raise ValueError("증강 횟수는 정수 1 / 3 / 5로 입력하세요.")
         word = payload["wakeword"].strip()
@@ -2066,7 +2138,8 @@ class StudioManager:
                            positive_originals=settings["originals"], augmentation_rounds=settings["rounds"],
                            updates=settings["updates"], generic_hours=settings["generic_hours"],
                            korean_hours=settings["korean_hours"],
-                           validation_voice_families=settings["validation_references"])
+                           validation_voice_families=settings["validation_references"],
+                           call_duration_s=settings.get("call_duration_s"))
             _, config = load_project(project)
             from .reference_attempt import ENGINE_DESIGN_BATCH_POLICY
 
@@ -2199,6 +2272,42 @@ class StudioManager:
                 "resume_index": min(state["index"], positions["references"]),
                 "preserves_existing_bank": True}
 
+    def _trial_material_budget_change(self, state):
+        from .budgets import TRIAL_KOREAN_HOURS
+        settings = state["settings"]
+        index = state["index"]
+        if (state.get("preset") != "trial" or settings.get("material_acquisition_policy") != "automatic_v3"
+                or settings.get("korean_hours") != 2000 / 3
+                or index >= len(state["plan"]) or state["plan"][index]["id"] not in ("frontend", "data_download")
+                or (state.get("results", {}).get("data_download") or {}).get("state") == "completed"):
+            return None
+        root, config = load_project(state["project"])
+        if (root / "final_lock.json").exists() or config["targets"]["korean_hours"] != settings["korean_hours"]:
+            return None
+        job = state.get("job") or {}
+        if job.get("stage") == "data_download" and job.get("directory"):
+            completed = Path(job["directory"]) / "result.json"
+            if completed.exists() and (read_json(completed).get("result") or {}).get("state") == "completed":
+                return None
+        return {"old_korean_hours": settings["korean_hours"], "korean_hours": TRIAL_KOREAN_HOURS}
+
+    def _finish_trial_material_budget_change(self, state):
+        pending = state.get("pending_trial_material_budget_change")
+        if not pending:
+            return
+        project = Path(state["project"])
+        receipt = read_json(bound_file(project.parent, pending))
+        updated = bound_file(project.parent, receipt["trial_material_budget_change"]["updated_config"])
+        if digest(updated) != state["config_sha256"]:
+            raise ValueError("자료 목표 변경의 새 설정 기록이 올바르지 않습니다.")
+        current = digest(project)
+        if current != state["config_sha256"]:
+            if current != receipt["config_sha256"]:
+                raise ValueError("자료 목표를 변경하는 동안 학습 설정 파일이 바뀌었습니다.")
+            write_json(project, read_json(updated))
+        state.pop("pending_trial_material_budget_change")
+        self._save(state)
+
     def _migration_view(self, state):
         if state.get("implementation_id") == self._implementation_id or state.get("status") == "completed":
             return None
@@ -2287,8 +2396,11 @@ class StudioManager:
               != self._execution_contract["computation_sha256"]):
             return blocked("이 구버전에는 검증된 단계 계약이 없습니다. 기존 자료를 보존하고 별도 호환 검증이 필요합니다.")
         budget_change = self._reference_budget_change(state) if reference_update else None
+        trial_change = self._trial_material_budget_change(state)
         return {"state": "available", "action": "migrate",
-                "reason": (call_recovery_update.get("reason") or "기존 기준 목소리와 통과한 호출어를 보존하고, 긴 앞뒤 무음을 정리한 입력으로 실패한 호출어만 제한된 횟수 안에서 자동 복구합니다. 검사 기준과 실제 검수 기록은 유지합니다."
+                "reason": ("받은 한국어 자료를 재사용하고 시험 모델용 한국어 비호출 목표를 500시간으로 조정합니다."
+                           if trial_change else
+                           call_recovery_update.get("reason") or "기존 기준 목소리와 통과한 호출어를 보존하고, 긴 앞뒤 무음을 정리한 입력으로 실패한 호출어만 제한된 횟수 안에서 자동 복구합니다. 검사 기준과 실제 검수 기록은 유지합니다."
                            if call_recovery_update else
                            "기존 후보와 선택·청취·확정 기록을 보존하고, 기준 목소리의 청취 필수 조건을 해제합니다. 기존 확정 기록은 변경하지 않습니다."
                            if candidate_update and candidate_update.get("kind") == "audited_reference_optional_listening_update" else
@@ -2335,6 +2447,7 @@ class StudioManager:
                 **({"audited_reference_candidate_update": candidate_update} if candidate_update else {}),
                 **({"audited_call_generation_recovery_update": call_recovery_update} if call_recovery_update else {}),
                 **({"reference_budget_change": budget_change} if budget_change else {}),
+                **({"trial_material_budget_change": trial_change} if trial_change else {}),
                 "preserves": ["project_settings", "completed_artifacts", "review_answers", "history"]}
 
     def _can_update_call_generation_recovery(self, state):
@@ -2523,6 +2636,7 @@ class StudioManager:
         """Explicit, audited compatibility rebind; never an implicit resume."""
         with self._lock:
             state = self._load(project_id)
+            self._finish_trial_material_budget_change(state)
             if state.get("status") == "completed":
                 return self.describe(state)  # Historical workflows are never rewritten for a UI update.
             if state.get("implementation_id") == self._implementation_id:
@@ -2546,6 +2660,18 @@ class StudioManager:
             before.write_bytes(self._path(project_id).read_bytes())
             receipt = directory / "receipt.json"
             prior_cuda_failure = self._legacy_cuda_failure(state)
+            trial_change = compatibility.get("trial_material_budget_change")
+            if trial_change:
+                project = Path(state["project"])
+                before_config = directory / "project_before.json"
+                before_config.write_bytes(project.read_bytes())
+                config = read_json(before_config)
+                config["targets"]["korean_hours"] = trial_change["korean_hours"]
+                after_config = directory / "project_after.json"
+                write_json(after_config, config)
+                trial_change = {**trial_change,
+                                "previous_config": {"path": str(before_config), "sha256": digest(before_config)},
+                                "updated_config": {"path": str(after_config), "sha256": digest(after_config)}}
             write_json(receipt, {"schema_version": 1, "kind": "compatible_workflow_update",
                 "migrated_at": now(), "old_implementation_id": state.get("implementation_id"),
                 "new_implementation_id": self._implementation_id, "config_sha256": state["config_sha256"],
@@ -2554,6 +2680,7 @@ class StudioManager:
                 "new_computation_sha256": self._execution_contract["computation_sha256"],
                 "remaining_stages": [entry["id"] for entry in state["plan"][state["index"]:]],
                 "history_sha256": identity(state.get("history", [])), "inputs_sha256": identity(state.get("inputs", {})),
+                **({"trial_material_budget_change": trial_change} if trial_change else {}),
                 **({"audited_acquisition_update": compatibility["audited_acquisition_update"]}
                    if compatibility.get("audited_acquisition_update") else {}),
                 **({"audited_refactor_update": compatibility["audited_refactor_update"]}
@@ -2630,6 +2757,14 @@ class StudioManager:
                 state["settings"]["train_references"] = budget_change["train_references"]
                 state.update(index=budget_change["resume_index"], status="paused", auto_continue=False,
                              error=None, next_action="이어서 진행하면 기존 음원은 유지하고 부족한 학습용 목소리만 추가합니다.")
+            if trial_change:
+                state["settings"]["korean_hours"] = trial_change["korean_hours"]
+                state["config_sha256"] = trial_change["updated_config"]["sha256"]
+                state["pending_trial_material_budget_change"] = {"path": str(receipt), "sha256": digest(receipt)}
+                if state.get("job"):
+                    state["last_job"], state["job"] = state["job"], None
+                state.update(status="paused", auto_continue=False, error=None,
+                             next_action="받은 자료를 재사용합니다. 이어서 진행하면 500시간 목표로 준비합니다.")
             state["implementation_id"] = self._implementation_id
             state["execution_contract"] = {**self._execution_contract,
                 "settings_sha256": identity(state["settings"]), "plan_sha256": identity(state["plan"])}
@@ -2641,6 +2776,7 @@ class StudioManager:
             if state.get("status") in ("running", "pausing"):
                 state.update(status="interrupted", auto_continue=False)
             self._save(state)
+            self._finish_trial_material_budget_change(state)
             return self.describe(state)
 
     def _verify_history(self, state):
@@ -3008,6 +3144,7 @@ class StudioManager:
               expected_evaluation_backend=None, expected_start_step=None):
         with self._lock:
             state = self._load(project_id)
+            self._finish_trial_material_budget_change(state)
             if expected_dependency_backend is not None or expected_evaluation_backend is not None:
                 index = state["index"]
                 stage = state["plan"][index]["id"] if index < len(state["plan"]) else None
@@ -3129,24 +3266,93 @@ class StudioManager:
         previous = state.get("job") or state.get("last_job")
         if not previous or self._job_alive(previous):
             return
-        # Only the exact identified previous worker may own recoverable locks.
         root = Path(state["project"]).parent
-        shared = Path(state.get("storage_workspace", self.workspace)) / "shared"
+        workspace = Path(state.get("storage_workspace", self.workspace))
+        shared = workspace / "shared"
         paths = _lock_paths(root)
         for pattern in ("*/.writer.lock", "downloads/*/.writer.lock", "downloads/common_rir/*/.writer.lock", "mit_rir/16khz/*/.writer.lock",
                         "automatic_sources_v3/parts/*/.writer.lock",
                         "automatic_sources_v3/parts/*/.canonical_lock/.writer.lock"):
             paths.extend(shared.glob(pattern))
-        for path in paths:
+        nested = self._automatic_download_locks(shared) if previous.get("stage") == "data_download" else {}
+        owners = {previous.get("pid"), self._worker_owner(previous).get("pid")} - {None}
+        for path in dict.fromkeys([*paths, *nested]):
             record = read_json(path)
-            owners = {previous.get("pid"), self._worker_owner(previous).get("pid")}
-            if record.get("pid") not in owners:
+            pid = record.get("pid")
+            job = previous if type(pid) is int and pid in owners else None
+            if job is None and path in nested:
+                job = self._archived_download_lock_job(root, workspace, nested[path], record)
+            if job is None:
                 raise ValueError("다른 작업의 자료 잠금이 남아 있습니다: " + str(path))
-            if process_identity(record["pid"]) is not None:
+            if process_identity(pid) is not None:
                 raise ValueError("잠금 소유 PID가 현재 살아 있습니다. 재사용된 PID라도 임의 해제하지 않습니다.")
             archive = root / ".studio" / "recovered_locks" / (identity(str(path)) + "_" + uuid.uuid4().hex + ".json")
-            write_json(archive, {"original": str(path), "record": record, "job": previous, "recovered_at": now()})
+            write_json(archive, {"original": str(path), "record": record, "job": job, "recovered_at": now()})
             path.unlink()
+
+    @staticmethod
+    def _automatic_download_locks(shared):
+        """Derive nested file locks from the pinned provider inventory, without walking audio."""
+        from .commercial_sources import _validate_resolution
+
+        locks = {}
+        for namespace in ("automatic_sources_v1", "automatic_sources_v2", "automatic_sources_v3"):
+            for resolution in shared.glob(namespace + "/parts/*/originals/source_resolution.json"):
+                if resolution.resolve() != resolution:
+                    continue
+                try:
+                    saved = read_json(resolution)
+                    _validate_resolution(saved)
+                except (OSError, ValueError, TypeError, KeyError):
+                    continue  # The acquisition step reports invalid provider data.
+                part = resolution.parent.parent
+                for asset in saved.get("assets", []) + saved.get("metadata_assets", []):
+                    output = resolution.parent / asset["path"]
+                    lock = output.parent / ("." + output.name + ".download") / ".writer.lock"
+                    if lock.is_file() and lock.resolve() == lock:
+                        locks[lock] = part
+                if namespace in ("automatic_sources_v2", "automatic_sources_v3"):
+                    for index in range(len(saved.get("assets", []))):
+                        lock = part / "audio" / f"part_{index:04d}" / ".writer.lock"
+                        if lock.is_file() and lock.resolve() == lock:
+                            locks[lock] = part
+        return locks
+
+    def _archived_download_lock_job(self, root, workspace, part, record):
+        """Use the recovered outer lock when a newer failure replaced last_job."""
+        pid, began = record.get("pid"), _timestamp(record.get("started_at"))
+        if type(pid) is not int or pid < 1 or began is None:
+            return None
+        outer_locks = {str(part / ".writer.lock"), str(part / ".canonical_lock" / ".writer.lock")}
+        for path in (root / ".studio" / "recovered_locks").glob("*.json"):
+            try:
+                evidence = read_json(path)
+                if evidence.get("original") not in outer_locks or evidence["record"]["pid"] != pid:
+                    continue
+                lower = _timestamp(evidence["record"].get("started_at"))
+                upper = _timestamp(evidence.get("recovered_at"))
+                if lower is None or upper is None or not lower <= began <= upper:
+                    continue
+                job = evidence["job"]
+                task_id = job["task_id"]
+                if job.get("stage") != "data_download" or not re.fullmatch(r"[0-9a-f]{32}", task_id):
+                    continue
+                directory = root / ".studio" / "jobs" / task_id
+                if directory != Path(job["directory"]) or directory.resolve() != directory:
+                    continue
+                request_path = directory / "request.json"
+                request = read_json(bound_file(root, {"path": request_path, "sha256": job["request_sha256"]}))
+                if (request.get("task_id") != task_id or request.get("stage") != "data_download"
+                        or Path(request["project"]) != root / "project.json" or Path(request["workspace"]) != workspace):
+                    continue
+                owner = self._worker_owner(job)
+                started = _timestamp(owner.get("started_at"))
+                if (owner.get("pid") == pid and owner.get("creation_identity")
+                        and started is not None and started <= lower and not self._job_alive(job)):
+                    return job
+            except (OSError, ValueError, TypeError, KeyError):
+                continue  # Insufficient evidence cannot authorize recovery.
+        return None
 
     def tick(self):
         with self._lock:
@@ -4094,14 +4300,18 @@ class StudioManager:
         required = self._reference_preparation_required(state)
         policy = state.get("reference_preparation_policy") or state["settings"].get("reference_preparation_policy")
         stage = state["plan"][state["index"]]["id"] if state["index"] < len(state["plan"]) else "completed"
-        operation = "stage" if state["settings"].get("reference_preparation_policy") == "initial_candidate_batches_v1" and stage in (
+        stage_policy = state["settings"].get("reference_preparation_policy") == "initial_candidate_batches_v1"
+        operation = "stage" if stage_policy and stage in (
             "frontend", "data_download", "data_review", "data_connect", "references", "references_review") else "helper"
         if policy != "initial_candidate_batches_v1":
             return {"policy": None, "required": False, "ready": True, "status": "completed", "operation": operation,
                     "rows": [], "done_groups": 20, "total_groups": 20,
                     "can_start": False, "can_pause": False, "can_resume": False}
         try:
-            raw = preparation_status(root, verify=False)
+            raw = preparation_status(root, verify=False,
+                train_candidates_per_group=state["settings"].get("reference_train_candidates_per_group"),
+                validation_goal=state.get("reference_validation_top_up",
+                    state["settings"].get("reference_validation_candidates_per_group") if stage_policy else None))
         except FileNotFoundError:
             raw = {}
         helper = state.get("reference_preparation_job") or {}
@@ -4116,6 +4326,8 @@ class StudioManager:
                  and (not helper or helper.get("status") == "completed")
                  and not (operation == "stage" and stage in ("references", "references_review")))
         status = "completed" if ready else helper.get("status") if helper else raw.get("status", "pending")
+        if state.get("reference_validation_top_up") and not ready and status == "completed":
+            status = "pending"
         if active:
             status = "pausing" if helper.get("status") == "pausing" or state.get("status") == "pausing" else "running"
         elif operation == "stage" and stage in ("references", "references_review") and state.get("status") in ("error", "interrupted"):
@@ -4130,9 +4342,10 @@ class StudioManager:
         rows = []
         for split, label in (("train", "학습용 목소리 후보"), ("validation", "공통 평가용 목소리 후보")):
             entry = values.get(split, {})
-            done = min(50, max(0, int(entry.get("completed", entry.get("done", 0)))))
-            rows.append({"split": split, "label": label, "done": done, "total": 50,
-                         "active": active and current_group.startswith(split + ":"), "completed": done == 50})
+            total = entry.get("total", 50)
+            done = min(total, max(0, int(entry.get("completed", entry.get("done", 0)))))
+            rows.append({"split": split, "label": label, "done": done, "total": total,
+                         "active": active and current_group.startswith(split + ":"), "completed": done == total})
         eligible = self._reference_review_required(state)
         error = helper.get("error")
         return {"policy": policy, "required": required, "ready": ready, "status": status, "operation": operation, "rows": rows,
@@ -4264,6 +4477,7 @@ class StudioManager:
             write_json(request_path, {"task_id": task_id, "kind": "reference_initial_candidate_preparation_v1",
                 "project": state["project"], "config_sha256": state["config_sha256"],
                 "implementation_id": self._implementation_id, "originals": originals,
+                **({"validation_goal": state["reference_validation_top_up"]} if state.get("reference_validation_top_up") else {}),
                 "migrations": state.get("migrations", []),
                 "pause_path": str(directory / "pause.json")})
             log_path = directory / "output.log"
@@ -4298,7 +4512,8 @@ class StudioManager:
             return self.describe(state)
 
     def _reference_candidate_load(self, state, originals):
-        from .reference_candidates import create_candidate_review, ingest_candidate_batch, validate_candidate_review
+        from .reference_candidates import (WINDOW_REQUEST_KIND, create_candidate_review, ingest_candidate_batch,
+                                           validate_candidate_review)
 
         root, path = Path(state["project"]).parent, self._reference_candidate_path(state)
         try:
@@ -4309,6 +4524,8 @@ class StudioManager:
         if self._reference_preparation_job_alive(state):
             return saved  # The preparation worker is the exclusive ledger writer.
         job = saved.get("job") or {}
+        if job.get("kind") == WINDOW_REQUEST_KIND and job.get("status") in ("running", "failed"):
+            return self._load_reference_window(state, root, path, saved, job)
         if job.get("status") != "running" or self._reference_review_running(job):
             return saved
         directory = (root / ".studio/reference-candidates/jobs" / job["task_id"]).resolve()
@@ -4337,6 +4554,65 @@ class StudioManager:
                        message="후보 생성이 중단되었습니다. 후보 더 뽑기로 남은 후보를 이어서 생성하세요.")
         self._children.pop(job["task_id"], None)
         write_json(path, saved)
+        return saved
+
+    def _load_reference_window(self, state, root, ledger, saved, job):
+        """Reopen published pages of an older two-page job using its receipts."""
+        from .reference_candidates import (BATCH_SIZE, WINDOW_REQUEST_KIND, _candidate_request_pages,
+                                           ingest_candidate_batch)
+
+        jobs = (root / ".studio/reference-candidates/jobs").resolve()
+        directory = (jobs / job["task_id"]).resolve()
+        if directory.parent != jobs or directory != Path(job["directory"]).resolve():
+            raise ValueError("기준 목소리 후보 작업의 저장 위치가 다릅니다.")
+        request_path = bound_file(root, {"path": directory / "request.json", "sha256": job["request_sha256"]})
+        request = read_json(request_path)
+        if (request.get("kind") != WINDOW_REQUEST_KIND or request.get("task_id") != job["task_id"]
+                or request.get("project") != state["project"] or request.get("config_sha256") != state["config_sha256"]):
+            raise ValueError("기준 목소리 후보 생성 요청이 현재 모델과 다릅니다.")
+        pages = _candidate_request_pages(directory, request)
+        plans = [plan for _, plan in pages]
+        if (plans[0]["batch_id"] != job.get("first_page")
+                or any(plan.get("group_key") != job["group"]
+                       or plan not in saved["batches"].get(job["group"], []) for plan in plans)):
+            raise ValueError("추가 후보의 분류 또는 묶음 연결이 다릅니다.")
+        bindings = []
+        for output, plan in pages:
+            result_path = output.parent / "result.json"
+            if not result_path.exists():
+                break
+            if not result_path.resolve().is_relative_to(directory):
+                raise ValueError("기준 목소리 후보 결과의 저장 위치가 다릅니다.")
+            result = read_json(result_path)
+            rows = result.get("candidates", [])
+            if (result.get("task_id") != job["task_id"] or result.get("batch_id") != plan["batch_id"]
+                    or result.get("request_sha256") != job["request_sha256"] or len(rows) != BATCH_SIZE
+                    or {row["candidate_id"] for row in rows} != {item["candidate_id"] for item in plan["candidates"]}):
+                raise ValueError("보여줄 기준 목소리 후보 묶음이 실행 요청과 다릅니다.")
+            if not all(saved["candidates"].get(row["candidate_id"]) == row for row in rows):
+                ingest_candidate_batch(root, saved, plan, rows)
+            bindings.append({"path": result_path.relative_to(root).as_posix(), "sha256": digest(result_path)})
+
+        result_path = directory / "result.json"
+        if not result_path.exists():
+            if job["status"] == "running" and self._reference_review_running(job):
+                return saved
+            job.update(status="failed", resumable=False,
+                       message="이전 후보 작업이 중단됐습니다. 저장된 후보를 검수하거나 후보를 새로 생성하세요.")
+            return saved
+        if not result_path.resolve().is_relative_to(directory):
+            raise ValueError("기준 목소리 후보 결과의 저장 위치가 다릅니다.")
+        result = read_json(result_path)
+        if result.get("task_id") != job["task_id"] or result.get("request_sha256") != job["request_sha256"]:
+            raise ValueError("기준 목소리 후보 생성 결과가 실행 요청과 다릅니다.")
+        if result.get("error"):
+            job.update(status="failed", resumable=False, message=str(result["error"]))
+            return saved
+        if len(bindings) != 2 or result.get("pages") != bindings:
+            raise ValueError("기준 목소리 후보 두 묶음의 저장 기록이 다릅니다.")
+        saved["job"] = None
+        self._children.pop(job["task_id"], None)
+        write_json(ledger, saved)
         return saved
 
     def _launch_reference_candidates(self, state, saved, group, originals):
@@ -4908,7 +5184,7 @@ class StudioManager:
             # become browser error details.
             raise ValueError("결과 음원 참조를 확인할 수 없습니다. 원본 음원과 완료 기록을 확인하세요.") from None
 
-    def _history_download_files(self, state, result, *, planned=False):
+    def _history_download_files(self, state, result, *, planned=False, recover_groups=()):
         """List planned or verified files without opening the downloads.
 
         Byte counts describe the verified material, including cache reuse. They
@@ -4940,6 +5216,11 @@ class StudioManager:
             if policy["official_noise_acquisition_policy"]:
                 from .official_music import official_music_preview
                 recipe["official_music_bytes"] = official_music_preview()["selected_payload_bytes"]
+            if state["preset"] != "check" and policy["material_acquisition_policy"] in ("automatic_v2", "automatic_v3"):
+                from .studio_data import _automatic_space_plan
+                space = _automatic_space_plan(state["preset"], material_acquisition_policy=policy["material_acquisition_policy"],
+                                              fma_acquisition_policy=policy["fma_acquisition_policy"])
+                recipe["yodas2_download_bytes_per_hour"] = space["download_forecast_bytes_per_hour"]["yodas2"]
             self._history_download_plans[key] = recipe
         recipe = self._history_download_plans[key]
         shared = Path(state.get("storage_workspace", self.workspace)) / "shared"
@@ -5013,8 +5294,12 @@ class StudioManager:
                          directory / "common_rir" / asset["filename"])
         music = result.get("official_music_preparation", {}).get("receipt")
         if planned and recipe.get("official_music_bytes"):
-            files_out.append(item("official_music", "소음 증강 음악 · FMA", "official_music",
-                "소음 증강 음악 · FMA", total=recipe["official_music_bytes"]))
+            size = recipe["official_music_bytes"]
+            row = item("official_music", "소음 증강 음악 · FMA", "official_music",
+                       "소음 증강 음악 · FMA", total=size)
+            if "official_music" in recover_groups and self._official_music_is_cached(state, shared):
+                row.update(done=size, cache_candidate=True)
+            files_out.append(row)
         elif music:
             size = None
             try:
@@ -5035,19 +5320,23 @@ class StudioManager:
             if inventory.get("source_url") != expected_url or len(entries) != recipe["additional_download"]["files"]:
                 raise ValueError("저장된 공간 울림 자료 목록이 다릅니다.")
             size, completed = 0, 0
-            for row in () if planned else entries:
+            for row in entries if not planned or "mit_rir" in recover_groups else ():
                 target = shared / "mit_rir" / row["path"]
                 try:
                     record = self._history_read(state, target.with_name(target.name + ".receipt.json"))
-                    if (record.get("completed_at") and record.get("bytes") == row["size"]
-                            and record.get("sha256") == row.get("lfs", {}).get("oid")):
+                    if (isinstance(record, dict) and record.get("completed_at") and record.get("bytes") == row["size"]
+                            and record.get("sha256") == row.get("lfs", {}).get("oid")
+                            and (not planned or target.is_file() and target.stat().st_size == row["size"])):
                         completed += 1
                         size += record["bytes"]
                 except (ValueError, KeyError, OSError):
                     continue
             total = sum(row["size"] for row in entries)
-            files_out.append(item("mit_rir", "학습용 공간 울림 · MIT RIR", "mit_rir", "학습용 공간 울림 · MIT RIR",
-                size if completed else None, total, complete=completed == len(entries)))
+            row = item("mit_rir", "학습용 공간 울림 · MIT RIR", "mit_rir", "학습용 공간 울림 · MIT RIR",
+                       size if completed else None, total, complete=completed == len(entries))
+            if planned and completed:
+                row.update(done=size, cache_candidate=completed == len(entries))
+            files_out.append(row)
         except (ValueError, KeyError, OSError):
             files_out.append(item("mit_rir", "학습용 공간 울림 · MIT RIR", "mit_rir", "학습용 공간 울림 · MIT RIR"))
         automatic = result.get("automatic_source_preparation", {})
@@ -5056,21 +5345,72 @@ class StudioManager:
             components = _automatic_source_plan(state["preset"], settings["generic_hours"], settings["korean_hours"])["components"]
             for component in components:
                 identifier = "automatic:" + component["id"]
-                files_out.append(item(identifier, component["name"], identifier, component["name"],
-                    total=component["target_hours"], unit="hours"))
+                target = component["target_hours"]
+                row = item(identifier, component["name"], identifier, component["name"], total=target, unit="hours")
+                rate = recipe.get("yodas2_download_bytes_per_hour")
+                if component["id"] == "yodas2" and rate is not None and target > 0:
+                    row["estimated_download_bytes"] = math.ceil(target * rate)
+                files_out.append(row)
         targets = {row["id"]: row["target_hours"] for row in result.get("automatic_source_plan", {}).get("components", [])}
         for component, actual in automatic.get("component_actual_hours", {}).items():
             target = targets.get(component)
-            files_out.append(item("automatic:" + component, component, "automatic:" + component,
-                "학습용 비호출 · " + component, actual, target, unit="hours", complete=target is not None and actual >= target))
+            label = "한국어 웹 음성" if component == "yodas2" else component
+            row = item("automatic:" + component, label, "automatic:" + component,
+                "학습용 비호출 · " + label, actual, target, unit="hours", complete=target is not None and actual >= target)
+            archive_bytes = automatic.get("component_verified_archive_bytes", {}).get(component)
+            if type(archive_bytes) is int and archive_bytes >= 0:
+                row["verified_archive_bytes"] = archive_bytes
+            files_out.append(row)
         return files_out
+
+    def _official_music_is_cached(self, state, shared):
+        """Use the pinned receipt and file sizes for the download display."""
+        from .official_music import POLICY, _destination, official_music_catalog
+
+        directory = shared / "official_music_selective_v1"
+        receipts = sorted(directory.glob("receipt_*.json"), key=lambda path: path.name)
+        if not receipts:
+            return False
+        catalog = official_music_catalog()
+        request = {"policy": POLICY, "catalog_sha256": identity(catalog)}
+        members = [(row, _destination(shared, key, row)) for key, source in catalog["archives"].items()
+                   for row in source["members"]]
+        expected = {str(path): row for row, path in members}
+        for path in receipts:
+            try:
+                receipt = self._history_read(state, path)
+                entries = receipt.get("files") if isinstance(receipt, dict) else None
+                if not isinstance(entries, list):
+                    continue
+                if (receipt.get("kind") == POLICY and receipt.get("request") == request and receipt.get("completed_at")
+                        and path.stem == "receipt_" + identity(receipt) and len(entries) == len(expected)
+                        and {entry["path"]: {key: value for key, value in entry.items() if key != "path"}
+                             for entry in entries} == expected):
+                    return all(file.is_file() and file.stat().st_size == row["size_bytes"] for row, file in members)
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+        return False
+
+    def _saved_automatic_download_hours(self, state):
+        policy = state["settings"].get("material_acquisition_policy")
+        if policy not in ("automatic_v1", "automatic_v2", "automatic_v3"):
+            return {}
+        path = Path(state["project"]).parent / ".studio" / "materials" / (
+            "automatic_sources_" + policy.removeprefix("automatic_")) / "progress.json"
+        try:
+            checkpoint = self._history_read(state, path)
+        except (OSError, ValueError):
+            return {}
+        hours = checkpoint.get("component_actual_hours", {}) if isinstance(checkpoint, dict) else {}
+        if not isinstance(hours, dict):
+            return {}
+        return {key: value for key, value in hours.items()
+                if type(value) in (int, float) and math.isfinite(value) and value >= 0}
 
     def _live_download_files(self, state, record, *, running):
         """Keep planned rows visible through preflight, transfer and pause."""
-        planned = self._history_download_files(state, {}, planned=True)
         files = record.get("files") if record.get("stage") == "data_download" else None
-        if not isinstance(files, list) or not files:
-            return planned
+        files = files if isinstance(files, list) else []
         current = {row["id"]: row for row in files if isinstance(row, dict) and isinstance(row.get("id"), str)}
         mit = [current.pop(identifier) for identifier, row in list(current.items()) if row.get("group") == "mit_rir"]
         if mit:
@@ -5085,13 +5425,27 @@ class StudioManager:
                 amounts = [row.get(key) for row in mit]
                 return sum(amounts) if all(type(value) is int and value >= 0 for value in amounts) else None
             current["mit_rir"] = {"id": "mit_rir", "state": status, "unit": "bytes",
-                "done": total_for("done"), "total": total_for("total")}
+                "done": total_for("done"), "total": total_for("total"),
+                **({"connection_failed": True} if any(row.get("connection_failed") for row in mit) else {})}
+        recover_groups = {key for key in ("official_music", "mit_rir")
+                          if current.get(key, {}).get("state") not in ("reused", "complete", "failed")}
+        planned = self._history_download_files(state, {}, planned=True, recover_groups=recover_groups)
+        saved_hours = self._saved_automatic_download_hours(state) if any(row.get("unit") == "hours" for row in planned) else {}
         merged = []
         for row in planned:
             live = current.pop(row["id"], {})
             if live.get("deferred") and live.get("unit") is None:
                 live = {}
-            merged.append({**row, **live, "label": row["label"], "group_label": row["group_label"]})
+            if row.get("unit") == live.get("unit") == "hours":
+                live = {**live, "total": row["total"], "target_hours": row["total"]}
+            combined = {**row, **live, "label": row["label"], "group_label": row["group_label"]}
+            if row["id"] in recover_groups and row["done"] > (combined.get("done") or 0):
+                combined.update(done=row["done"], total=row["total"])
+            if row.get("unit") == "hours":
+                hours = saved_hours.get(row["id"].removeprefix("automatic:"))
+                if hours is not None and hours > (combined.get("done") or 0):
+                    combined.update(done=hours, prepared_hours=hours)
+            merged.append(combined)
         merged.extend(current.values())
         if not running:
             merged = [{**row, "network_bytes": 0, "bytes_per_second": None, "eta_seconds": None} for row in merged]
@@ -5442,6 +5796,48 @@ class StudioManager:
         except (OSError, TypeError, ValueError):
             return {}
 
+    @staticmethod
+    def _archive_job_progress(state, job, filename, kind):
+        """Read display-only telemetry bound to the current download request."""
+        task = job.get("task_id")
+        if job.get("stage") != "data_download" or not isinstance(task, str) or not re.fullmatch(r"[0-9a-f]{32}", task):
+            return None
+        directory = Path(state["project"]).parent.resolve() / ".studio/jobs" / task
+        path = directory / filename
+        try:
+            if path.stat().st_size > 4096:
+                return None
+            record = read_json(path)
+            if (not isinstance(record, dict) or record.get("kind") != kind
+                    or record.get("task_id") != task or not job.get("request_sha256")
+                    or record.get("request_sha256") != job["request_sha256"]):
+                return None
+            return record
+        except (OSError, TypeError, ValueError):
+            return None
+
+    def _archive_batch_progress(self, state, job):
+        record = self._archive_job_progress(state, job, "archive_batch_progress.json", "studio_archive_batch_progress_v1") or {}
+        updated = _timestamp(record.get("updated_at"))
+        if updated is None or not -2 <= time.time() - updated <= 12:
+            return None
+        fields = {key: record.get(key) for key in ("completed", "total", "done_bytes", "total_bytes")}
+        if (not all(type(value) is int for value in fields.values())
+                or not 0 <= fields["completed"] <= fields["total"] <= 10000 or fields["total"] == 0
+                or not 0 <= fields["done_bytes"] <= fields["total_bytes"] or fields["total_bytes"] == 0):
+            return None
+        return fields
+
+    def _archive_prep_progress(self, state, job):
+        record = self._archive_job_progress(state, job, "archive_prep_progress.json", "studio_archive_prep_progress_v1") or {}
+        pid, identity_value = record.get("controller"), record.get("controller_identity")
+        status = record.get("status")
+        if (status not in ("checking_archive", "extracting", "checking_extracted", "converting", "checking_audio")
+                or type(pid) is not int or pid < 1 or not isinstance(identity_value, str)
+                or not identity_value or process_identity(pid) != identity_value):
+            return None
+        return "preparing_ahead" if status == "checking_archive" else status
+
     def _progress_eta(self, state, job, progress):
         return estimate_progress_eta(state, job, progress, self._rates)
 
@@ -5568,8 +5964,29 @@ class StudioManager:
             return self._read_optional_progress(path, progress_scope, view)
 
         material_progress = Path(state["project"]).parent / ".studio" / "progress.json"
-        download_record = (read_progress(material_progress)
-                           if "data_download" in (stage["id"], job.get("stage")) else {})
+        download_record = {}
+        if "data_download" in (stage["id"], job.get("stage")):
+            previous_scope, previous = self._progress_snapshots.get(material_progress, (None, {}))
+            download_record = read_progress(material_progress)
+            started = _timestamp(job.get("started_at")) if job.get("stage") == "data_download" else None
+
+            def from_download_attempt(record):
+                updated = _timestamp(record.get("updated_at"))
+                return (record.get("stage") == "data_download" and (started is None or updated is not None and updated >= started)
+                        and record.get("task_id") in (None, progress_scope[1]))
+
+            def has_download_files(record):
+                return from_download_attempt(record) and isinstance(record.get("files"), list) and bool(record["files"])
+
+            if not has_download_files(download_record) and previous_scope == progress_scope and has_download_files(previous):
+                # Keep the current attempt's rows when a poll lands on a phase-only update.
+                self._progress_snapshots[material_progress] = progress_scope, previous
+                if from_download_attempt(download_record):
+                    download_record = {**download_record, "files": previous["files"]}
+                else:
+                    download_record = previous
+            elif not from_download_attempt(download_record):
+                download_record = {}
         owned_progress = self._owned_task_progress(state, view) if job else {}
         if state.get("status") != "running":
             self._rates.pop(state["id"], None)
@@ -5659,7 +6076,7 @@ class StudioManager:
         timing = self._timing(state)
         view.update(directory=str(Path(state["project"]).parent), stage=stage, stage_id=stage["id"],
                     settings={key: state["settings"][key] for key in (
-                        "originals", "rounds", "updates", "generic_hours", "korean_hours",
+                        "originals", "rounds", "updates", "generic_hours", "korean_hours", "call_duration_s",
                         "train_references", "validation_references", "validation_originals",
                         "hard_originals", "hard_samples_per_phrase", "hard_review_policy", "pilot_review_policy", "noise_material_policy", "reference_selection_policy", "reference_preparation_policy")
                         if key in state["settings"]},
@@ -5822,6 +6239,13 @@ class StudioManager:
         if stage["id"] in ("frontend", "data_download", "data_review", "data_connect"):
             view["download_files"] = completed_downloads.get("files") or self._live_download_files(
                 state, download_record, running=job.get("stage") == "data_download" and view.get("process_alive", False))
+            if stage["id"] == "data_download" and view.get("process_alive"):
+                batch = self._archive_batch_progress(state, job)
+                preparing = self._archive_prep_progress(state, job)
+                if batch or preparing:
+                    overrides = {"archive_batch": batch} if batch else {"archive_preparation_status": preparing}
+                    view["download_files"] = [{**row, **overrides} if row["id"] == "automatic:yodas2" else row
+                                              for row in view["download_files"]]
         download_files = view.get("download_files", completed_downloads.get("files", ()))
         if stage["id"] == "data_download" and download_files:
             view["download_prepared_groups"] = prepared_download_groups(

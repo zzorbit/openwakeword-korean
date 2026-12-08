@@ -87,6 +87,38 @@ def prepare(setup, **overrides):
         max_extract_bytes=overrides.get("retained", 1024**2))
 
 
+def test_archive_transfer_reports_the_pinned_size_and_network_progress(setup):
+    directory, resolution, _, transport = setup
+    asset = resolution["assets"][0]
+    transport.interrupt_once = asset["source_url"]
+    events = []
+    module._asset_file(asset, directory, events.append, report_archive=True)
+    transfers = [event["archive_transfer"] for event in events]
+    assert all(row["total"] == asset["size_bytes"] for row in transfers)
+    assert any(row["status"] == "retrying" and 0 < row["done"] < row["total"] for row in transfers)
+    assert transfers[-1]["status"] == "preparing"
+    assert transfers[-1]["done"] == asset["size_bytes"]
+    assert transfers[-1]["bytes_per_second"] is None
+
+
+def test_yodas2_staged_download_precedes_extraction_and_retains_ownership(tmp_path, monkeypatch):
+    resolution, payloads = make_resolution([archive_bytes({"corpus/a.flac": b"raw"})], source_id="yodas2")
+    transport = Transport(payloads)
+    monkeypatch.setattr(requests, "get", transport.get)
+    directory = tmp_path / "compact"
+    limits = {"max_download_bytes": resolution["total_bytes"], "max_extract_bytes": 1024**2}
+    archive = directory / "originals" / resolution["assets"][0]["path"]
+
+    module.prepare_compact_source(resolution, directory, **limits, download_only=True)
+    assert archive.is_file() and (directory / "downloads/part_0000.json").is_file()
+    assert not list((directory / "audio").iterdir())
+    assert not (directory / "compact_receipt.json").exists()
+    monkeypatch.setattr(requests, "get", lambda *a, **k: pytest.fail("Staged data must not download twice"))
+    result = module.prepare_compact_source(resolution, directory, **limits)
+    assert result["retired_archive_bytes"] == resolution["assets"][0]["size_bytes"]
+    assert not archive.exists()
+
+
 def test_exact_members_and_stable_resume_without_archives_or_network(setup, monkeypatch):
     directory, resolution, raw, transport = setup
     result = prepare(setup)
@@ -326,8 +358,8 @@ def test_new_archive_becoming_shared_before_acquisition_is_preserved(setup, monk
     directory, resolution, _, _ = setup
     real = module._asset_file
     external = directory.parent / "external-original.tar"
-    def materialize(asset, originals, progress=None):
-        record = real(asset, originals, progress)
+    def materialize(asset, originals, progress=None, **options):
+        record = real(asset, originals, progress, **options)
         if asset in resolution["assets"]:
             os.link(record["path"], external)
         return record

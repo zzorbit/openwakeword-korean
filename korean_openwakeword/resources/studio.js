@@ -222,6 +222,8 @@
       if (raw === "" || raw === null || raw === undefined) continue;
       const value = Number(raw);
       if (!Number.isFinite(value) || value < (integerKeys.has(key) ? 1 : 0) || (integerKeys.has(key) && !Number.isInteger(value))) throw new Error("세부 설정의 수량과 시간을 확인하세요.");
+      if (key === "call_duration_s" && (value <= 0 || value > 8))
+        throw new Error("호출어 발음 길이는 0초 초과, 8초 이하로 입력하세요.");
       advanced[key] = value;
     }
     if (Object.keys(advanced).length) result.advanced = advanced;
@@ -461,7 +463,9 @@
     return "이전 평가가 중단됐습니다. 저장된 연산 장치로 다시 시작하려면 재개를 누르세요.";
   }
   function creationBody() {
-    return requestBody({ wakeword: $("wakeword").value, advanced: { positive_originals: $("adv-originals").value, augmentation_rounds: $("adv-rounds").value, updates: $("adv-updates").value, generic_hours: $("adv-generic").value, korean_hours: $("adv-korean").value } }, selectedPreset);
+    return requestBody({ wakeword: $("wakeword").value, advanced: { positive_originals: $("adv-originals").value,
+      augmentation_rounds: $("adv-rounds").value, updates: $("adv-updates").value, generic_hours: $("adv-generic").value,
+      korean_hours: $("adv-korean").value, call_duration_s: $("adv-call-duration").value } }, selectedPreset);
   }
   function locationReady(body) {
     try { return Boolean(modelLocation.directory) && modelLocation.key === JSON.stringify(body || creationBody()); }
@@ -573,7 +577,12 @@
       return components.map(item => {
         const provider = providers[item.provider] || [item.name || item.provider, "목표량 자동 선정", undefined];
         const amount = item.target_hours * target / total;
-        return forecast(source(provider[0], provider[1], `준비 목표 ${hours(amount)}`, amount * 3600, { source_url: item.source_url || provider[2] }), item.provider, amount);
+        const batch = item.provider === "yodas2" ? recipe.yodas2_initial_batch : null;
+        const batchBytes = batch?.target_hours === amount && Number.isSafeInteger(batch.archive_bytes) && batch.archive_bytes > 0
+          ? batch.archive_bytes : undefined;
+        const entry = source(provider[0], provider[1], `준비 목표 ${hours(amount)}`, amount * 3600,
+          { source_url: item.source_url || provider[2] }, batchBytes);
+        return batchBytes === undefined ? forecast(entry, item.provider, amount) : entry;
       });
     };
     const automaticGeneric = automaticSources("generic_negative", genericHours), automaticKorean = automaticSources("korean_negative", koreanHours);
@@ -1619,7 +1628,7 @@
       $("coverage-tab-" + view).addEventListener("keydown", event => navKeys(event, ["training", "evaluation"], "coverage-tab-", select));
     }
     $("create-form").addEventListener("submit", create);
-    for (const id of ["adv-originals", "adv-rounds", "adv-updates", "adv-generic", "adv-korean"]) $(id).addEventListener("input", () => { renderRecipe(); previewLocation(); });
+    for (const id of ["adv-originals", "adv-rounds", "adv-updates", "adv-generic", "adv-korean", "adv-call-duration"]) $(id).addEventListener("input", () => { renderRecipe(); previewLocation(); });
     $("wakeword").addEventListener("input", event => { if (!event?.isComposing) previewLocation(); });
     $("wakeword").addEventListener("compositionend", previewLocation);
     $("input-form").addEventListener("submit", submitInput);

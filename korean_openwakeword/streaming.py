@@ -3,6 +3,7 @@ from collections import OrderedDict, namedtuple
 from contextlib import contextmanager
 import json
 import math
+from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
@@ -24,6 +25,7 @@ class VerifiedAudioFiles:
     def __init__(self, max_files=None):
         self._files = {}
         self._max_files = max_files
+        self._declared_paths = {} if max_files is None else None
 
     @staticmethod
     def _identity(path):
@@ -37,6 +39,8 @@ class VerifiedAudioFiles:
         path = resolved(root, row["path"])
         key = str(path), row["sha256"]
         before = self._identity(path)
+        if self._declared_paths is not None:
+            self._declared_paths[Path(root) / row["path"]] = before
         cached = self._files.get(key)
         if cached is not None and cached[0] == before:
             return path, cached[1]
@@ -53,8 +57,19 @@ class VerifiedAudioFiles:
             self._files[key] = after, info
         return checked, info
 
+    def unchanged(self):
+        """Check the identities needed to reuse a complete project audit."""
+        if self._declared_paths is None:
+            return False
+        try:
+            return all(self._identity(path) == stamp for path, stamp in self._declared_paths.items())
+        except OSError:
+            return False
+
     def clear(self):
         self._files.clear()
+        if self._declared_paths is not None:
+            self._declared_paths.clear()
 
 
 def _key(value):
@@ -150,13 +165,18 @@ class ManifestIndex:
             self._cache(self.sources, key, source_id)
         self.db.execute("INSERT INTO intervals VALUES (?,?,?)", (source_id, start, end))
 
-    def unique_hours(self, pool):
+    def coverage_sources(self, pool):
+        return self.db.execute("SELECT COUNT(*) FROM sources WHERE pool=?", (pool,)).fetchone()[0]
+
+    def unique_hours(self, pool, *, source_checked=None):
         seconds = 0.0
         for (source_id,) in self.db.execute("SELECT id FROM sources WHERE pool=? ORDER BY id", (pool,)):
             end = -math.inf
             for a, b in self.db.execute("SELECT start,end FROM intervals WHERE source_id=? ORDER BY start,end", (source_id,)):
                 seconds += max(0, b - max(a, end))
                 end = max(end, b)
+            if source_checked is not None:
+                source_checked()
         return seconds / 3600
 
     def file_info(self, key, inspect):

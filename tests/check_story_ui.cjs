@@ -1608,6 +1608,92 @@ async function main() {
     assert.notEqual(rows[0].querySelector(".story-progress-indicator").dataset.status,"complete");
     assert.equal(hasActiveDownloadSpinner(rows[0]),false);
   });
+  await test("Korean web audio shows accumulated bytes without repeating prepared hours", () => {
+    const project = checkpointProject("running", "running");
+    project.stage_id = "data_download";
+    const mib = 1024 ** 2;
+    const yodas = { id: "automatic:yodas2", label: "한국어 웹 음성", group: "automatic:yodas2",
+      state: "downloading", unit: "hours", done: 5, total: 500, verified_archive_bytes: 512 * mib,
+      estimated_download_bytes: 70_000_000_000,
+      archive_transfer: { status: "downloading", done: 64 * mib, total: 256 * mib, bytes_per_second: 4 * mib } };
+    project.download_files = [yodas];
+    const p = page(project), row = historyRowByLabel(p.shell, "한국어 웹 음성"), bar = row.querySelector("progress");
+    assert.equal(bar.value / bar.max, 0.01);
+    assert.equal(row.querySelector(".story-history-line").children[1].textContent, "500시간");
+    assert.match(textOf(row), /576 MiB \/ 약 65\.2 GiB · 다운로드 중 · 4 MiB\/초/);
+    assert.doesNotMatch(textOf(row), /확보|현재 묶음|256 MiB/);
+    yodas.archive_transfer = { status: "checking", done: null, total: 256 * mib };
+    p.ui.render();
+    assert.match(textOf(row), /512 MiB \/ 약 65\.2 GiB · 파일 확인 중/);
+    yodas.archive_transfer = { status: "preparing", done: 256 * mib, total: 256 * mib };
+    p.ui.render();
+    assert.match(textOf(row), /768 MiB \/ 약 65\.2 GiB · 검증·전처리 중/);
+    assert.doesNotMatch(textOf(row), /MiB\/초/);
+    assert.equal(bar.value / bar.max, 0.01);
+    assert.equal(hasActiveDownloadSpinner(row), true);
+    yodas.archive_transfer = null; yodas.verified_archive_bytes = 768 * mib;
+    yodas.done = 9; p.ui.render();
+    assert.match(textOf(row), /768 MiB \/ 약 65\.2 GiB/);
+    assert.doesNotMatch(textOf(row), /확보|현재 묶음|검증·전처리 중/);
+    yodas.done = 503.528; yodas.state = "complete";
+    yodas.archive_transfer = { status: "preparing", done: 256 * mib, total: 256 * mib };
+    project.download_prepared_groups = ["automatic:yodas2"];
+    p.ui.render();
+    assert.equal(row.querySelector(".story-history-note-detail").textContent, "768 MiB / 768 MiB");
+  });
+  await test("a live Korean archive batch shows archive count and byte progress instead of old preparation", () => {
+    const project = checkpointProject("running", "running");
+    project.stage_id = "data_download";
+    const gib = 1024 ** 3;
+    const yodas = { id: "automatic:yodas2", label: "한국어 웹 음성", group: "automatic:yodas2",
+      state: "downloading", unit: "hours", done: 184, total: 500, verified_archive_bytes: 50 * gib,
+      archive_transfer: { status: "preparing", done: gib, total: gib },
+      archive_batch: { completed: 30, total: 63, done_bytes: 46 * gib, total_bytes: 86 * gib } };
+    project.download_files = [yodas];
+    const p = page(project), row = historyRowByLabel(p.shell, "한국어 웹 음성"), bar = row.querySelector("progress");
+    assert.match(textOf(row), /46 GiB \/ 86 GiB · 일괄 다운로드 중 · 30 \/ 63묶음/);
+    assert.equal(row.querySelector(".story-history-line").children[1].textContent, "500시간");
+    assert.doesNotMatch(textOf(row), /검증·전처리 중/);
+    assert.equal(bar.value / bar.max, 46 / 86);
+    assert.equal(hasActiveDownloadSpinner(row), true);
+    yodas.archive_batch = { ...yodas.archive_batch, completed: 31, done_bytes: 47 * gib };
+    p.ui.render();
+    assert.match(textOf(row), /47 GiB \/ 86 GiB.*31 \/ 63묶음/);
+    delete yodas.archive_batch;
+    p.ui.render();
+    assert.match(textOf(row), /검증·전처리 중/);
+    assert.doesNotMatch(textOf(row), /확보/);
+  });
+  await test("Korean archive phases retain accepted hours and a plausible total", () => {
+    const project = checkpointProject("running", "running");
+    project.stage_id = "data_download";
+    const gib = 1024 ** 3;
+    const yodas = { id: "automatic:yodas2", label: "한국어 웹 음성", group: "automatic:yodas2",
+      state: "downloading", unit: "hours", done: 400, total: 500, verified_archive_bytes: 100 * gib,
+      estimated_download_bytes: 65 * gib, archive_transfer: { status: "preparing", done: gib, total: gib } };
+    project.download_files = [yodas];
+    const p = page(project), row = historyRowByLabel(p.shell, "한국어 웹 음성");
+    for (const [status, label] of [["checking_archive", "압축 파일 검증 중"], ["extracting", "압축 해제 중"],
+      ["checking_extracted", "압축 해제 자료 검증 중"], ["converting", "음원 변환 중"],
+      ["checking_audio", "음원 품질 검사 중"]]) {
+      yodas.archive_preparation_status = status;
+      p.ui.render();
+      assert.ok(textOf(row).includes(label));
+      assert.equal(row.querySelector(".story-history-line").children[1].textContent, "500시간");
+      assert.match(textOf(row), /101 GiB \/ 약 125 GiB/);
+      assert.doesNotMatch(textOf(row), /확보/);
+      assert.equal(hasActiveDownloadSpinner(row), true);
+    }
+    yodas.archive_preparation_status = null;
+    yodas.archive_transfer = null;
+    yodas.verified_archive_bytes = 125 * gib;
+    yodas.done = 500;
+    yodas.state = "complete";
+    project.download_prepared_groups = ["automatic:yodas2"];
+    p.ui.render();
+    assert.match(textOf(row), /125 GiB \/ 125 GiB/);
+    assert.equal(hasActiveDownloadSpinner(row), false);
+  });
   await test("parallel downloads retain each active file hash gauge until verification or the attempt changes", () => {
     const project = checkpointProject("running", "running");
     project.stage_id = "data_download";
@@ -3013,11 +3099,16 @@ async function main() {
   await test("reference preparation stage retains normal pause and download release while helper errors remain visible", async()=>{
     const project=navigationProject("downloads");project.reference_preview={...project.reference_preview,candidate_selection:true,review_required:false};
     project.reference_preparation={...preparationProject().reference_preparation,operation:"stage",can_start:false,
-      rows:[{split:"train",label:"학습용 목소리 후보",done:0,total:50,active:false,completed:false},{split:"validation",label:"공통 평가용 목소리 후보",done:0,total:50,active:false,completed:false}]};
+      rows:[{split:"train",label:"학습용 목소리 후보",done:0,total:300,active:false,completed:false},
+        {split:"validation",label:"공통 평가용 목소리 후보",done:0,total:100,active:false,completed:false}]};
     const p=page(project);assert.equal(p.shell.dataset.step,"downloads");assert.equal(p.next.disabled,false);
     await p.next.fire("click");assert.equal(p.calls.filter(call=>call==="resume").length,1,"the download boundary still explicitly starts normal preparation stages");
     p.state.busy=false;project.status="running";project.stage_id="references";project.navigation_checkpoint={policy:"explicit_story_v1",step:"voices",state:"running"};
-    project.reference_preparation.status="running";project.reference_preparation.rows[0].active=true;p.ui.render();await p.settle();
+    project.reference_preparation.status="running";project.reference_preparation.rows[0].active=true;
+    project.reference_preparation.rows[0].done=25;p.ui.render();await p.settle();
+    const rows=p.shell.querySelector(".story-voice-counts").children;
+    assert.equal(rows[0].children[1].textContent,"25 / 300개");
+    assert.equal(rows[1].children[1].textContent,"0 / 100개");
     assert.equal(p.shell.dataset.step,"voices");assert.equal(p.operation.textContent,"일시정지");await p.operation.fire("click");assert.equal(p.calls.filter(call=>call==="pause").length,1);
     const failed=page(preparationProject({status:"failed",can_start:false,can_resume:true,error:"후보 준비 실패"}));
     assert.equal(failed.get("project-error").hidden,false);assert.equal(failed.get("project-error").textContent,"후보 준비 실패");

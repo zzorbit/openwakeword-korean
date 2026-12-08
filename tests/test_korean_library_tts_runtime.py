@@ -271,8 +271,8 @@ def test_first_batch_capture_returns_eager_when_memory_is_tight(tmp_path, monkey
 
     monkeypatch.setattr(runtime, "_run_batch", run_batch)
     report, fallback = {}, []
-    assert runtime._qualify_batch({}, 18, 8, report, fallback) is None
-    assert fallback == [eager] and runtime._batch_graph is None
+    assert runtime._qualify_batch({"text": ["보라야"] * 4}, 18, 8, report, fallback) is None
+    assert fallback == [eager] and 4 not in runtime._batch_graphs
     assert report["capture_budget"]["limiting_factor"] == limiter
     assert report["capture_budget"]["available_bytes"] < report["capture_budget"]["required_headroom_bytes"]
     assert "graph_cold_seconds" not in report
@@ -365,7 +365,7 @@ def test_retained_graph_memory_is_released_before_same_seed_cuda_batch(tmp_path,
 
     runtime, cuda_rng, original, _ = fake_cuda_runtime(tmp_path, monkeypatch)
     runtime._enable()
-    runtime._batch_graph = (object(), object(), {20: object()})
+    runtime._batch_graphs[4] = (object(), object(), {20: object()})
     runtime._cuda_graph_capable = runtime._mixed_voice_batch_capable = True
     prompt, seed = [object()], 679
     inputs = {"text": "보라야", "language": "Korean", "voice_clone_prompt": prompt}
@@ -382,13 +382,13 @@ def test_retained_graph_memory_is_released_before_same_seed_cuda_batch(tmp_path,
     calls = []
 
     def empty_cache():
-        assert runtime._batch_graph is None and runtime.predictor is None
+        assert 4 not in runtime._batch_graphs and runtime.predictor is None
         assert runtime.model.model.talker.model.forward is original
         calls.append("released")
 
     def run_batch(kwargs, limit, *, accelerated):
         draws = (torch.rand(1).item(), torch.rand(1, generator=cuda_rng).item())
-        if runtime._batch_graph is not None:
+        if 4 in runtime._batch_graphs:
             assert accelerated is (pressure != "eager_error")
             calls.append("failed")
             if pressure == "typed_error":

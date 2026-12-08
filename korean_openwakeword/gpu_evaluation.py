@@ -24,6 +24,7 @@ from .gpu_evaluation_embedding import (EMBEDDING_TILE, MINIMUM_TIMELINE_FRAMES, 
     qualify_headroom, qualify_runtime, singleton_embeddings)
 from .runtime import bundle_candidates, verify_bundle
 from .task_progress import activity as report_activity
+from .training_context import DEFAULT_FEATURE_FRAMES, feature_frames
 
 _RUNTIME_ENVIRONMENT_LOCK = threading.RLock()
 GPU_MAX_PCM_BYTES = 512 * 1024 ** 2
@@ -152,11 +153,14 @@ def _per_session_mel_model(path):
 
 
 class _GpuBatchScorer:
+    context_frames = DEFAULT_FEATURE_FRAMES
+
     def __init__(self, bundle, model_ids, stats):
         self.ort, self.dll_handles = _cuda_runtime()
         self.bundle = Path(bundle).resolve()
         manifest = verify_bundle(self.bundle)
         self.runtime = manifest["runtime"]
+        self.context_frames = feature_frames(self.runtime)
         expected_ids = [row["id"] for row in bundle_candidates(manifest)]
         if list(model_ids) != expected_ids or len(manifest["members"]) != 3:
             raise ValueError("Qualified CUDA evaluation requires the original ordered three heads and their mean")
@@ -204,6 +208,9 @@ class _GpuBatchScorer:
         return np.asarray(embedded).reshape(len(windows), 96)
 
     def score_batch(self, pcms):
+        if self.context_frames != DEFAULT_FEATURE_FRAMES:
+            self.last_group_dispatch = {"method": "framewise_cuda", "reason": "extended_feature_context"}
+            return self._score_framewise(pcms)
         self.last_group_dispatch = {"method": "framewise_cuda", "reason": "multiple_sessions"}
         if len(pcms) == 1:
             self.last_group_dispatch["reason"] = "short_session"
@@ -281,6 +288,7 @@ class _GpuBatchScorer:
         return scores
 
     def _score_framewise(self, pcms, *, optimize_tail=False):
+        frames = self.context_frames
         mels = [np.ones((76, 32)) for _ in pcms]
         features = [self.initial_features.copy() for _ in pcms]
         results = [[] for _ in pcms]
@@ -330,10 +338,13 @@ class _GpuBatchScorer:
             embedded = self.embedding.run(None, {self.embedding.get_inputs()[0].name: windows})[0]
             embedded = np.asarray(embedded).reshape(len(active), 96)
             for slot, index in enumerate(active):
-                features[index] = np.vstack((features[index], embedded[slot]))[-16:]
-            inputs = np.stack([features[index][-16:].astype(np.float32) for index in active])
-            values = np.column_stack([head.run(None, {head.get_inputs()[0].name: inputs})[0].reshape(-1)
-                                      for head in self.heads]).astype(np.float32)
+                features[index] = np.vstack((features[index], embedded[slot]))[-frames:]
+            if frames != DEFAULT_FEATURE_FRAMES and len(self.initial_features) + t < frames:
+                values = np.zeros((len(active), len(self.heads)), dtype=np.float32)
+            else:
+                inputs = np.stack([features[index][-frames:].astype(np.float32) for index in active])
+                values = np.column_stack([head.run(None, {head.get_inputs()[0].name: inputs})[0].reshape(-1)
+                                          for head in self.heads]).astype(np.float32)
             if t < 5:
                 values.fill(0)
             mean = ((values[:, 0].astype(np.float64) + values[:, 1].astype(np.float64)

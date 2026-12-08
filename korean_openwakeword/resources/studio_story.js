@@ -268,6 +268,8 @@
     gpuCard.append(node("strong", "NVIDIA GPU"), node("span", "CUDA 12.8"));
     gpuInfo.append(gpuCard);
     const scale = node("div", undefined, "story-scale"); scale.append($("presets"));
+    const callDurationSetting = $("call-duration-setting");
+    if (callDurationSetting) scale.append(callDurationSetting);
     const savedScale = node("div", undefined, "story-scale story-saved-scale");
     const savedPresets = node("div", undefined, "preset-grid"); savedPresets.id = "story-saved-presets";
     savedPresets.setAttribute("role", "group"); savedPresets.setAttribute("aria-label", "저장된 학습 규모"); savedScale.append(savedPresets);
@@ -1894,7 +1896,7 @@
       if (title.textContent !== label) title.textContent = label;
       amount.textContent = row.preparing ? "" : totalKnown ? `${doneKnown ? row.unit === "bytes" ? quantity(row.done, row.unit) : count(row.done) : "—"} / ${quantity(row.total, row.unit)}` : doneKnown ? quantity(row.done, row.unit) : "수량 기록 없음";
       const byBytes = Number.isFinite(row.bytes) && Number.isFinite(row.totalBytes) && row.totalBytes > 0;
-      const transferComplete = row.preparing && row.completed;
+      const transferComplete = row.preparing && (row.transferComplete || row.completed);
       const fraction = transferComplete ? 1 : row.verification ? Number.isFinite(row.verificationPercent) ? row.verificationPercent / 100 : null
         : byBytes ? row.bytes / row.totalBytes : totalKnown && doneKnown ? row.done / row.total : null;
       const percentage = Math.min(100, fraction * 100);
@@ -1912,7 +1914,9 @@
         bar.setAttribute("aria-label", label + progressLabel + (row.active && !row.preparing ? " · 진행 중" : ""));
       }
     }
-    const downloadGroupOrder = ["generic_negative", "zeroth", "audioset", "musan", "seoul", "fsd50k", "common_rir", "official_music", "mit_rir"];
+    const downloadGroupOrder = ["generic_negative", "automatic:audioset_unbalanced", "automatic:mls",
+      "automatic:fma_full", "automatic:yodas2", "zeroth", "audioset", "official_music", "mit_rir",
+      "musan", "fsd50k", "seoul", "evaluation_legacy", "common_rir"];
     const downloadFileComplete = file => ["complete", "reused"].includes(file.state);
     const archivePreparationLabels = {
       extract_hash: "압축파일 검증 중",
@@ -2080,6 +2084,26 @@
       return { key: "compute-tools", label, detail, done: packages.size ? countInstalled : null, total: packages.size, unit: "items",
         active: working, completed, failed, indeterminate: working && (!countInstalled || !pending.length) };
     }
+    function automaticArchiveDetail(row, active) {
+      const transfer = row.archive_transfer;
+      const verified = row.verified_archive_bytes;
+      const current = !row.completed && Number.isFinite(transfer?.done) && transfer.done > 0 ? transfer.done : 0;
+      const accumulated = Number.isFinite(verified) && verified >= 0 ? verified + current : current || null;
+      const received = Number.isFinite(row.batch_acquired_bytes) ? Math.max(row.batch_acquired_bytes, accumulated ?? 0) : accumulated;
+      const observedEstimate = verified > 0 && row.done > 0 && row.total > 0 ? verified * row.total / row.done : 0;
+      const estimate = Math.max(row.estimated_download_bytes || 0, observedEstimate, received || 0);
+      const estimatedSize = estimate > 0 ? `약 ${quantity(estimate, "bytes")}` : "—";
+      const size = row.completed && received > 0 ? progressAmount(received, received, "bytes")
+        : received !== null || estimate > 0 ? `${quantity(received, "bytes")} / ${estimatedSize}` : "";
+      const phases = {
+        checking_archive: "압축 파일 검증 중", extracting: "압축 해제 중", checking_extracted: "압축 해제 자료 검증 중",
+        converting: "음원 변환 중", checking_audio: "음원 품질 검사 중", preparing_ahead: "다음 묶음 준비 중",
+        checking: "파일 확인 중", retrying: "연결 재시도 중", preparing: "검증·전처리 중", downloading: "다운로드 중",
+      };
+      const status = active ? phases[row.archive_preparation_status] || phases[transfer?.status] || "" : "";
+      const speed = active && !row.archive_preparation_status && transfer?.status === "downloading" ? transfer.bytes_per_second : 0;
+      return { size, status, rate: speed > 0 ? `${quantity(speed, "bytes")}/초` : "" };
+    }
     function renderStoryDownloads(project, files, verification, quality, active, legacy, saved) {
       const stage = stageId(project);
       const activeDownload = active && stage === "data_download";
@@ -2092,23 +2116,43 @@
       const preparation = saved || progress.stage && progress.stage !== stage ? null : downloadPreparationWork(progress, files);
       const groups = new Map();
       const fileActive = file => activeDownload && ["downloading", "verifying", "retrying"].includes(file.state);
-      const sum = (files, key) => files.every(file => Number.isFinite(file[key])) ? files.reduce((value, file) => value + file[key], 0) : null;
+      const sum = values => values.every(Number.isFinite) ? values.reduce((total, value) => total + value, 0) : null;
       const rank = key => downloadGroupOrder.includes(key) ? downloadGroupOrder.indexOf(key) : downloadGroupOrder.length;
       for (const file of files) {
         const key = file.group || file.id;
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(file);
       }
-      const rows = [...groups].sort(([a], [b]) => rank(a) - rank(b)).flatMap(([key, group]) => {
+      const rows = [...groups].sort(([a], [b]) => rank(a) - rank(b)).flatMap(([key, files]) => {
+        const shared = key === "zeroth" && files.some(file => file.id === "base:zeroth")
+          && (files.some(file => file.id === "common:zeroth") || project.evaluation_policy?.negative_hours_by_bucket?.korean_read > 0);
+        const group = shared ? files.filter(file => file.id !== "common:zeroth") : files;
         if (group.some(file => (file.unit || "bytes") !== "bytes")) {
-          return group.map(file => ({ ...file, key: file.id, label: file.label || file.group_label || "자료",
-            active: fileActive(file), completed: downloadFileComplete(file),
-            failed: file.state === "failed" }));
+          return group.map(file => {
+            const label = file.label || file.group_label || "자료";
+            const row = { ...file, key: file.id, label, active: fileActive(file),
+              completed: downloadFileComplete(file), failed: file.state === "failed" };
+            const batch = file.archive_batch;
+            if (!batch || !activeDownload && !row.failed) return row;
+            const batchSize = progressAmount(batch.done_bytes, batch.total_bytes, "bytes");
+            const status = row.failed ? "일괄 다운로드 중단" : "일괄 다운로드 중";
+            return { ...row, archiveBatch: true, active: activeDownload && !row.failed, targetHours: file.target_hours ?? (file.unit === "hours" ? file.total : null),
+              done: batch.completed, total: batch.total, unit: "묶음", bytes: batch.done_bytes, totalBytes: batch.total_bytes,
+              detail: `${batchSize} · ${status} · ${progressAmount(batch.completed, batch.total, "묶음")}` };
+          });
         }
         const verifying = group.filter(file => file.state === "verifying");
-        return [{ key, label: group[0].group_label || group[0].label || "자료", done: group.filter(downloadFileComplete).length,
-          total: group.length, unit: "files", bytes: sum(group, "done"), totalBytes: sum(group, "total"),
+        const available = group.map(file => file.cache_candidate === true
+          && (file.state === "waiting" || file.state === "downloading" && file.done === 0 && file.network_bytes === 0)
+          ? file.total : file.done);
+        const transferComplete = group.every((file, index) => downloadFileComplete(file)
+          || ["waiting", "downloading"].includes(file.state)
+            && Number.isFinite(file.total) && file.total > 0 && available[index] >= file.total);
+        return [{ key, label: group[0].group_label || group[0].label || "자료", shared, transferComplete,
+          done: group.filter(downloadFileComplete).length,
+          total: group.length, unit: "files", bytes: sum(available), totalBytes: sum(group.map(file => file.total)),
           failed: group.some(file => file.state === "failed"),
+          connection_failed: group.some(file => file.connection_failed === true),
           active: group.some(fileActive),
           completed: group.every(downloadFileComplete),
           verifying: verifying.length > 0,
@@ -2118,6 +2162,17 @@
       });
       const compute = computeDownloadRow(project, active && stage === "frontend", legacy);
       if (compute) rows.push(compute);
+      if (!saved && stage === "data_connect") {
+        const admission = progress.stage === stage && progress.phase === "material_admission";
+        const counted = admission && Number.isSafeInteger(progress.done) && Number.isSafeInteger(progress.total)
+          && progress.total > 0 && progress.done >= 0 && progress.done <= progress.total;
+        const failed = project.status === "error" || Boolean(project.error);
+        const detail = failed ? "자료 연결 실패" : active ? admission ? "검수 자료 확인·연결 중" : "학습·평가 자료 등록 중"
+          : project.status === "paused" ? "자료 연결 일시정지" : "자료 연결 대기";
+        rows.push({ key: "material-connection", label: "학습·평가 자료 연결", active, detail, failed,
+          done: counted ? progress.done : null, total: counted ? progress.total : null, unit: "묶음",
+          indeterminate: active && (!counted || progress.done === progress.total) });
+      }
       const nextViews = new Map(), items = rows.map(row => {
         let view = downloadList.dataset.project === project.id ? downloadRowViews.get(row.key) : null;
         if (!view) {
@@ -2126,21 +2181,25 @@
           view.note = node("p", undefined, "story-history-note");
           view.noteDetail = node("span", undefined, "story-history-note-detail");
           view.inspectionLabel = node("span", undefined, "story-quality-label");
-          view.note.append(view.noteDetail, view.inspectionLabel);
+          view.connectionNote = node("span", undefined, "story-download-connection-error");
+          view.note.append(view.noteDetail, view.inspectionLabel, view.connectionNote);
           view.item.append(view.note);
         }
         const group = row.group || row.key;
         const sourcePrepared = preparedGroups.has(group);
         const inspection = group === "generic_negative" && row.completed ? quality : null;
         const inspectionActive = activeDownload && inspection?.state === "checking";
-        const work = !sourcePrepared && group === preparation?.group ? preparation : null;
-        const preparing = row.key !== "compute-tools" && (Boolean(work) || inspectionActive
-          || waitingForPreparation && row.completed && !sourcePrepared && inspection?.state !== "complete");
+        const work = !row.archiveBatch && !sourcePrepared && group === preparation?.group ? preparation : null;
+        const preparing = row.key !== "compute-tools" && row.key !== "material-connection" && (Boolean(work) || inspectionActive
+          || waitingForPreparation && (row.completed || row.transferComplete) && !sourcePrepared && inspection?.state !== "complete");
         const preparationActive = active && preparing && Boolean(work || inspectionActive);
         const rowActive = (row.active || preparationActive) && !row.failed;
         const verifying = row.verifying || row.state === "verifying";
+        const showTransfer = row.key === "automatic:yodas2";
         updateHistoryRow(view, { ...row, preparing, active: rowActive,
-          verification: verifying, verificationPercent: row.hashPercent });
+          verification: verifying && !showTransfer, verificationPercent: row.hashPercent });
+        if ((row.archiveBatch || row.key === "automatic:yodas2") && Number.isFinite(row.targetHours ?? row.target_hours ?? row.total))
+          view.amount.textContent = quantity(row.targetHours ?? row.target_hours ?? row.total, "hours");
         if (group === "official_music") view.amount.textContent = officialMusicScale;
         if (group === "audioset") {
           const { archive, scope, clips } = bridge.trainingDownloadInventory.audioset;
@@ -2152,9 +2211,10 @@
           view.amount.textContent = `${format} ${count(files)}개`;
         }
         view.item.dataset.failed = String(Boolean(row.failed));
+        view.item.dataset.connectionFailed = String(row.connection_failed === true);
         if (view.titleIndicator.parentElement !== view.title) view.title.append(view.titleIndicator);
         updateProgressIndicator(view.titleIndicator, progressStatus(rowActive, row.completed && !preparing));
-        const sizeNote = row.failed ? "다운로드 실패"
+        const sizeNote = row.failed && !row.connection_failed ? "다운로드 실패"
           : Number.isFinite(row.totalBytes) ? progressAmount(row.bytes, row.totalBytes, "bytes")
             : row.unit === "files" && Object.hasOwn(row, "totalBytes")
               ? Number.isFinite(row.bytes) && row.bytes > 0 ? `${quantity(row.bytes, "bytes")} / —` : "전체 용량 확인 전"
@@ -2166,16 +2226,21 @@
         const workPercent = Number.isFinite(work?.percent) ? ` · ${work.percent}%` : "";
         const preparationNote = work ? preparationActive ? work.label + workPercent
           : project.status === "paused" ? "자료 준비 일시정지" : "자료 준비 미완료" : preparing && !inspection ? "자료 준비 대기" : "";
-        const detail = row.detail || [sizeNote, preparationNote || reuseNote].filter(Boolean).join(" · ");
+        const archive = automaticArchiveDetail(row, rowActive);
+        const detail = row.detail || [sizeNote || archive.size, archive.status, archive.rate, preparationNote || reuseNote,
+          row.shared ? "학습·평가 공용" : ""].filter(Boolean).join(" · ");
         const inspectionPercent = inspectionActive ? preparationPercent(inspection) : null;
         const inspectionLabel = {
           waiting: "품질 검사 대기",
           checking: inspectionActive ? ["품질 검사 중", inspectionPercent === null ? "" : `${inspectionPercent}%`].filter(Boolean).join(" · ") : "품질 검사 미완료",
         }[inspection?.state] || "";
-        view.noteDetail.textContent = detail && inspectionLabel ? detail + " · " : detail;
+        const connectionNote = row.connection_failed ? "다운로드 서버에 연결할 수 없습니다. 서버 주소나 연결 상태를 확인해 주세요." : "";
+        view.noteDetail.textContent = detail && (inspectionLabel || connectionNote) ? detail + " · " : detail;
         view.inspectionLabel.textContent = inspectionLabel;
         view.inspectionLabel.hidden = !inspectionLabel;
-        view.note.hidden = !detail && !inspectionLabel;
+        view.connectionNote.textContent = connectionNote;
+        view.connectionNote.hidden = !connectionNote;
+        view.note.hidden = !detail && !inspectionLabel && !connectionNote;
         view.item.hidden = false;
         nextViews.set(row.key, view);
         return view.item;
@@ -2657,7 +2722,9 @@
       const presetDescription = preset => {
         const recipe = state.recipes.find(recipe => recipe.id === preset);
         const selected = preset === project?.preset ? project.settings : recipe;
-        return scaleDescription(preset, selected?.korean_hours, selected?.noise_material_policy);
+        const description = scaleDescription(preset, selected?.korean_hours, selected?.noise_material_policy);
+        return Number.isFinite(selected?.call_duration_s)
+          ? `${description} · 최대 발음 ${count(selected.call_duration_s)}초` : description;
       };
       if (project) for (const card of savedPresets.children) {
         const radio = card.querySelector("input"); radio.checked = radio.value === project.preset;

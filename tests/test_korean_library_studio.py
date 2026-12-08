@@ -100,7 +100,7 @@ def reference_queue(manager, project_id, *, kind="references"):
 
 
 @pytest.mark.parametrize("preset,originals,rounds,updates,korean", [
-    ("check", 1000, 1, 10000, 1), ("trial", 20000, 3, 50000, 2000 / 3),
+    ("check", 1000, 1, 10000, 1), ("trial", 20000, 3, 50000, 500),
     ("production", 100000, 5, 100000, 1500)])
 def test_create_presets_only_configure_without_work(manager, preset, originals, rounds, updates, korean):
     view = create(manager, preset=preset)
@@ -954,8 +954,8 @@ def http_server(manager):
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
     thread.start()
 
-    def request(path, method="GET", payload=None, *, headers=None, raw=None):
-        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+    def request(path, method="GET", payload=None, *, headers=None, raw=None, timeout=5):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=timeout)
         actual_headers = {"Host": f"127.0.0.1:{server.server_port}"}
         if payload is not None:
             raw = json.dumps(payload, ensure_ascii=False).encode()
@@ -1305,6 +1305,30 @@ def test_http_compatible_update_requires_token_and_does_not_start_worker(manager
     status, content, _ = http_server(route, "POST", {}, headers={"X-Koww-Token": manager.token})
     assert status == 200 and json.loads(content)["migration"] is None
     assert len(manager.workers.items) == 1
+
+
+def test_studio_preview_and_creation_bind_long_wake_word_context(manager, http_server):
+    from korean_openwakeword.training_context import DEFAULT_FEATURE_FRAMES, feature_frames, frames_for_call
+
+    headers = {"X-Koww-Token": manager.token}
+    payload = {"wakeword": "보라야보라야", "preset": "check"}
+    extended = {**payload, "advanced": {"call_duration_s": 3}}
+    status, preview, _ = http_server("/api/model-location", "POST", extended, headers=headers)
+    assert status == 200
+    status, content, _ = http_server("/api/projects", "POST", extended, headers=headers, timeout=30)
+    assert status == 200
+    long_project = json.loads(content)
+    assert long_project["directory"] == json.loads(preview)["directory"]
+    assert long_project["settings"]["call_duration_s"] == 3
+    state = manager._load(long_project["id"])
+    _, config = load_project(state["project"])
+    assert feature_frames(config["runtime"]) == frames_for_call(3) > DEFAULT_FEATURE_FRAMES
+    status, content, _ = http_server("/api/projects", "POST", payload, headers=headers, timeout=30)
+    assert status == 200
+    regular = json.loads(content)
+    assert regular["id"] != long_project["id"]
+    _, config = load_project(manager._load(regular["id"])["project"])
+    assert feature_frames(config["runtime"]) == DEFAULT_FEATURE_FRAMES
 
 
 @pytest.mark.parametrize("failure", ["legacy", "other", "unverified", "current"])
@@ -2196,3 +2220,104 @@ def test_recipes_and_model_show_actual_balanced_voice_requests(manager):
     legacy = manager.describe(state)["reference_design"]
     assert legacy["policy"] == "legacy"
     assert legacy["counts"]["train"]["age"] == {"young adult": 20}
+
+
+@pytest.mark.parametrize("index,expected_hours", [(1, 500), (2, 2000 / 3)])
+def test_trial_material_budget_updates_only_before_download_completion(manager, index, expected_hours):
+    view = create(manager, preset="trial")
+    state = manager._load(view["id"])
+    project = Path(state["project"])
+    config = read_json(project)
+    config["targets"]["korean_hours"] = state["settings"]["korean_hours"] = 2000 / 3
+    write_json(project, config)
+    previous_sha256 = digest(project)
+    automatic = project.parent / ".studio/materials/automatic_sources_v3/request.json"
+    write_json(automatic, {"policy": {"component_targets": {"yodas2": 2000 / 3}}})
+    request_sha256 = digest(automatic)
+    state["execution_contract"]["settings_sha256"] = identity(state["settings"])
+    state.update(index=index, status="paused", implementation_id="previous", config_sha256=previous_sha256)
+    manager._save(state)
+
+    manager.migrate(view["id"])
+    migrated = manager._load(view["id"])
+    assert migrated["settings"]["korean_hours"] == expected_hours
+    assert read_json(project)["targets"]["korean_hours"] == expected_hours
+    assert migrated["config_sha256"] == digest(project)
+    assert digest(automatic) == request_sha256
+    assert "pending_trial_material_budget_change" not in migrated
+    evidence = read_json(migrated["migrations"][-1]["path"])
+    if index == 1:
+        change = evidence["trial_material_budget_change"]
+        assert digest(change["previous_config"]["path"]) == previous_sha256
+        assert digest(change["updated_config"]["path"]) == digest(project)
+    else:
+        assert "trial_material_budget_change" not in evidence and digest(project) == previous_sha256
+
+
+@pytest.mark.parametrize("obstruction", [None, "recycled_pid", "foreign_workspace", "lock_after_recovery"])
+def test_automatic_source_resume_recovers_nested_locks_from_original_attempt(manager, monkeypatch, obstruction):
+    from korean_openwakeword.commercial_sources import _PROVIDERS, _resolve_url
+
+    project = create(manager, preset="trial")
+    manager.start(project["id"])
+    manager.workers.items[-1].finish()
+    manager.tick()
+    state = manager._load(project["id"])
+    assert state["job"]["stage"] == "data_download"
+    worker = manager.workers.items[-1]
+    if obstruction == "foreign_workspace":
+        request = read_json(worker.request_path)
+        request["workspace"] = str(manager.workspace.parent / "other_workspace")
+        write_json(worker.request_path, request)
+        state["job"]["request_sha256"] = digest(worker.request_path)
+        manager._save(state)
+    _, owner = publish_actual_owner(manager, project["id"])
+    root = Path(state["project"]).parent
+    part = manager.workspace / "shared/automatic_sources_v3/parts/example_yodas_part"
+    archive = "data/ko102/audio/00000128.tar.gz"
+    provider = _PROVIDERS["yodas2"]
+    resolved = {"kind": "commercial_source_resolution_v1", "source_id": "yodas2", "provider": provider,
+                "assets": [{"path": archive, "source_url": _resolve_url(provider, archive),
+                            "upstream_revision": provider["revision"], "size_bytes": 1040,
+                            "checksum_algorithm": "sha256", "sha256": "a" * 64}],
+                "metadata_assets": [], "total_bytes": 1040}
+    resolved["resolution_sha256"] = identity(resolved)
+    write_json(part / "originals/source_resolution.json", resolved)
+    write_json(part / ".canonical_lock/.writer.lock", {"pid": owner["pid"], "started_at": now()})
+    download_lock = part / "originals/data/ko102/audio/.00000128.tar.gz.download/.writer.lock"
+    extraction_lock = part / "audio/part_0000/.writer.lock"
+    unrelated_lock = download_lock.parent.with_name(".unlisted.tar.gz.download") / ".writer.lock"
+    for lock in (download_lock, extraction_lock, unrelated_lock):
+        write_json(lock, {"pid": owner["pid"], "started_at": now()})
+    partial = download_lock.parent.parent / "00000128.tar.gz.part"
+    partial.write_bytes(b"already downloaded")
+    worker.returncode = 9
+    manager.workers.identities.pop(worker.pid)
+    manager.tick()
+
+    # The previous release recovered the outer shard lock but missed the nested locks.
+    with monkeypatch.context() as old_release:
+        old_release.setattr(manager, "_automatic_download_locks", lambda shared: {})
+        manager.start(project["id"])
+    manager.workers.items[-1].finish(error={"type": "RuntimeError", "message": "Writer lock exists"})
+    manager.tick()
+    assert manager._load(project["id"])["status"] == "error"
+    if obstruction == "recycled_pid":
+        manager.workers.identities[owner["pid"]] = "recycled-process-birth"
+    if obstruction == "lock_after_recovery":
+        write_json(download_lock, {"pid": owner["pid"], "started_at": "2099-01-01T00:00:00+00:00"})
+
+    if obstruction:
+        with pytest.raises(ValueError, match="다른 작업|재사용"):
+            manager.start(project["id"])
+        assert len(manager.workers.items) == 3
+        assert download_lock.is_file() and extraction_lock.is_file()
+    else:
+        resumed = manager.start(project["id"])
+        assert resumed["status"] == "running" and len(manager.workers.items) == 4
+        assert not download_lock.exists() and not extraction_lock.exists()
+        records = [read_json(path) for path in (root / ".studio/recovered_locks").glob("*.json")]
+        recovered = {row["original"]: row["job"]["task_id"] for row in records}
+        assert recovered[str(download_lock)] == recovered[str(extraction_lock)] == state["job"]["task_id"]
+    assert unrelated_lock.is_file()
+    assert partial.read_bytes() == b"already downloaded"

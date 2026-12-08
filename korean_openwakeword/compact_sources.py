@@ -64,7 +64,7 @@ def _inside(root, relative):
     return _archive_target(root, relative)
 
 
-def _asset_file(asset, directory, progress=None):
+def _asset_file(asset, directory, progress=None, *, report_archive=False, verification_cache=None):
     """Use existing pinned/resumable downloaders; preserve completed bytes."""
     from .commercial_sources import _verify_cached_original
     from .downloads import download_checked
@@ -74,9 +74,24 @@ def _asset_file(asset, directory, progress=None):
     if target.exists():
         if not target.is_file() or target.stat().st_size != asset["size_bytes"]:
             raise ValueError("Existing compact asset has changed size")
-        checksum = _verify_cached_original(target, asset)
+        if report_archive and progress:
+            progress({"phase": "automatic_archive", "label": "한국어 웹 음성 압축 파일 검증",
+                      "archive_transfer": {"done": asset["size_bytes"], "total": asset["size_bytes"],
+                                           "status": "preparing", "bytes_per_second": None}})
+        checksum = _verify_cached_original(target, asset, verification_cache=verification_cache)
     elif asset["checksum_algorithm"] == "sha256":
-        record = download_checked(asset["source_url"], target, asset["sha256"], asset["size_bytes"])
+        def report(event):
+            phase = event["phase"]
+            status = ("failed" if event.get("failed") else "retrying" if phase == "retry"
+                      else "downloading" if event.get("network_active") else "preparing")
+            done = event["total"] if phase == "hash" else event["done"]
+            progress({"phase": "automatic_archive", "label": "한국어 웹 음성 묶음 준비",
+                      "archive_transfer": {"done": done, "total": event["total"], "status": status,
+                                           "bytes_per_second": event.get("bytes_per_second") if status == "downloading" else None}})
+
+        record = download_checked(asset["source_url"], target, asset["sha256"], asset["size_bytes"],
+                                  verification_cache=verification_cache,
+                                  **({"progress": report} if report_archive and progress else {}))
         checksum = record["sha256"]
         acquisition = "downloaded_here"
     else:
@@ -265,7 +280,7 @@ def verify_compact_source(directory):
 
 
 def prepare_compact_source(resolution, directory, *, max_download_bytes,
-                           max_extract_bytes, progress=None):
+                           max_extract_bytes, progress=None, download_only=False):
     """Return retained metadata/raw originals and stable preservation bindings.
 
     ``max_extract_bytes`` limits permanent retained original bytes, excluding
@@ -274,10 +289,13 @@ def prepare_compact_source(resolution, directory, *, max_download_bytes,
     the source identity, so another project can reuse this exact cache.
     """
     from .commercial_sources import _validate_resolution
+    from .downloads import VerificationCache
     from .studio_data import extract_archive
     _validate_resolution(resolution)
     if resolution["source_id"] not in ("audioset_unbalanced", "mls", "yodas2"):
         raise ValueError("Compact original archives support AudioSet, MLS and YODAS2")
+    if download_only and (resolution["source_id"] != "yodas2" or len(resolution["assets"]) != 1):
+        raise ValueError("Staged downloads require one YODAS2 archive per part")
     for value in (max_download_bytes, max_extract_bytes):
         if type(value) is not int or value <= 0:
             raise ValueError("Compact cache budgets need positive integer bytes")
@@ -292,6 +310,8 @@ def prepare_compact_source(resolution, directory, *, max_download_bytes,
     request_path, receipt_path = directory / "compact_request.json", directory / "compact_receipt.json"
     with writer_lock(directory):
         if receipt_path.exists():
+            if download_only:
+                return None  # Audio and receipt verification belongs to the preparation phase.
             checked = verify_compact_source(directory)
             saved = read_json(originals / "source_resolution.json")
             if saved["resolution_sha256"] != resolution["resolution_sha256"]:
@@ -334,12 +354,15 @@ def prepare_compact_source(resolution, directory, *, max_download_bytes,
         if retained > max_extract_bytes:
             raise ValueError("Compact provider metadata exceeds the retained-byte cap")
         for index, asset in enumerate(resolution["assets"]):
+            verification_cache = VerificationCache()
             archive = _inside(originals, asset["path"])
             destination = audio / f"part_{index:04d}"
             part_path = directory / "parts" / f"part_{index:04d}.json"
             download_path = directory / "downloads" / f"part_{index:04d}.json"
             extraction_path = destination / "extraction_receipt.json"
             if part_path.exists():
+                if download_only:
+                    continue
                 part = read_json(part_path)
                 extraction_path, extraction, _ = _verify_part(directory, index, asset, _binding(request_path), part)
                 raw_bytes = _verify_raw(destination, extraction, max_extract_bytes - retained, sync=True)
@@ -352,13 +375,14 @@ def prepare_compact_source(resolution, directory, *, max_download_bytes,
                     archive_record = claim["archive"]
                     if not archive.is_file():
                         raise ValueError("Compact acquired archive is missing; preservation cannot continue")
-                    checked = _asset_file(asset, originals, progress)
+                    checked = _asset_file(asset, originals, progress, verification_cache=verification_cache)
                     if any(checked[key] != archive_record[key] for key in ("path", "sha256", "bytes")):
                         raise ValueError("Compact acquired archive changed")
                     if claim["retire_eligible"] and _file_identity(archive) != claim["file_identity"]:
                         raise ValueError("Compact acquired archive was replaced; original is preserved")
                 else:
-                    archive_record = _asset_file(asset, originals, progress)
+                    archive_record = _asset_file(asset, originals, progress, verification_cache=verification_cache,
+                        **({"report_archive": True} if progress and resolution["source_id"] == "yodas2" else {}))
                     retire = (request["owned_archives"][asset["path"]]
                               and archive_record["acquisition"] == "downloaded_here"
                               and archive.stat().st_nlink == 1)
@@ -366,6 +390,8 @@ def prepare_compact_source(resolution, directory, *, max_download_bytes,
                         "archive": archive_record, "request": _binding(request_path),
                         "retire_eligible": retire, "file_identity": _file_identity(archive), "acquired_at": now()}
                     _durable_json(download_path, claim)
+                if download_only:
+                    continue
                 if extraction_path.exists():
                     # A crash may happen after safe extraction but before the
                     # compact part commit. Reuse its original fixed allowance.
@@ -374,7 +400,18 @@ def prepare_compact_source(resolution, directory, *, max_download_bytes,
                     allowance = max_extract_bytes - retained - (0 if claim["retire_eligible"] else asset["size_bytes"])
                 if allowance <= 0:
                     raise ValueError("Compact retained originals exceed the storage byte cap")
-                extraction = extract_archive(archive, destination, max_bytes=allowance)
+                def report_extraction(event):
+                    phase = event.get("phase")
+                    status = {"extract_hash": "checking_archive", "extract": "extracting",
+                              "extract_verify": "checking_extracted"}.get(phase)
+                    if status:
+                        progress({"phase": "automatic_preparation", "status": status})
+
+                extraction = extract_archive(archive, destination, max_bytes=allowance,
+                                             verification_cache=verification_cache,
+                                             progress=report_extraction if progress else None)
+                if progress:
+                    progress({"phase": "automatic_preparation", "status": "checking_extracted"})
                 raw_bytes = _verify_raw(destination, extraction, max_extract_bytes - retained, sync=True)
                 retire = claim["retire_eligible"]
                 part = {"kind": "compact_source_part_v1", "asset": asset, "archive": archive_record,
@@ -398,6 +435,8 @@ def prepare_compact_source(resolution, directory, *, max_download_bytes,
             if progress:
                 progress({"label": "원본 검증·중복 묶음 정리", "done": index + 1,
                           "total": len(resolution["assets"]), "unit": "archives"})
+        if download_only:
+            return None
         receipt = {"kind": "compact_source_preservation_v1", "request": _binding(request_path),
             "source_resolution": _binding(resolution_path), "metadata": metadata, "parts": parts,
             "original_storage_bytes": retained, "reserved_download_bytes": resolution["total_bytes"],

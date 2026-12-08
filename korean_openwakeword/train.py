@@ -35,10 +35,11 @@ class TrainingPaused(RuntimeError):
     """Model training stopped after safely saving its completed updates."""
 
 
-def _training_implementation_sha256():
+def _training_implementation_sha256(frames=16):
     from .studio import _compute_dispatch_compatible_digest
 
-    return _compute_dispatch_compatible_digest("train.py", digest(__file__))
+    context = {"context_frames": frames} if frames != 16 else {}
+    return _compute_dispatch_compatible_digest("train.py", digest(__file__), **context)
 
 
 @contextmanager
@@ -229,7 +230,10 @@ class _TrainingUpdate:
     def _backward(self, x, y, *, clear=True):
         if clear:
             self.optimizer.zero_grad(set_to_none=True)
-        elements = self.torch.nn.functional.binary_cross_entropy_with_logits(self.model(x), y, reduction="none")
+        # The audited Generic cache retains its original 16-frame windows.
+        # Both lengths share the same CNN weights and contribute to one update.
+        logits = self.torch.cat([self.model(chunk) for chunk in x]) if isinstance(x, tuple) else self.model(x)
+        elements = self.torch.nn.functional.binary_cross_entropy_with_logits(logits, y, reduction="none")
         loss = elements.mean() if self.weight == 1 else (elements * (1 + (self.weight - 1) * y)).mean()
         loss.backward()
         return loss
@@ -521,7 +525,7 @@ class InputDelivery:
 
     def batch(self, indices, prepared=None):
         import torch
-        xs, ys = [], []
+        groups = {}
         for role, count in self.batch_counts.items():
             if role in self.cached:
                 x = self.cached[role][torch.as_tensor(indices[role], device=self.device)].float()
@@ -537,9 +541,12 @@ class InputDelivery:
                     restored[torch.as_tensor(np.flatnonzero(cached), device=self.device)] = self.generic_prefix[
                         torch.as_tensor(selected[cached], device=self.device)].float()
                     x = restored
+            xs, ys = groups.setdefault(x.shape[1:], ([], []))
             xs.append(x)
             ys.append(torch.full((count, 1), float(role == "positive"), device=self.device))
-        return torch.cat(xs), torch.cat(ys)
+        inputs = tuple(torch.cat(xs) for xs, _ in groups.values())
+        labels = torch.cat([label for _, ys in groups.values() for label in ys])
+        return (inputs[0] if len(inputs) == 1 else inputs), labels
 
 
     def validate_member(self, pools, device, batch):
@@ -677,6 +684,9 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
         raise TrainingPaused("모델 학습을 일시정지했습니다.")
     _report_training_progress("model_initialization", "학습 모델 준비")
     import torch
+    from .training_context import feature_frames
+
+    frames = feature_frames(config.get("runtime", {}))
     settings = config["training"]
     device = selected_device or settings["device"]
     if device == "auto":
@@ -695,7 +705,8 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
     sampler = PoolSampler({r: len(a) for r, a in pools.items()}, seed, batch)
     versions = {"torch": torch.__version__, "numpy": np.__version__}
     contract = {"schema_version": 1, "config": config, "seed": seed, "smoke_test_only": smoke,
-        "metadata": metadata, "device": device, "versions": versions, "implementation_sha256": _training_implementation_sha256()}
+        "metadata": metadata, "device": device, "versions": versions,
+        "implementation_sha256": _training_implementation_sha256(frames) if frames != 16 else _training_implementation_sha256()}
     contract_id = identity(contract)
     with writer_lock(output):
         prior = output / "contract.json"
@@ -740,6 +751,9 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
         rate_step, rate_stamp = step, time.perf_counter()
         saved_step, saved_at = rate_step, rate_stamp
         update = _TrainingUpdate(model, optimizer, device, settings, settings["updates"] - step)
+        if frames != 16:
+            update.qualify = False
+            update.report["reason"] = "extended_feature_context"
         batches = _training_batches(delivery, sampler, settings["updates"] - step)
         with closing(batches), closing(update):
             for step, ((x, y), next_rng) in enumerate(batches, step + 1):
@@ -781,11 +795,11 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
         _report_training_progress("training_finalizing", "학습 모델 내보내기·검증", eta_eligible=False)
         model.eval().cpu()
         scoring = torch.nn.Sequential(model, torch.nn.Sigmoid()).eval()
-        torch.onnx.export(scoring, torch.zeros(1, 16, 96), str(output / "model.onnx"), input_names=["input"],
+        torch.onnx.export(scoring, torch.zeros(1, frames, 96), str(output / "model.onnx"), input_names=["input"],
             output_names=["wake_score"], dynamic_axes={"input": {0: "batch"}, "wake_score": {0: "batch"}},
             opset_version=17, dynamo=False)
         import onnxruntime as ort
-        probe = np.random.default_rng(seed).normal(size=(8, 16, 96)).astype(np.float32)
+        probe = np.random.default_rng(seed).normal(size=(8, frames, 96)).astype(np.float32)
         actual = ort.InferenceSession(str(output / "model.onnx"), providers=["CPUExecutionProvider"]).run(None, {"input": probe})[0]
         with torch.no_grad():
             expected = scoring(torch.from_numpy(probe)).numpy()
@@ -813,7 +827,10 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
 
 @project_storage
 def train(project, output=None, smoke=False, resume=False, *, pause_requested=None):
+    from .training_context import feature_frames
+
     root, config = load_project(project)
+    frames = feature_frames(config.get("runtime", {}))
     workload = workload_summary(config)
     name = f"{config['project_id']}_{config['training']['architecture']}_R{config['augmentation_rounds']}"
     if workload["workload_kind"] != "reference_100k_R5_50k" or workload["model_count"] != 3:
@@ -865,6 +882,10 @@ def train(project, output=None, smoke=False, resume=False, *, pause_requested=No
             raise ValueError("Formal training refuses smoke or unapproved feature inputs")
         metadata[role] = meta
         pools[role] = np.load(resolved(cache, meta.get("feature_path", "features.npy")), mmap_mode="r", allow_pickle=False)
+        if frames != 16:
+            expected = 16 if role == "generic_negative" and meta.get("legacy_generic_bridge") else frames
+            if pools[role].shape[1:] != (expected, 96):
+                raise ValueError("Training input does not match the declared model context")
         _report_training_progress("feature_validation", labels.get(role, role) + " 학습 자료 검증", index + 1, len(roles), "개 자료")
     # The delivery and checkpoint use the established role order.
     metadata = {role: metadata[role] for role in roles}

@@ -19,7 +19,7 @@ import requests
 import soundfile as sf
 
 from .common import digest, identity, now, read_json, read_rows, write_immutable_rows, write_json, writer_lock
-from .budgets import DEFAULT_GENERIC_HOURS, DEFAULT_KOREAN_HOURS, generic_source_hours
+from .budgets import DEFAULT_GENERIC_HOURS, DEFAULT_KOREAN_HOURS, TRIAL_KOREAN_HOURS, generic_source_hours
 from .project import load_project
 
 
@@ -30,6 +30,7 @@ _RESERVE = 8 * _GIB
 _PROVIDERS = ("audioset_unbalanced", "mls", "fma_full", "yodas2")
 _LANGUAGES = ("dutch", "french", "german", "italian", "polish", "portuguese", "spanish")
 _KOREAN = ("ko000", "ko100", "ko101", "ko102", "ko103")
+_TRIAL_YODAS_BATCH = Path(__file__).with_name("resources") / "yodas2_trial_500_v1.json"
 
 
 def _hours(value, name):
@@ -76,11 +77,13 @@ def automatic_source_policy(generic_hours=DEFAULT_GENERIC_HOURS, korean_hours=DE
 def _space_plan(policy, config):
     """Known downstream payload plus explicitly estimated original storage."""
     seconds = sum(policy["component_targets"].values()) * 3600
+    from .training_context import clip_seconds, feature_frames
+    frames = feature_frames(config.get("runtime", {}))
     normalized = math.ceil(seconds * 16000 * 2)
-    negative_features = math.ceil(seconds / 2) * 16 * 96 * 4
+    negative_features = math.ceil(seconds / clip_seconds(frames)) * frames * 96 * 4
     originals = config.get("targets", {}).get("positive_originals", 0)
     rounds = config.get("augmentation_rounds", 1)
-    positive_features = math.ceil(originals * rounds * 16 * 96 * 4)
+    positive_features = math.ceil(originals * rounds * frames * 96 * 4)
     # Raw codecs and compression vary. These are forecasts, not publisher
     # verified sizes or promises; resolved part sizes remain the hard gate.
     canonical = policy.get("storage_policy") == "canonical_flac_only_v1"
@@ -165,6 +168,23 @@ def _frozen(path, record):
     else:
         write_json(path, record)
     return record
+
+
+def _freeze_source_request(path, existing, requested, config):
+    """Preserve the original request when the trial budget alone is reduced."""
+    policy = requested["policy"]
+    if (existing and requested["kind"] == "automatic_negative_supply_v3"
+            and policy["preset"] == "test" and policy["component_targets"] == {"yodas2": TRIAL_KOREAN_HOURS}
+            and config["targets"]["korean_hours"] == TRIAL_KOREAN_HOURS):
+        previous_policy = {**policy, "component_targets": {"yodas2": 2000 / 3}}
+        previous_request = {**requested, "policy": previous_policy,
+                            "space_plan": _space_plan(previous_policy, config)}
+        if existing == previous_request:
+            effective = path.with_name("request_trial_500.json")
+            _frozen(effective, {**requested, "previous_request": _binding(path)})
+            return effective
+    _frozen(path, requested)
+    return path
 
 
 def _rows(path, rows):
@@ -302,6 +322,71 @@ class PublicSourceBackend:
             except OSError:
                 shutil.copyfile(cached, target)
 
+    def stage_yodas2_batch(self, candidates, *, max_download_bytes, max_workspace_bytes, previous_bytes=0, progress=None):
+        """Acquire every missing archive before admitting any audio in this batch."""
+        from .commercial_sources import _validate_resolution, resolve_commercial_source
+        from .compact_sources import prepare_compact_source
+
+        parts = []
+        staged_bytes = missing_bytes = reserved = largest_archive = 0
+        for candidate in candidates:
+            directory = self.directory / "parts" / candidate["key"]
+            originals = directory / "originals"
+            receipt_exists = any((directory / name).is_file()
+                                 for name in ("canonical_receipt.json", "compact_receipt.json"))
+            frozen = originals / "source_resolution.json"
+            resolution = (read_json(frozen) if frozen.is_file() else
+                          resolve_commercial_source("yodas2", selection=candidate["selection"], session=self.session))
+            _validate_resolution(resolution)
+            archive, = resolution["assets"]
+            if (resolution["source_id"] != "yodas2" or resolution["selection"] != candidate["selection"]
+                    or archive["size_bytes"] != candidate["archive_bytes"]):
+                raise ValueError("YODAS2 archive differs from the batch selection")
+            reserved += resolution["total_bytes"]
+            parts.append((directory, originals, resolution, receipt_exists))
+            if not receipt_exists:
+                archive_path = originals / archive["path"]
+                present = max((path.stat().st_size for path in (archive_path,
+                    archive_path.with_name(archive_path.name + ".part")) if path.is_file()), default=0)
+                staged_bytes += resolution["total_bytes"]
+                missing_bytes += resolution["total_bytes"] - min(present, archive["size_bytes"])
+                largest_archive = max(largest_archive, archive["size_bytes"])
+        if reserved > max_download_bytes:
+            raise ValueError("한국어 웹 음성 일괄 다운로드가 남은 다운로드 한도를 초과합니다.")
+        working_bytes = 2 * largest_archive
+        if (staged_bytes + working_bytes >= max_workspace_bytes
+                or missing_bytes + working_bytes + _RESERVE > shutil.disk_usage(self.directory).free):
+            raise ValueError("한국어 웹 음성 묶음을 검증 전에 보관할 공간이 부족합니다. 작업 드라이브의 여유 공간을 확인하세요.")
+        archive_total = sum(candidate["archive_bytes"] for candidate in candidates)
+        completed_bytes = 0
+
+        def report(count, in_flight=0):
+            if progress:
+                progress({"phase": "automatic_archive_batch", "label": "한국어 웹 음성 일괄 다운로드",
+                    "automatic_component": "yodas2", "archive_batch": {"completed": count, "total": len(parts),
+                    "done_bytes": previous_bytes + completed_bytes + in_flight,
+                    "total_bytes": previous_bytes + archive_total}})
+
+        report(0)
+        for index, ((directory, originals, resolution, ready), candidate) in enumerate(zip(parts, candidates)):
+            if not ready:
+                originals.mkdir(parents=True, exist_ok=True)
+                self._share_metadata(resolution, originals)
+
+                def transfer(event):
+                    status = event.get("archive_transfer")
+                    if status:
+                        report(index, min(candidate["archive_bytes"], status.get("done") or 0))
+
+                prepare_compact_source(resolution, directory, max_download_bytes=resolution["total_bytes"],
+                    max_extract_bytes=max_workspace_bytes, progress=transfer if progress else None, download_only=True)
+            completed_bytes += candidate["archive_bytes"]
+            report(index + 1)
+        if progress:
+            progress({"phase": "automatic_archive_batch", "label": "한국어 웹 음성 검증·전처리 시작",
+                "automatic_component": "yodas2", "archive_batch": None,
+                "batch_acquired_bytes": previous_bytes + archive_total})
+
     def prepare(self, candidate, directory, *, target_hours, max_download_bytes,
                 max_extract_bytes, excluded_track_ids=(), progress=None):
         if candidate["component"] == "fma_full" and self.fma_acquisition_policy:
@@ -317,11 +402,16 @@ class PublicSourceBackend:
             request = {"candidate": candidate, "target_hours": target_hours,
                        "excluded_track_ids": sorted(set(excluded_track_ids)), "seed": SEED,
                        "storage_policy": self.storage_policy}
+            def convert(prepared, output):
+                if progress:
+                    progress({"phase": "automatic_preparation", "status": "converting"})
+                return canonicalize_prepared_source(prepared, output)
+
             return prepare_canonical_source(directory, request=request,
                 acquire=lambda: self._prepare(candidate, directory, target_hours=target_hours,
                     max_download_bytes=max_download_bytes, max_extract_bytes=max_extract_bytes,
                     excluded_track_ids=excluded_track_ids, progress=progress),
-                canonicalize=canonicalize_prepared_source,
+                canonicalize=convert,
                 max_retained_bytes=max_extract_bytes, progress=progress,
                 reuse_raw_shard=candidate["component"] in ("audioset_unbalanced", "mls", "yodas2"))
         return self._prepare(candidate, directory, target_hours=target_hours,
@@ -364,9 +454,15 @@ class PublicSourceBackend:
             if original_storage > max_extract_bytes:
                 raise ValueError("선택한 FMA 원본이 자동 자료 저장 용량 한도를 초과했습니다. 기존 원본은 보존됩니다.")
         else:
-            resolution = resolve_commercial_source(component, selection=candidate["selection"], session=self.session)
             original = directory / "originals"
             original.mkdir(exist_ok=True)
+            frozen = original / "source_resolution.json"
+            if component == "yodas2" and self.storage_policy != "retain_archives" and frozen.is_file():
+                resolution = read_json(frozen)
+                if resolution.get("source_id") != component or resolution.get("selection") != candidate["selection"]:
+                    raise ValueError("Frozen YODAS2 archive selection changed")
+            else:
+                resolution = resolve_commercial_source(component, selection=candidate["selection"], session=self.session)
             self._share_metadata(resolution, original)
             if self.storage_policy in ("verified_extracted_only_v1", "canonical_flac_only_v1"):
                 from .compact_sources import prepare_compact_source
@@ -500,6 +596,16 @@ def _validate_rows(source, rows, selected, seen_hashes, seen_sources, diagnostic
     return result
 
 
+def _provider_request(component, report, operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except requests.exceptions.RequestException:
+        if report:
+            report({"phase": "automatic_connection_failure", "automatic_component": component,
+                    "label": "다운로드 서버 연결 실패"})
+        raise
+
+
 def prepare_automatic_sources(project, workspace, *, generic_hours, korean_hours,
                               preset, progress=None, backend=None, qualify_source=None,
                               material_acquisition_policy="automatic_v1"):
@@ -563,38 +669,72 @@ def prepare_automatic_sources(project, workspace, *, generic_hours, korean_hours
                 raise ValueError(f"자동 자료 준비를 시작할 공간이 부족합니다. {'feature·여유 공간' if canonical else '정규화 음원·feature'}만 최소 {minimum:,}바이트가 필요하지만 "
                     f"선택 드라이브 여유는 {free:,}바이트, 설정한 저장 한도는 {requested['limits']['max_workspace_bytes']:,}바이트입니다. "
                     f"원본·압축 자료 예상 {space['estimated_original_archive_bytes']:,}바이트는 별도입니다. 목표량을 줄이지 않고 중단했습니다.")
-        _frozen(request_path, requested)
+        effective_request = _freeze_source_request(request_path, existing, requested, config)
         backend = backend or PublicSourceBackend(default_backend,
             **({"storage_policy": policy["storage_policy"]} if compact else {}),
             **({"fma_acquisition_policy": policy["fma_acquisition_policy"]}
                if policy.get("fma_acquisition_policy") else {}))
-        sources, receipts, artifacts, shortages = [], [], [str(request_path)], []
+        sources, receipts, artifacts, shortages = [], [], list(dict.fromkeys(map(str, (request_path, effective_request)))), []
         actual = {component: 0.0 for component in policy["component_targets"]}
+        verified_archive_bytes = {"yodas2": 0} if "yodas2" in actual else {}
         seen_hashes, seen_sources, seen_tracks = set(), set(), set()
         reserved_bytes, source_storage_bytes = 0, 0
         retired_archive_bytes, temporary_archive_peak_bytes = 0, 0
         canonical_storage_bytes, retired_original_bytes, acquired_original_peak_bytes = 0, 0, 0
         for component, target in policy["component_targets"].items():
             inventory_path = state / (component + "_inventory.json")
-            inventory = read_json(inventory_path) if inventory_path.exists() else backend.inventory(component)
+            inventory = (read_json(inventory_path) if inventory_path.exists()
+                         else _provider_request(component, progress, backend.inventory, component))
             _frozen(inventory_path, inventory)
             artifacts.append(str(inventory_path))
             if (not isinstance(inventory, list) or len(inventory) > 100000
                     or len({row.get("key") for row in inventory}) != len(inventory)):
                 raise ValueError("Automatic source inventory is ambiguous or oversized")
-            for candidate in inventory:
-                if actual[component] + 1e-9 >= target:
+            if any(row.get("component") != component or not isinstance(row.get("key"), str)
+                   or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", row["key"]) for row in inventory):
+                raise ValueError("Automatic source candidate is unsafe or belongs to another component")
+            stage_yodas = getattr(backend, "stage_yodas2_batch", None)
+            first_batch = 0
+            if canonical and policy["preset"] == "test" and component == "yodas2" and target == TRIAL_KOREAN_HOURS and stage_yodas:
+                plan = read_json(_TRIAL_YODAS_BATCH)
+                first_batch = len(plan["keys"])
+                prefix = inventory[:first_batch]
+                if (not first_batch or plan["revision"] != requested["providers"][component] or plan["target_hours"] != target
+                        or [row["key"] for row in prefix] != plan["keys"]
+                        or sum(row["archive_bytes"] for row in prefix) != plan["archive_bytes"]):
+                    raise ValueError("한국어 웹 음성 공급처 목록이 500시간 계획과 일치하지 않습니다.")
+                batch_plan = state / _TRIAL_YODAS_BATCH.name
+                _frozen(batch_plan, plan)
+                artifacts.append(str(batch_plan))
+            batch_end = 0
+            for index, candidate in enumerate(inventory):
+                if actual[component] + 1e-9 >= target and (not first_batch or index == batch_end):
                     break
+                if first_batch and index == batch_end:
+                    remaining = target - actual[component]
+                    count = (max(1, min(first_batch, math.ceil(round(remaining * index / actual[component], 9))))
+                             if index and actual[component] > 0 else first_batch)
+                    batch_end = min(len(inventory), index + count)
+                    _provider_request(component, progress, stage_yodas, inventory[index:batch_end],
+                        max_download_bytes=requested["limits"]["max_download_bytes"] - reserved_bytes,
+                        max_workspace_bytes=requested["limits"]["max_workspace_bytes"] - space["minimum_known_bytes"] - source_storage_bytes,
+                        previous_bytes=verified_archive_bytes[component],
+                        progress=progress)
                 key = candidate.get("key")
-                if candidate.get("component") != component or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key):
-                    raise ValueError("Automatic source candidate is unsafe or belongs to another component")
                 part = state / "parts" / key
                 part.mkdir(parents=True, exist_ok=True)
                 record_path = part / "source.json"
                 remaining_budget = requested["limits"]["max_download_bytes"] - reserved_bytes
+                archive_bytes = candidate.get("archive_bytes")
+                tracks_transfer = component in verified_archive_bytes and type(archive_bytes) is int and archive_bytes > 0
                 if progress:
+                    saved_part = record_path.is_file()
                     progress({"label": "학습용 비호출 자료 자동 준비: " + component,
-                              "done": actual[component], "total": target, "unit": "hours", "part": key})
+                              "done": actual[component], "total": target, "unit": "hours", "part": key,
+                              "archive_preparation_status": "checking_extracted" if saved_part else None,
+                              **({"archive_transfer": {"done": archive_bytes if saved_part else None,
+                                                        "total": archive_bytes, "status": "checking"},
+                                  "verified_archive_bytes": verified_archive_bytes[component]} if tracks_transfer else {})})
                 if record_path.exists():
                     record = read_json(record_path)
                     if record.get("candidate") != candidate:
@@ -632,7 +772,6 @@ def prepare_automatic_sources(project, workspace, *, generic_hours, korean_hours
                     part_bytes = record["reserved_download_bytes"]
                     part_storage = record["original_storage_bytes"]
                 else:
-                    archive_bytes = candidate.get("archive_bytes")
                     if (remaining_budget <= 0 or type(archive_bytes) is int and archive_bytes > remaining_budget):
                         shortages.append(f"{component}: automatic source byte budget is exhausted before the next part")
                         break
@@ -650,10 +789,20 @@ def prepare_automatic_sources(project, workspace, *, generic_hours, korean_hours
                     if source_room <= 0 or (not compact and type(archive_bytes) is int and archive_bytes * 2 > source_room):
                         shortages.append(f"{component}: 자동 자료 누적 저장 한도 부족. 원본·압축·추출 자료에 남은 {max(0, source_room):,}바이트로 다음 묶음을 준비할 수 없습니다.")
                         break
-                    prepared = backend.prepare(candidate, default_backend / "parts" / key,
-                        target_hours=target-actual[component], max_download_bytes=remaining_budget,
+                    def report_part(event):
+                        progress({**event, "automatic_component": component})
+
+                    shared_part = default_backend / "parts" / key
+                    part_target = max(1e-9, target - actual[component])
+                    if effective_request != request_path and (shared_part / "canonical_request.json").is_file():
+                        # A previous run may have stopped before the pinned resolution was
+                        # written. Resume its exact shard request; the new target only
+                        # controls the outer loop since YODAS2 always uses a whole shard.
+                        part_target = existing["policy"]["component_targets"][component] - actual[component]
+                    prepared = _provider_request(component, progress, backend.prepare, candidate, shared_part,
+                        target_hours=part_target, max_download_bytes=remaining_budget,
                         max_extract_bytes=min(source_room, max(1, free-_RESERVE)),
-                        excluded_track_ids=sorted(seen_tracks), progress=progress)
+                        excluded_track_ids=sorted(seen_tracks), progress=report_part if progress else None)
                     source = dict(prepared["source"])
                     diagnostics = []
                     copy_storage = {"bytes": 0}
@@ -707,9 +856,14 @@ def prepare_automatic_sources(project, workspace, *, generic_hours, korean_hours
                     raise ValueError("Persisted automatic sources exceed their cumulative workspace cap")
                 receipts.extend(part_receipts)
                 artifacts.extend([str(record_path), source["source_index"], *part_artifacts])
+                if tracks_transfer:
+                    verified_archive_bytes[component] += archive_bytes
                 if not rows:
                     continue
                 try:
+                    if progress and qualify_source:
+                        progress({"phase": "automatic_preparation", "status": "checking_audio",
+                                  "automatic_component": component})
                     qualification = qualify_source(source) if qualify_source else None
                 except ValueError as error:
                     # Only the preparation API's explicit all-technical-rejects
@@ -741,12 +895,16 @@ def prepare_automatic_sources(project, workspace, *, generic_hours, korean_hours
                     "content_approved": False, "updated_at": now()})
                 if progress:
                     progress({"label": "학습용 비호출 자료 기술 검사 완료: " + component,
-                              "done": actual[component], "total": target, "unit": "hours", "part": key})
+                              "done": actual[component], "total": target, "unit": "hours", "part": key,
+                              "archive_preparation_status": None,
+                              **({"archive_transfer": None, "verified_archive_bytes": verified_archive_bytes[component]}
+                                 if tracks_transfer else {})})
             if actual[component] + 1e-9 < target:
                 shortages.append(f"{component}: {actual[component]:g} unique {'post-QC Train' if qualify_source else 'header'} hours prepared, {target:g} required")
-        result = {"sources": sources, "plan": {**policy, "request": _binding(request_path)},
+        result = {"sources": sources, "plan": {**policy, "request": _binding(effective_request)},
             "receipts": receipts, "artifacts": list(dict.fromkeys(artifacts)),
-            "component_actual_hours": actual, "shortages": list(dict.fromkeys(shortages)),
+            "component_actual_hours": actual, "component_verified_archive_bytes": verified_archive_bytes,
+            "shortages": list(dict.fromkeys(shortages)),
             "actual_download_bytes": reserved_bytes, "download_byte_scope": "Conservative pinned source byte reservation, not a network-retry traffic measurement",
             "source_storage_bytes": source_storage_bytes, "space_plan": space,
             "hours_scope": "post_technical_QC_Train" if qualify_source else "provider_index_and_audio_headers_only",

@@ -19,8 +19,10 @@ from .streaming import VerifiedAudioFiles, manifest_index
 from .project import load_project
 from .storage import project_storage
 from .task_progress import emit as report_task_progress
+from .training_context import clip_samples, clip_seconds, feature_frames
 
 MAX_NOISE_OFFSET_ATTEMPTS = 64
+MAX_NOISE_SOURCE_ATTEMPTS = 8
 MIN_NOISE_RMS = 1e-8
 FEATURE_SCAN_BLOCK_BYTES = 8 * 1024 * 1024
 _POSITIVE_WINDOW_CACHE_SIZE = 16
@@ -36,10 +38,11 @@ class FeatureGenerationPaused(RuntimeError):
     """Feature preparation stopped at a durable row boundary."""
 
 
-def _feature_implementation_sha256():
+def _feature_implementation_sha256(frames=16):
     from .studio import _compute_dispatch_compatible_digest
 
-    return _compute_dispatch_compatible_digest("features.py", digest(__file__))
+    context = {"context_frames": frames} if frames != 16 else {}
+    return _compute_dispatch_compatible_digest("features.py", digest(__file__), **context)
 
 
 def _check_feature_pause(pause_requested):
@@ -128,11 +131,15 @@ def seed_for(seed, role, sample_id, round_id):
     return int(identity([seed, role, sample_id, round_id])[:16], 16)
 
 
-def prepare_noise_index(settings, noises):
+def prepare_noise_index(settings, noises, *, seconds=2):
     """Compile the unchanged sampling distribution once, rather than per draw."""
     available = {}
     for category in settings["category_weights"]:
         group = [n for n in noises if n["category"] == category]
+        if seconds > 2:
+            contiguous = [n for n in group if
+                          (n.get("end_s") or n.get("duration_s") or 0) - n.get("start_s", 0) >= seconds]
+            group = contiguous or group
         weights = np.asarray([settings["korean_speech_weight"]
             if category == "competing_speech" and n.get("language") in ("Korean", "ko", "kor") else 1
             for n in group], float)
@@ -140,7 +147,22 @@ def prepare_noise_index(settings, noises):
     return available
 
 
-def _non_silent_noise_window(root, noise, samples, offset, mask, seed):
+def _extend_background(samples, size):
+    overlap = min(160, len(samples) // 4) if size > 32000 else 0
+    if not overlap:
+        return np.tile(samples, int(np.ceil(size / len(samples))))[:size]
+    fade = np.linspace(0, 1, overlap)
+    seam = (1 - fade) * samples[-overlap:] + fade * samples[:overlap]
+    period = np.concatenate((seam, samples[overlap:-overlap]))
+    lead = samples[:-overlap]
+    return np.concatenate((lead, np.tile(period, int(np.ceil((size - len(lead)) / len(period))))))[:size]
+
+
+class _SilentNoiseWindow(ValueError):
+    """Every tried offset in one admitted noise source was silent."""
+
+
+def _non_silent_noise_window(root, noise, samples, offset, mask, seed, size=32000):
     """Retry only offsets within the same selected source using a private RNG.
 
     The ordinary sampling RNG selected category/file/first offset already.
@@ -149,14 +171,14 @@ def _non_silent_noise_window(root, noise, samples, offset, mask, seed):
     does not imply a non-silent random 2s window or clean active region.
     """
     first_offset = offset
-    scope = "clean_active_region" if mask is not None else "whole_2s_clip"
+    scope = "clean_active_region" if mask is not None else (
+        "whole_2s_clip" if size == 32000 else "whole_context_clip")
     retry_rng = None
     first_rms = None
     for attempt in range(1, MAX_NOISE_OFFSET_ATTEMPTS + 1):
-        if len(samples) < 32000:
-            # Preserve the existing short-file tiling and sample positions.
-            samples = np.tile(samples, int(np.ceil(32000 / len(samples))))
-        samples = samples[:32000]
+        if len(samples) < size:
+            samples = _extend_background(samples, size)
+        samples = samples[:size]
         level = rms(samples, mask)
         if not np.isfinite(level):
             raise ValueError(f"Nonfinite noise RMS for source {source_key(noise)} in {scope}")
@@ -176,9 +198,8 @@ def _non_silent_noise_window(root, noise, samples, offset, mask, seed):
                     source_key(noise), noise.get("logical_audio_sha256", noise["sha256"]), scope])[:16], 16)
                 retry_rng = np.random.default_rng(retry_seed)
             # seek_audio propagates broken/missing/nonfinite input errors.
-            # No category/file replacement and no clean fallback is allowed.
-            samples, offset = seek_audio(root, noise, 2, retry_rng)
-    raise ValueError(
+            samples, offset = seek_audio(root, noise, size / 16000, retry_rng)
+    raise _SilentNoiseWindow(
         f"No non-silent noise window for source {source_key(noise)} "
         f"(category={noise['category']}, scope={scope}) after "
         f"{MAX_NOISE_OFFSET_ATTEMPTS} offsets; first_offset_s={first_offset}. "
@@ -186,15 +207,48 @@ def _non_silent_noise_window(root, noise, samples, offset, mask, seed):
     )
 
 
-def _read_positive_window(root, row):
+def _background_window(root, group, probabilities, rng, mask, seed, size):
+    """Keep the usual draw and try other admitted files only on exhaustion."""
+    selected = int(rng.choice(len(group), p=probabilities))
+    source_rng = rng
+    weights = None
+    rejected = []
+    for attempt in range(MAX_NOISE_SOURCE_ATTEMPTS):
+        noise = group[selected]
+        samples, offset = seek_audio(root, noise, size / 16000, source_rng)
+        try:
+            samples, offset, diagnostics = _non_silent_noise_window(root, noise, samples, offset, mask, seed, size)
+        except _SilentNoiseWindow as error:
+            if weights is None:
+                weights = probabilities.copy()
+                retry_seed = int(identity([seed, "non_silent_noise_source_v1", noise["category"]])[:16], 16)
+                source_rng = np.random.default_rng(retry_seed)
+            rejected.append(source_key(noise))
+            for index, candidate in enumerate(group):
+                if candidate["path"] == noise["path"]:
+                    weights[index] = 0
+            remaining = weights.sum()
+            if not remaining or attempt + 1 == MAX_NOISE_SOURCE_ATTEMPTS:
+                if len(rejected) == 1:
+                    raise
+                raise ValueError(f"{error} No usable {noise['category']} background after "
+                                 f"checking {len(rejected)} admitted files.") from error
+            selected = int(source_rng.choice(len(group), p=weights / remaining))
+        else:
+            if rejected:
+                diagnostics["noise_rejected_source_ids"] = rejected
+            return noise, samples, offset, diagnostics
+
+
+def _read_positive_window(root, row, *, size=32000):
     start, end = row["call_start_s"], row["call_end_s"]
     audio, _ = seek_audio(root, {**row, "start_s": start, "end_s": end}, end - start)
-    if len(audio) > 29440:
-        raise ValueError("Complete word must fit a 2s clip with 80ms head/tail; quarantine, do not cut syllables")
+    if len(audio) > size - 2560:
+        raise ValueError(f"Complete word must fit a {size / 16000:g}s clip with 80ms head/tail; quarantine, do not cut syllables")
     return audio
 
 
-def _repeat_positive_windows(root, rounds):
+def _repeat_positive_windows(root, rounds, *, size=32000):
     if rounds == 1:
         return None, {"strategy": "read_per_sample", "reason": "one_round"}
     limits = {**host_memory_headroom(), **windows_job_commit_headroom()}
@@ -208,7 +262,8 @@ def _repeat_positive_windows(root, rounds):
     @lru_cache(maxsize=_POSITIVE_WINDOW_CACHE_SIZE)
     def decode(path, source_sha, start, end):
         before = identity_of(path)
-        audio = _read_positive_window(root, {"path": path, "sha256": source_sha, "call_start_s": start, "call_end_s": end})
+        audio = _read_positive_window(root, {"path": path, "sha256": source_sha, "call_start_s": start, "call_end_s": end},
+                                      size=size)
         if identity_of(path) != before:
             raise ValueError(f"Positive audio changed during decoding: {path}")
         audio.flags.writeable = False
@@ -225,21 +280,22 @@ def _repeat_positive_windows(root, rounds):
                          "maximum_cached_windows": _POSITIVE_WINDOW_CACHE_SIZE}
 
 
-def augment(root, row, role, round_id, settings, noises, rirs, noise_index=None, *, positive_window=None):
+def augment(root, row, role, round_id, settings, noises, rirs, noise_index=None, *, positive_window=None, size=32000):
     seed = seed_for(settings["seed"], role, row["sample_id"], round_id)
     rng = np.random.default_rng(seed)
-    clip = np.zeros(32000, dtype=np.float64)
+    clip = np.zeros(size, dtype=np.float64)
+    duration = size / 16000
     if role == "positive":
-        audio = _read_positive_window(root, row) if positive_window is None else positive_window(row)
-        start = int(rng.integers(1280, 32000 - len(audio) - 1280 + 1))
+        audio = _read_positive_window(root, row, size=size) if positive_window is None else positive_window(row)
+        start = int(rng.integers(1280, size - len(audio) - 1280 + 1))
         clip[start:start + len(audio)] = audio
         bounds = [start / 16000, (start + len(audio)) / 16000]
         mask = active_speech_mask(clip, *bounds)
     else:
-        audio, _ = seek_audio(root, row, 2)
-        clip[:min(len(audio), 32000)] = audio[:32000]
+        audio, _ = seek_audio(root, row, duration)
+        clip[:min(len(audio), size)] = audio[:size]
         bounds = None
-        mask = active_speech_mask(clip, 0, min(len(audio), 32000) / 16000) if row.get("speech") and rms(clip) > 1e-8 else None
+        mask = active_speech_mask(clip, 0, min(len(audio), size) / 16000) if row.get("speech") and rms(clip) > 1e-8 else None
     details = {"sample_id": row["sample_id"], "source_id": source_key(row), "round_id": round_id,
                "seed": seed, "call_bounds_in_clip": bounds, "noise_id": None, "rir_id": None,
                "snr_db": None, "measured_snr_db": None}
@@ -249,20 +305,18 @@ def augment(root, row, role, round_id, settings, noises, rirs, noise_index=None,
         norm = np.sqrt(np.sum(impulse ** 2))
         if norm <= 1e-8:
             raise ValueError("Silent RIR")
-        clip = fftconvolve(clip, impulse / norm)[:32000]
+        clip = fftconvolve(clip, impulse / norm)[:size]
         details["rir_id"] = source_key(rir)
     draw = rng.random()
     if noises and draw >= settings["clean_probability"]:
         categories = list(settings["category_weights"])
-        available = prepare_noise_index(settings, noises) if noise_index is None else noise_index
+        available = prepare_noise_index(settings, noises, seconds=duration) if noise_index is None else noise_index
         if any(not group for group, _ in available.values()):
             raise ValueError("All declared noise categories need admitted material; do not silently renormalize")
         weights = np.asarray([settings["category_weights"][k] for k in categories], float)
         category = categories[int(rng.choice(len(categories), p=weights / weights.sum()))]
         group, probabilities = available[category]
-        noise = group[int(rng.choice(len(group), p=probabilities))]
-        samples, offset = seek_audio(root, noise, 2, rng)
-        samples, offset, offset_diagnostics = _non_silent_noise_window(root, noise, samples, offset, mask, seed)
+        noise, samples, offset, offset_diagnostics = _background_window(root, group, probabilities, rng, mask, seed, size)
         details.update(offset_diagnostics)
         details.update(noise_id=source_key(noise), noise_category=category, noise_offset_s=offset)
         if mask is not None:
@@ -292,6 +346,9 @@ def build_features(project, role, output=None, rounds=None, batch_size=32, smoke
     _check_feature_pause(pause_requested)
     report_task_progress("feature_admission", "특징 추출 원본·승인 자료 확인", eta_eligible=False)
     root, config = load_project(project)
+    frames = feature_frames(config.get("runtime", {}))
+    shape = (frames, 96)
+    size, seconds = clip_samples(frames), clip_seconds(frames)
     pool = "positive_train" if role == "positive" else role
     if pool not in ("positive_train", "generic_negative", "korean_negative", "hard_negative"):
         raise ValueError("Only declared training pools are supported")
@@ -335,7 +392,7 @@ def build_features(project, role, output=None, rounds=None, batch_size=32, smoke
         materials[material] = rows
     if not materials["noise"] and config["augmentation"]["clean_probability"] < 1:
         raise ValueError("Non-clean augmentation needs reviewed noise materials")
-    noise_index = prepare_noise_index(config["augmentation"], materials["noise"])
+    noise_index = prepare_noise_index(config["augmentation"], materials["noise"], seconds=seconds)
     if output:
         directory = Path(output).resolve()
     elif role == "positive" and rounds != config["augmentation_rounds"]:
@@ -348,19 +405,25 @@ def build_features(project, role, output=None, rounds=None, batch_size=32, smoke
             for row in iter_rows(manifest):
                 path = resolved(root, row["path"])
                 _, duration = index.file_info((str(path), row["sha256"]), lambda: sf.info(path))
-                if row.get("end_s", duration) - row.get("start_s", 0) > 2.0001:
-                    raise ValueError("Formal Negative requires fixed 2s windows; run koww windows first")
+                if row.get("end_s", duration) - row.get("start_s", 0) > seconds + .0001:
+                    raise ValueError(f"Formal Negative requires fixed {seconds:g}s windows; run koww windows first")
     qualification = None
     if frontend is None:
         report_task_progress("feature_frontend", "특징 추출 모델 준비·동일성 확인", eta_eligible=False)
         from .frontend import qualified_fast_frontend
-        probes = [augment(root, row, role, 0, config["augmentation"], materials["noise"], materials["rir"], noise_index)[0]
+        probes = [augment(root, row, role, 0, config["augmentation"], materials["noise"], materials["rir"],
+                          noise_index, size=size)[0]
                   for row in islice(iter_rows(manifest), 8)]
-        frontend, qualification = qualified_fast_frontend(resolved(root, config["frontend_dir"]), probes)
+        frontend, qualification = qualified_fast_frontend(resolved(root, config["frontend_dir"]), probes,
+            **({"frames": frames} if frames != 16 else {}))
+    if tuple(frontend.identity.get("feature_shape", (16, 96))) != shape:
+        raise ValueError("Feature frontend does not match the declared model context")
     contract = {"schema_version": 2, "source_manifest_sha256": source_manifest_sha, "role": role,
         "rounds": rounds, "source_rows": source_count, "source_rows_identity_sha256": source_identity.hexdigest(),
         "materials": materials, "augmentation": config["augmentation"],
-        "frontend": frontend.identity, "implementation_sha256": _feature_implementation_sha256(), "smoke": smoke}
+        "frontend": frontend.identity,
+        "implementation_sha256": _feature_implementation_sha256(frames) if frames != 16 else _feature_implementation_sha256(),
+        "smoke": smoke}
     expected = source_count * rounds
     if expected < 1 or batch_size < 1:
         raise ValueError("Positive cache and batch sizes required")
@@ -387,11 +450,11 @@ def build_features(project, role, output=None, rounds=None, batch_size=32, smoke
                 raise ValueError("Missing resumable feature artifacts")
             array = np.lib.format.open_memmap(path, mode="r+")
         else:
-            array = np.lib.format.open_memmap(path, mode="w+", dtype=np.float32, shape=(expected, 16, 96))
-        if array.shape != (expected, 16, 96) or array.dtype != np.float32:
+            array = np.lib.format.open_memmap(path, mode="w+", dtype=np.float32, shape=(expected, *shape))
+        if array.shape != (expected, *shape) or array.dtype != np.float32:
             raise ValueError("Resume cache shape mismatch")
         start, journal_bytes, journal_hash = _resume_feature_journal(journal, checkpoint, array, contract_sha, pause_requested)
-        positive_window, source_reads = _repeat_positive_windows(root, rounds) if role == "positive" else (None, None)
+        positive_window, source_reads = _repeat_positive_windows(root, rounds, size=size) if role == "positive" else (None, None)
         started = time.perf_counter()
         def items_to_prepare():
             sources = islice(iter_rows(manifest), start // rounds, None)
@@ -406,7 +469,7 @@ def build_features(project, role, output=None, rounds=None, batch_size=32, smoke
         def prepare(item):
             index, source, round_id = item
             samples, info = augment(root, source, role, round_id, config["augmentation"],
-                                    materials["noise"], materials["rir"], noise_index, positive_window=positive_window)
+                                    materials["noise"], materials["rir"], noise_index, positive_window=positive_window, size=size)
             return samples, {"feature_row": index, **info}
 
         workers = 2 if frontend.identity.get("provider") == "CUDAExecutionProvider" else 1
@@ -419,7 +482,7 @@ def build_features(project, role, output=None, rounds=None, batch_size=32, smoke
                 timings["audio_wait"] += stamp - ready_at
                 samples, rows = zip(*batch)
                 values = frontend.embed(np.asarray(samples, dtype=np.int16))
-                if values.shape != (len(rows), 16, 96) or values.dtype != np.float32 or not np.isfinite(values).all():
+                if values.shape != (len(rows), *shape) or values.dtype != np.float32 or not np.isfinite(values).all():
                     raise ValueError("Invalid frontend output")
                 checkpoint_started = time.perf_counter()
                 timings["frontend"] += checkpoint_started - stamp
@@ -466,7 +529,7 @@ def build_features(project, role, output=None, rounds=None, batch_size=32, smoke
         return verify_cache(directory, pause_requested=pause_requested) if pause_requested else verify_cache(directory)
 
 
-def _verify_feature_payload(feature_path, expected_sha256, feature_rows, pause_requested=None, *, prepare_copy=None):
+def _verify_feature_payload(feature_path, expected_sha256, feature_rows, pause_requested=None, *, prepare_copy=None, frames=16):
     """Verify every file byte and every stored float in one sequential read.
 
     NumPy's public NPY reader validates v1/v2/v3 headers, payload bounds and
@@ -484,13 +547,13 @@ def _verify_feature_payload(feature_path, expected_sha256, feature_rows, pause_r
             raise ValueError("Feature payload hash changed")
         raise
     shape, dtype, data_offset, payload_bytes = header.shape, header.dtype, int(header.offset), int(header.nbytes)
-    if shape != (feature_rows, 16, 96) or not np.issubdtype(dtype, np.floating):
+    if shape != (feature_rows, frames, 96) or not np.issubdtype(dtype, np.floating):
         if _feature_digest(feature_path, pause_requested) != expected_sha256:
             raise ValueError("Feature payload hash changed")
         raise ValueError("Invalid feature shape/dtype")
     copy_rows = prepare_copy(header) if prepare_copy is not None and header.flags.c_contiguous else None
     del header
-    row_bytes = 16 * 96 * dtype.itemsize
+    row_bytes = frames * 96 * dtype.itemsize
     alignment = row_bytes if copy_rows is not None else dtype.itemsize
     block_bytes = (max(row_bytes, FEATURE_SCAN_BLOCK_BYTES // row_bytes * row_bytes)
                    if copy_rows is not None else FEATURE_SCAN_BLOCK_BYTES)
@@ -524,7 +587,7 @@ def _verify_feature_payload(feature_path, expected_sha256, feature_rows, pause_r
                 # Check every block even if an earlier block was nonfinite.
                 finite = bool(np.isfinite(values).all()) and finite
                 if copy_rows is not None and finite:
-                    copy_rows(values.reshape(-1, 16, 96))
+                    copy_rows(values.reshape(-1, frames, 96))
             pending = numeric[whole_bytes:]
             report_task_progress("feature_cache_verification", "기존 특징 배열 무결성·형식 검사",
                                  payload_bytes - remaining, payload_bytes, "bytes", eta_eligible=False)
@@ -620,8 +683,14 @@ def verify_cache(directory, *, pause_requested=None, _prepare_generic_copy=None)
         if (meta.get("role") == "generic_negative" and meta["feature_sha256"] == GENERIC_SHA
                 and meta["feature_rows"] == 5625000):
             prepare_copy = _prepare_generic_copy
+    frames = 16
+    if not meta.get("imported_precomputed"):
+        shape = meta.get("frontend", {}).get("feature_shape", [16, 96])
+        if not isinstance(shape, (tuple, list)) or len(shape) != 2 or shape[1] != 96:
+            raise ValueError("Invalid feature shape/dtype")
+        frames = feature_frames({"feature_frames": shape[0]})
     shape, dtype = _verify_feature_payload(feature_path, meta["feature_sha256"], meta["feature_rows"],
-                                           pause_requested, prepare_copy=prepare_copy)
+        pause_requested, prepare_copy=prepare_copy, **({"frames": frames} if frames != 16 else {}))
     if meta.get("imported_precomputed"):
         if meta.get("role") != "generic_negative" or meta["feature_sha256"] != GENERIC_SHA or meta["feature_rows"] != 5625000 or dtype != np.float16:
             raise ValueError("Unsupported imported feature cache")
@@ -639,7 +708,9 @@ def compare_rounds(first, second):
     ma, mb = verify_cache(a), verify_cache(b)
     ca, cb = read_json(a / "contract.json"), read_json(b / "contract.json")
     ca.pop("rounds"); cb.pop("rounds")
-    known_writers = _PRIOR_FEATURE_WRITERS | {_feature_implementation_sha256()}
+    frames = feature_frames({"feature_frames": ca["frontend"].get("feature_shape", [16, 96])[0]})
+    current = _feature_implementation_sha256(frames) if frames != 16 else _feature_implementation_sha256()
+    known_writers = _PRIOR_FEATURE_WRITERS | {current}
     if ca.get("implementation_sha256") in known_writers and cb.get("implementation_sha256") in known_writers:
         ca.pop("implementation_sha256")
         cb.pop("implementation_sha256")

@@ -21,6 +21,7 @@ from .task_progress import emit
 
 _GRAPH_BACKEND = "exact_shape_predictor_and_talker_cuda_graph"
 _CLONE_BATCH_SIZE = 4
+_WIDE_CLONE_BATCH_SIZE = 8
 _BATCH_GRAPH_BACKEND = "exact_shape_predictor_and_talker_cuda_graph_batch4"
 _EAGER_BATCH_BACKEND = "eager_cuda_same_voice_batch4"
 MIXED_VOICE_BATCH_SIZE = _CLONE_BATCH_SIZE
@@ -31,6 +32,8 @@ _MIN_WARM_GAIN = .05
 # A four-row graph capture reserved 800 MiB above the eager batch in testing.
 # Keep extra space for graph captures and the eager decoder across prompts.
 _BATCH_GRAPH_CAPTURE_HEADROOM = 1024**3
+# Reserve proportionally more room before attempting a wider capture.
+_WIDE_BATCH_GRAPH_CAPTURE_HEADROOM = 2 * _BATCH_GRAPH_CAPTURE_HEADROOM
 _EXECUTION_REPORTS = ContextVar("studio_tts_execution_reports", default=None)
 
 
@@ -55,11 +58,12 @@ def _cuda_memory_headroom(cuda, device):
     return budgets
 
 
-def _batch_graph_capture_budget(cuda, device):
+def _batch_graph_capture_budget(cuda, device, batch_size):
     budgets = _cuda_memory_headroom(cuda, device)
     limiting = min(budgets, key=budgets.__getitem__)
+    required = _WIDE_BATCH_GRAPH_CAPTURE_HEADROOM if batch_size == _WIDE_CLONE_BATCH_SIZE else _BATCH_GRAPH_CAPTURE_HEADROOM
     return {"limits_bytes": budgets, "available_bytes": budgets[limiting], "limiting_factor": limiting,
-            "required_headroom_bytes": _BATCH_GRAPH_CAPTURE_HEADROOM}
+            "required_headroom_bytes": required}
 
 
 def _graph_capacity_exceeded(error):
@@ -175,7 +179,8 @@ class CloneRuntime:
         self.disabled = backend == "eager" or expected_reuses == 1
         self._cuda_graph_capable = False
         self._batch_disabled = backend == "eager"
-        self._batch_graph = None
+        self._batch_graphs = {}
+        self._disabled_batch_sizes = set()
         self._batch_checked = {}
         self._batch_rejected = {}
         self._mixed_voice_batch_capable = False
@@ -312,7 +317,7 @@ class CloneRuntime:
     def _release_cuda_graphs(self, cuda, reason, budget=None):
         # Batch methods are uninstalled before this call. Drop both graph pools
         # before evicting allocator cache so an eager decoder can use the space.
-        self._batch_graph = None
+        self._batch_graphs.clear()
         self._batch_checked.clear()
         self._batch_disabled = True
         self._mixed_predictor_graph = None
@@ -326,12 +331,23 @@ class CloneRuntime:
             self.report["cuda_graph_memory_fallback"]["capture_budget"] = budget
         self._save()
 
-    def _batch_graph_has_headroom(self, cuda, report):
-        budget = _batch_graph_capture_budget(cuda, self.cuda_device)
+    def _drop_batch_graph(self, cuda, batch_size):
+        self._batch_graphs.pop(batch_size, None)
+        self._disabled_batch_sizes.add(batch_size)
+        with cuda.device(self.cuda_device):
+            cuda.empty_cache()
+
+    def _batch_graph_has_headroom(self, cuda, report, batch_size=_CLONE_BATCH_SIZE):
+        budget = _batch_graph_capture_budget(cuda, self.cuda_device, batch_size)
         report["capture_budget"] = budget
         if budget["available_bytes"] >= budget["required_headroom_bytes"]:
             return True
-        if self._batch_graph is not None or self.predictor is not None or self._mixed_predictor_graph is not None:
+        if batch_size == _WIDE_CLONE_BATCH_SIZE:
+            if batch_size in self._batch_graphs:
+                self._drop_batch_graph(cuda, batch_size)
+            report["reason"] = "Insufficient CUDA memory headroom for the eight-row graph"
+            return False
+        if self._batch_graphs or self.predictor is not None or self._mixed_predictor_graph is not None:
             reason = "Insufficient CUDA memory headroom with retained synthesis graphs"
             self._release_cuda_graphs(cuda, reason, budget)
         else:
@@ -356,8 +372,8 @@ class CloneRuntime:
         return wavs, rate, limit
 
     @contextmanager
-    def _use_batch_graph(self, *, predictor_only=False):
-        """Temporarily install the four-row graph around Qwen's batch call."""
+    def _use_batch_graph(self, batch_size=_CLONE_BATCH_SIZE, *, predictor_only=False):
+        """Temporarily install the exact graph for the requested batch width."""
         import torch
         from .tts_cuda_graph import enable_exact_talker_graph, enable_predictor_graph
 
@@ -377,16 +393,16 @@ class CloneRuntime:
                     self._mixed_predictor_graph = predictor.generate
                 else:
                     predictor.generate = self._mixed_predictor_graph
-            elif self._batch_graph is None:
+            elif batch_size not in self._batch_graphs:
                 if self.predictor is not None:
                     predictor.generate = self.predictor["original_generate"]
                     inner.forward = self.talker["original_forward"]
                 with torch.random.fork_rng(devices=[self.cuda_device]):
-                    enable_predictor_graph(self.model, exact_shapes=True, batch_size=_CLONE_BATCH_SIZE)
-                    graph = enable_exact_talker_graph(self.model, batch_size=_CLONE_BATCH_SIZE)
-                self._batch_graph = predictor.generate, inner.forward, graph["graphs"]
+                    enable_predictor_graph(self.model, exact_shapes=True, batch_size=batch_size)
+                    graph = enable_exact_talker_graph(self.model, batch_size=batch_size)
+                self._batch_graphs[batch_size] = predictor.generate, inner.forward, graph["graphs"]
             else:
-                predictor.generate, inner.forward = self._batch_graph[:2]
+                predictor.generate, inner.forward = self._batch_graphs[batch_size][:2]
             yield
         finally:
             predictor.generate, inner.forward = previous
@@ -397,7 +413,8 @@ class CloneRuntime:
         batch_size = len(kwargs["text"])
         with _capture_batch_termination(self.model, limit, batch_size) as endings:
             if accelerated:
-                with torch.inference_mode(), self._use_batch_graph(predictor_only=accelerated == _MIXED_PREDICTOR_BACKEND):
+                with torch.inference_mode(), self._use_batch_graph(
+                        batch_size, predictor_only=accelerated == _MIXED_PREDICTOR_BACKEND):
                     wavs, rate = self.model.generate_voice_clone(**kwargs)
             else:
                 wavs, rate = self._eager(kwargs)
@@ -425,14 +442,16 @@ class CloneRuntime:
             eager_reference.append(expected)
         expected_cpu, expected_cuda = torch.get_rng_state(), torch.cuda.get_rng_state(device)
         report["eager_seconds"] = eager_seconds
-        if not self._batch_graph_has_headroom(torch.cuda, report):
+        batch_size = len(kwargs["text"])
+        if not self._batch_graph_has_headroom(torch.cuda, report, batch_size):
             return None
         accelerated = _MIXED_PREDICTOR_BACKEND if predictor_only else True
 
         def bucket_count():
             if predictor_only:
                 return 1 if self._mixed_predictor_graph is not None else None
-            return len(self._batch_graph[2]) if self._batch_graph is not None else None
+            graph = self._batch_graphs.get(batch_size)
+            return len(graph[2]) if graph is not None else None
 
         buckets = bucket_count()
         actual, cold_seconds = measure(accelerated)
@@ -510,15 +529,26 @@ class CloneRuntime:
             self._save()
             return (eager_reference[0] if eager_reference else self._run_batch(kwargs, limit, accelerated=False)), False
 
-    def generate_short_clone_batch(self, *, batch_seed, expected_reuses=None, retry=False, allow_eager=False, **kwargs):
-        """Synthesize four clips for one prompt, returning each clip's EOS evidence."""
+    def generate_short_clone_wide_batch(self, **kwargs):
+        """Try the qualified eight-row route so callers can fall back by width."""
+        return self.generate_short_clone_batch(batch_size=_WIDE_CLONE_BATCH_SIZE, **kwargs)
+
+    def generate_short_clone_batch(self, *, batch_seed, expected_reuses=None, retry=False, allow_eager=False,
+                                   batch_size=_CLONE_BATCH_SIZE, **kwargs):
+        """Synthesize one prompt, returning EOS evidence for every clip."""
         if type(batch_seed) is not int or not 0 <= batch_seed < 2**32:
             raise ValueError("A batch seed must be a 32-bit unsigned integer")
+        if batch_size not in (_CLONE_BATCH_SIZE, _WIDE_CLONE_BATCH_SIZE):
+            raise ValueError("Unsupported same-voice CUDA batch width")
         self._load()
         prompt = kwargs.get("voice_clone_prompt")
         text, language = kwargs.get("text"), kwargs.get("language")
-        graph = not self._batch_disabled and self._cuda_graph_capable
-        eager = allow_eager and self._mixed_voice_batch_capable and not self._eager_same_voice_disabled
+        wide = batch_size == _WIDE_CLONE_BATCH_SIZE
+        graph = (not self._batch_disabled and self._cuda_graph_capable
+                 and batch_size not in self._disabled_batch_sizes)
+        # A wide request depends on a qualified exact graph. A four-row request
+        # can opt into the existing eager CUDA fallback with the same seed.
+        eager = not wide and allow_eager and self._mixed_voice_batch_capable and not self._eager_same_voice_disabled
         if ((not graph and not eager) or not isinstance(prompt, list) or len(prompt) != 1
                 or not isinstance(text, str) or not isinstance(language, str)):
             return None
@@ -528,13 +558,16 @@ class CloneRuntime:
         limit = _short_clone_token_limit(self.model, kwargs.get("max_new_tokens"), text=text, retry=retry)
         if not limit:
             return None
-        kwargs.update(max_new_tokens=limit, text=[text] * _CLONE_BATCH_SIZE)
+        kwargs.update(max_new_tokens=limit, text=[text] * batch_size)
         key = (id(prompt), identity({name: value for name, value in kwargs.items() if name != "voice_clone_prompt"}))
         graph = graph and key not in self._batch_rejected
         if not graph and not eager:
             return None
         qualified = key in self._batch_checked
-        report = {"at": now(), "batch_size": _CLONE_BATCH_SIZE, "accepted": False,
+        if wide and not qualified and expected_reuses == 1:
+            return None
+        graph_backend = f"{_GRAPH_BACKEND}_batch{batch_size}" if wide else _BATCH_GRAPH_BACKEND
+        report = {"at": now(), "batch_size": batch_size, "accepted": False,
                   "expected_batches_per_prompt": expected_reuses, "requalified_replay": qualified}
         device = self.cuda_device
 
@@ -549,27 +582,31 @@ class CloneRuntime:
         if graph and (not eager or qualified or expected_reuses != 1):
             memory_error = None
             try:
-                if self._batch_graph is None or self._batch_graph_has_headroom(torch.cuda, report):
+                if (not wide and not self._batch_graphs
+                        or self._batch_graph_has_headroom(torch.cuda, report, batch_size)):
                     if not qualified:
-                        emit("tts_qualification", "4개 동시 합성의 CUDA 가속 확인", eta_eligible=False)
+                        emit("tts_qualification", f"{batch_size}개 동시 합성의 CUDA 가속 확인", eta_eligible=False)
                     result = run_seeded(lambda: self._run_batch(kwargs, limit, accelerated=True) if qualified
                                         else self._qualify_batch(kwargs, limit, expected_reuses, report, eager_reference))
             except (ValueError, RuntimeError, TypeError, AttributeError) as error:
                 report["reason"] = str(error)
                 if _cuda_out_of_memory(torch.cuda, error):
                     memory_error = str(error)
-                elif self._batch_graph is None:
-                    self._batch_disabled = True
+                elif batch_size not in self._batch_graphs:
+                    self._disabled_batch_sizes.add(batch_size)
             if memory_error is not None:
                 # The traceback can retain capture tensors until the handler exits.
-                self._release_cuda_graphs(torch.cuda, memory_error, report.get("capture_budget"))
+                if eager:
+                    self._release_cuda_graphs(torch.cuda, memory_error, report.get("capture_budget"))
+                else:
+                    self._drop_batch_graph(torch.cuda, batch_size)
             if result is None:
                 self._batch_checked.pop(key, None)
                 self._batch_rejected[key] = prompt
             elif not qualified:
                 self._batch_checked[key] = prompt
-                report.update(accepted=True, backend=_BATCH_GRAPH_BACKEND)
-                self.report["batch_backend"] = _BATCH_GRAPH_BACKEND
+                report.update(accepted=True, backend=graph_backend)
+                self.report["batch_backend"] = graph_backend
             if not qualified or result is None:
                 self.report.setdefault("batch_qualifications", []).append(report)
                 self._save()
@@ -583,7 +620,7 @@ class CloneRuntime:
                 self.report["same_voice_eager_batch_fallback"] = str(error)
                 oom = _cuda_out_of_memory(torch.cuda, error)
             if oom:
-                if self._batch_graph is not None or self.predictor is not None or self._mixed_predictor_graph is not None:
+                if self._batch_graphs or self.predictor is not None or self._mixed_predictor_graph is not None:
                     self._release_cuda_graphs(torch.cuda, self.report["same_voice_eager_batch_fallback"])
                     # Try the same four seeded outputs with the graph pools gone.
                     try:
@@ -695,7 +732,7 @@ class CloneRuntime:
 
         if expected_reuses is None:
             expected_reuses = self.expected_reuses
-        if self._batch_graph is not None:
+        if self._batch_graphs:
             self._batch_graph_has_headroom(torch.cuda, {})
         if self.disabled:
             emit("tts_generation", "호출어 음성 생성", eta_eligible=True)

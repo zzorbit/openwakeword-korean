@@ -29,7 +29,9 @@ def test_new_acquisition_has_explicit_offline_plan_and_keeps_legacy_recipe(prese
     elif preset == "trial":
         assert "generic" in ids and "zeroth" not in ids
         assert {row["provider"] for row in components} == {"yodas2"}
-        assert components[0]["target_hours"] == pytest.approx(2000 / 3)
+        assert components[0]["target_hours"] == 500
+        if policy == "automatic_v3":
+            assert current["automatic_space_plan"]["estimated_download_bytes"] == 70_000_000_000
         assert legacy["shortages"]
     else:
         assert "generic" not in ids and "zeroth" not in ids
@@ -57,6 +59,61 @@ def test_worker_preserves_saved_acquisition_policy(tmp_path, monkeypatch, policy
     steps.run_stage(project, tmp_path, settings, "data_download")
     assert captured[0].get("material_acquisition_policy") == policy
     assert ("material_acquisition_policy" in captured[0]) is (policy is not None)
+
+
+def test_download_stage_writes_yodas2_batch_and_preparation_progress(tmp_path, monkeypatch):
+    from korean_openwakeword.material_downloads import MaterialDownloads
+
+    settings = steps.preset_settings("trial")
+    project = create_project(tmp_path / "bora", "보라야", "bora", positive_originals=settings["originals"],
+                             augmentation_rounds=settings["rounds"], updates=settings["updates"],
+                             generic_hours=settings["generic_hours"], korean_hours=settings["korean_hours"])
+    progress_path = project.parent / ".studio" / "progress.json"
+    snapshots = []
+    batch = {"completed": 1, "total": 2, "done_bytes": 40, "total_bytes": 100}
+
+    def prepare(project, workspace, *, progress, **kwargs):
+        owner = MaterialDownloads(workspace, progress)
+        owner.files["automatic:yodas2"] = {"id": "automatic:yodas2", "target_hours": 500}
+        owner.report({"phase": "automatic_archive_batch", "automatic_component": "yodas2", "archive_batch": batch})
+        snapshots.append(read_json(progress_path))
+        owner.report({"phase": "automatic_archive_batch", "automatic_component": "yodas2", "archive_batch": None,
+                      "batch_acquired_bytes": batch["total_bytes"]})
+        snapshots.append(read_json(progress_path))
+        return {"review_queues": []}
+
+    monkeypatch.setattr(data, "prepare_materials", prepare)
+    assert steps.run_stage(project, tmp_path, settings, "data_download")["state"] == "completed"
+    downloading, preparing = snapshots
+    assert downloading["stage"] == preparing["stage"] == "data_download"
+    assert downloading["files"][0]["archive_batch"] == batch
+    assert preparing["files"][0]["archive_batch"] is None
+    assert preparing["files"][0]["archive_preparation_status"] == "checking_archive"
+    assert preparing["files"][0]["batch_acquired_bytes"] == batch["total_bytes"]
+
+
+def test_trial_lowered_budget_preserves_original_frozen_request(tmp_path):
+    from korean_openwakeword.automatic_sources import (_freeze_source_request, _space_plan,
+                                                       automatic_source_policy)
+    config = {"targets": {"korean_hours": 500, "positive_originals": 20000}, "augmentation_rounds": 3}
+
+    def request(hours):
+        policy = automatic_source_policy(2000, hours, "trial", material_acquisition_policy="automatic_v3")
+        return {"kind": "automatic_negative_supply_v3", "policy": policy,
+                "space_plan": _space_plan(policy, config), "seed": 1234}
+
+    path = tmp_path / "request.json"
+    old = request(2000 / 3)
+    write_json(path, old)
+    original_hash = digest(path)
+    new = request(500)
+    effective = _freeze_source_request(path, old, new, config)
+    assert effective != path
+    assert read_json(effective) == {**new, "previous_request": {"path": str(path), "sha256": original_hash}}
+    assert digest(path) == original_hash
+    assert _freeze_source_request(path, old, new, config) == effective
+    with pytest.raises(ValueError, match="Automatic source request changed"):
+        _freeze_source_request(path, old, {**new, "seed": 0}, config)
 
 
 def _write_index(directory, dataset, category, language, seed, seconds=2):

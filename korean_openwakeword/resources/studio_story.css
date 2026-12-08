@@ -62,6 +62,8 @@ body.story-mode{--canvas:#171a1f;--surface:#20252c;--control:#292d33;--hover:#36
 .story-shell .story-button:disabled{opacity:.55;cursor:default}
 .story-shell .story-button:focus-visible,.story-shell .story-small:focus-visible,.story-shell .story-tool:focus-visible{outline:2px solid #a8afb7;outline-offset:3px}
 .story-scale{width:min(741px,100%)}
+.story-scale #call-duration-setting{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px;margin-top:16px}
+.story-scale #adv-call-duration{width:6em}
 .story-scale #presets,.story-scale #story-saved-presets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:0}
 :is(.story-shell,#input-form) .story-choice-card{
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
@@ -142,7 +144,10 @@ body.story-mode{--canvas:#171a1f;--surface:#20252c;--control:#292d33;--hover:#36
 .story-history-note{color:#c3cbd6;font-size:14px;line-height:22px;margin:0;overflow-wrap:anywhere}
 #story-download-activity{text-align:center}
 .story-history .story-history-row>.story-history-note{margin:0}
-.story-history[data-kind="downloads"] .story-history-row[data-failed="true"] :is(.story-history-line>span:not(.story-history-percent),.story-history-note){color:#f0a2a2}
+.story-history[data-kind="downloads"] .story-history-row[data-failed="true"]:not([data-connection-failed="true"]) :is(.story-history-line>span:not(.story-history-percent),.story-history-note){color:#f0a2a2}
+.story-history[data-kind="downloads"] .story-download-connection-error{color:#f0a2a2}
+.story-history[data-kind="downloads"] .story-history-row[data-connection-failed="true"] progress{--story-progress-fill:#e87575;background:#653f46}
+.story-history[data-kind="downloads"] .story-history-row[data-connection-failed="true"] progress::-webkit-progress-bar{background:#653f46}
 .story-progress-indicator,.story-live #progress-label:is([data-status="active"],[data-status="complete"])::after{display:inline-block;vertical-align:middle;box-sizing:border-box;width:12px;height:12px;flex:none}
 .story-progress-indicator[data-status="active"],.story-live #progress-label[data-status="active"]::after{border:2px solid #70c981;border-right-color:transparent;border-radius:50%;animation:story-progress-spin 3s linear infinite}
 .story-progress-indicator[data-status="complete"],.story-live #progress-label[data-status="complete"]::after{background:#fff;clip-path:polygon(7% 51%,21% 37%,39% 55%,81% 13%,95% 27%,39% 83%)}
