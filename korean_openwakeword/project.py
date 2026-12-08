@@ -9,6 +9,7 @@ from .common import read_json, write_json, resolved
 from .voice_design import BALANCED_VOICE_POLICY
 
 BATCH = {"generic_negative": 768, "korean_negative": 256, "positive": 100, "hard_negative": 100}
+NO_HARD_BATCH = {role: count for role, count in BATCH.items() if role != "hard_negative"}
 DEFAULT_VOICE_SAMPLE_TEXT = "오늘은 창밖으로 따뜻한 햇살이 들어옵니다."
 MAX_TRAIN_VOICE_FAMILIES = 500
 LEGACY_BATCH = {"generic_negative": 768, "korean_negative": 256, "positive": 50}
@@ -142,8 +143,8 @@ def validate_project(config):
         raise ValueError("Unsupported common evaluation download policy")
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", config.get("project_id", "")):
         raise ValueError("project_id needs a safe ASCII name, e.g. bora")
-    if config.get("batch") not in (BATCH, LEGACY_BATCH):
-        raise ValueError("New baseline batch is 768/256/100/100; historical 768/256/50/0 remains readable")
+    if config.get("batch") not in (BATCH, NO_HARD_BATCH, LEGACY_BATCH):
+        raise ValueError("Batch must match 768/256/100/100, 768/256/100/0, or historical 768/256/50/0")
     if config.get("hard_negative_samples") != config["batch"].get("hard_negative", 0):
         raise ValueError("hard_negative_samples must match the Hard Negative batch count")
     if config["batch"].get("hard_negative") and any(not config.get(key, {}).get("hard_negative") for key in ("manifests", "pool_features")):

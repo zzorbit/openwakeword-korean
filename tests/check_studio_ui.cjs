@@ -1855,13 +1855,13 @@ function pendingHardStorageRecipe() {
       first.handlers.input();
       assert.match(counts.textContent, /유사어 2종/);
       fields.children.forEach(row => { row.children[0].value = ""; });
-      first.handlers.input(); assert.match(counts.textContent, /총 0개/);
+      first.handlers.input(); assert.equal(counts.textContent, "입력한 유사어 0종 · 유사어 없이 진행");
     }
     const legacy = browser({ initialState: { projects: [{ id: "bora", wakeword: "보라야", status: "waiting_input",
       input: { kind: "hard_phrases", phrases: ["돌아와"] } }] } }); await flush();
     assert.equal(legacy.elements.get("hard-generation-counts").hidden, true);
   });
-  await test("phrase boxes add, remove and count edits without submitting on Enter or empty input", async () => {
+  await test("phrase boxes do not submit on Enter and explicitly save an empty selection", async () => {
     const project = { id: "bora", wakeword: "보라야", status: "waiting_input", stage: "hard_phrases",
       input: { kind: "hard_phrases", samples_per_phrase: 20, phrases: ["돌아와", "불러줘"] } };
     const b = browser({ initialState: { projects: [project] } }); await flush();
@@ -1885,8 +1885,12 @@ function pendingHardStorageRecipe() {
     while (fields.children.length > 1) fields.children[0].children[1].handlers.click();
     fields.children[0].children[1].handlers.click();
     assert.equal(fields.children.length, 1); assert.equal(fields.children[0].children[0].value, "");
-    await b.submit("input-form");
     assert.equal(b.calls.filter(call => call.url.endsWith("/input")).length, before);
+    assert.equal(counts.textContent, "입력한 유사어 0종 · 유사어 없이 진행");
+    await b.submit("input-form");
+    const requests = b.calls.filter(call => call.url.endsWith("/input"));
+    assert.equal(requests.length, before + 1);
+    assert.deepEqual(JSON.parse(requests.at(-1).options.body), { phrases: [] });
     assert.match(b.elements.get("input-description").textContent, /호출어와 헷갈릴 수 있는 표현을 입력하세요/);
     assert.equal(b.elements.get("input-description").textContent.includes("통째로"), false);
   });

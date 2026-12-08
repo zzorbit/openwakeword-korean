@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from korean_openwakeword import studio
-from korean_openwakeword.common import digest, read_json, write_json
+from korean_openwakeword.common import digest, identity, read_json, write_json
 from test_korean_library_studio import create, http_server, manager  # noqa: F401
 
 
@@ -105,6 +105,67 @@ def test_each_story_group_holds_for_next_and_keeps_computation_and_approval_unch
     for worker in manager.workers.items:
         request = read_json(worker.request_path)
         assert "navigation_checkpoint" not in request and "navigation_checkpoint" not in request["context"]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_explicit_empty_hard_phrases_commit_three_pool_plan(manager, monkeypatch, interrupted):
+    from korean_openwakeword.project import NO_HARD_BATCH, load_project
+    from korean_openwakeword.studio_steps import HARD_AUDIO_STAGES, run_stage
+
+    project_id = create(manager, navigation_checkpoints=True)["id"]
+    for group in GROUPS[:6]:
+        finish_group(manager, project_id, group)
+    start_group(manager, project_id, "phrases")
+    manager.workers.items[-1].finish({"state": "waiting_input", "input_kind": "hard_phrases"})
+    manager.tick()
+    saved = manager._load(project_id)
+    path = Path(saved["project"])
+    before = path.read_bytes()
+    existing_history = saved["history"]
+
+    view = manager.submit_input(project_id, {"phrases": []})
+    assert view["hard_phrases_skipped"] is False
+    assert path.read_bytes() == before
+    worker = manager.workers.items[-1]
+    request = read_json(worker.request_path)
+    assert request["context"]["inputs"]["hard_phrases"] == []
+    output = run_stage(path, manager.workspace, request["settings"], "hard_phrases", request["context"])
+    replacement = output["result"]["project_without_hard"]
+    worker.finish(output, artifact_bindings=[replacement])
+
+    if interrupted:
+        def stop_after_state_save(state):
+            if state.get("pending_no_hard_batch"):
+                raise RuntimeError("interrupted before replacing project config")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "_finish_no_hard_batch", stop_after_state_save)
+            with pytest.raises(RuntimeError, match="interrupted before replacing"):
+                current = manager._load(project_id)
+                manager._finish_job(current)
+        assert path.read_bytes() == before
+        assert read_json(manager._path(project_id))["pending_no_hard_batch"]["replacement"] == replacement
+    else:
+        manager.tick()
+
+    state = manager._load(project_id)
+    assert "pending_no_hard_batch" not in state
+    assert state["history"][:-1] == existing_history
+    assert state["settings"]["omit_hard_audio"] is True
+    assert state["config_sha256"] == digest(path) == replacement["sha256"]
+    _, config = load_project(path)
+    assert config == {**json.loads(before), "batch": NO_HARD_BATCH, "hard_negative_samples": 0}
+    assert state["execution_contract"]["settings_sha256"] == identity(state["settings"])
+    assert state["execution_contract"]["plan_sha256"] == identity(state["plan"])
+    assert not HARD_AUDIO_STAGES.intersection(row["id"] for row in state["plan"])
+    assert state["plan"][state["index"]]["id"] == "features"
+    assert state["navigation_checkpoint"]["state"] == "awaiting_next"
+    assert manager.describe(state)["hard_phrases_skipped"] is True
+
+    opened = manager.start(project_id)
+    assert opened["navigation_checkpoint"] == {"policy": "explicit_story_v1", "step": "features", "state": "awaiting_start"}
+    manager.start(project_id, expected_start_step="features")
+    assert read_json(manager.workers.items[-1].request_path)["stage"] == "features"
 
 
 def test_report_preparation_failure_resumes_only_report_and_next_opens_the_finished_site(manager, http_server):

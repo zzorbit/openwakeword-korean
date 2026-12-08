@@ -89,7 +89,8 @@
       if (!prepost && !postgenerationPositiveReview(project)) screens.splice(screens.indexOf("positive-generation"), 2, "pronunciation", "positive-generation");
       if (sampleFirstHardReview(project)) screens.splice(screens.indexOf("hard-generation"), 2, "hard-review", "hard-generation");
     }
-    return mergedReferenceReview(project) ? screens.filter(id => id !== "voices") : screens;
+    return screens.filter(id => !(id === "voices" && mergedReferenceReview(project))
+      && !(project?.hard_phrases_skipped === true && ["hard-review", "hard-generation"].includes(id)));
   }
   function stageScreen(project, id) {
     if (id === "frontend" && project?.status === "waiting_input" && project.input?.kind === "dependency_setup") return "tools";
@@ -140,7 +141,7 @@
       : postgenerationPositiveReview(project)
         ? [["positive-generation", ["positives"]], ["pronunciation", ["pilot_review"]]]
         : [["pronunciation", ["pilot", "pilot_review"]], ["positive-generation", ["positives"]]];
-    const hard = sampleFirstHardReview(project)
+    const hard = project?.hard_phrases_skipped === true ? [] : sampleFirstHardReview(project)
       ? [["hard-review", ["hard_pilot", "hard_review"]], ["hard-generation", ["hard_generation", "hard_connect"]]]
       : [["hard-generation", ["hard_generation"]], ["hard-review", ["hard_review", "hard_connect"]]];
     const groups = [...navigationStart, ...positive, ["phrases", ["hard_phrases"]], ...hard, ...navigationAfterHard];
@@ -517,6 +518,10 @@
       const intent = boundaryNextIntent; if (!intent) return;
       const state = bridge.state(), project = state.project, checkpoint = navigationCheckpoint(project), stage = stageId(project);
       if (!activeTransition(intent.session) || project?.id !== intent.project || document.hidden) { cancelBoundaryNext(); return; }
+      if (intent.route.step === "phrases" && project.hard_phrases_skipped === true) {
+        intent.route.target = "features";
+        intent.route.destinationStages = ["features"];
+      }
       if (intent.saved && !state.busy && intent.route.editingPausedGeneration && project.can_edit_hard_phrases === true
         && project.input?.editing_paused_generation !== true) {
         finishBoundaryNext(intent, stageStep(project)); return;

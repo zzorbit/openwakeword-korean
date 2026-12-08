@@ -707,6 +707,43 @@ def test_refactor_migration_rejects_scope_or_contract_changes(manager, change):
     assert manager._path(state["id"]).read_bytes() == before
 
 
+@pytest.mark.parametrize("tamper", [False, True])
+def test_optional_hard_migration_preserves_existing_workload_and_completed_receipts(manager, tamper):
+    from korean_openwakeword.project import BATCH
+
+    contracts = read_json(Path(__file__).parent / "fixtures/optional_hard_main_contracts.json")
+    view = _paused_after_first_stage(manager)
+    state = manager._load(view["id"])
+    manager._execution_contract = contracts["current"]
+    previous = contracts["previous"]
+    if tamper:
+        previous["stages"]["training"] = "0" * 64
+    state["implementation_id"] = "previous-public-main"
+    state["execution_contract"] = {**previous, "settings_sha256": identity(state["settings"]),
+                                   "plan_sha256": identity(state["plan"])}
+    manager._save(state)
+    project = Path(state["project"])
+    prior_config = project.read_bytes()
+    prior_workflow = manager._path(view["id"]).read_bytes()
+    if tamper:
+        assert manager._migration_view(state)["state"] == "blocked"
+        with pytest.raises(ValueError):
+            manager.migrate(view["id"])
+        assert manager._path(view["id"]).read_bytes() == prior_workflow
+    else:
+        update = manager._migration_view(state)
+        assert update["audited_refactor_update"]["scope"] == "stable_workflow"
+        manager.migrate(view["id"])
+        saved = manager._load(view["id"])
+        assert saved["settings"] == state["settings"]
+        assert saved["plan"] == state["plan"]
+        assert saved["history"] == state["history"]
+        receipt = read_json(saved["migrations"][-1]["path"])
+        assert Path(receipt["previous_workflow"]["path"]).read_bytes() == prior_workflow
+    assert project.read_bytes() == prior_config
+    assert load_project(project)[1]["batch"] == BATCH
+
+
 def test_compatible_update_is_explicit_hash_verified_and_preserves_existing_outputs(manager, monkeypatch):
     view = _paused_after_first_stage(manager)
     state = manager._load(view["id"])

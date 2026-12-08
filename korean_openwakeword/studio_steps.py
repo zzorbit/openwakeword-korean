@@ -18,7 +18,7 @@ from .task_progress import emit as report_task_progress
 from .hard_phrase_policy import validate_noncall_text
 from .hard_pilot import HARD_SAMPLE_REVIEW_POLICY
 from .pilot import COMBINED_PILOT_POLICY, POSTGEN_PILOT_POLICY, PREPOST_PILOT_POLICY, TRAIN_PILOT_POLICY
-from .project import BATCH, MAX_TRAIN_VOICE_FAMILIES, load_project, require_standard_common_download
+from .project import BATCH, MAX_TRAIN_VOICE_FAMILIES, NO_HARD_BATCH, load_project, require_standard_common_download, training_batch
 from .budgets import DEFAULT_GENERIC_HOURS, DEFAULT_KOREAN_HOURS, TRIAL_KOREAN_HOURS
 
 
@@ -132,6 +132,9 @@ def preset_settings(name="check"):
             "final_locked": True, "positive_text_policy": "standalone_only"}
 
 
+HARD_AUDIO_STAGES = {"hard_pilot", "hard_review", "hard_generation", "hard_connect"}
+
+
 def workflow_plan(settings):
     _validate_settings(settings)
     plan = [{"id": sid, "label": title, "title": title, "kind": kind} for sid, title, kind in _STAGES]
@@ -169,6 +172,8 @@ def workflow_plan(settings):
                 stage.update(label="고정 자료 자동 확인", title="고정 자료 자동 확인", kind="task")
             elif stage["id"] == "data_connect":
                 stage.update(label="자료를 용도별로 연결", title="자료를 용도별로 연결")
+    if settings.get("omit_hard_audio") is True:
+        plan = [stage for stage in plan if stage["id"] not in HARD_AUDIO_STAGES]
     return plan
 
 
@@ -691,8 +696,9 @@ def run_stage(project, workspace, settings, stage_id, context=None, *, pause_req
     if stage_id in ("data_download", "data_connect"):
         require_standard_common_download(settings.get("common_download_policy"))
         require_standard_common_download(config.get("common_download_policy"))
-    if config["batch"] != BATCH:
-        raise ValueError("Studio requires the declared 768/256/100/100 batch; no silent migration")
+    wanted_batch = NO_HARD_BATCH if settings.get("omit_hard_audio") is True else BATCH
+    if config["batch"] != wanted_batch:
+        raise ValueError("The project batch does not match the approved Studio settings")
     expected = (settings["originals"], settings["rounds"], settings["updates"],
                 settings["generic_hours"], settings["korean_hours"])
     actual = (config["targets"]["positive_originals"], config["augmentation_rounds"], config["training"]["updates"],
@@ -1054,10 +1060,26 @@ def run_stage(project, workspace, settings, stage_id, context=None, *, pause_req
     if stage_id == "hard_phrases":
         from .hard_tts import _phrases
         inputs = context.get("inputs", {})
-        phrases = inputs.get("hard_phrases", [])
-        if inputs.get("hard_phrases_approved") is not True or not phrases:
+        phrases = inputs.get("hard_phrases")
+        if inputs.get("hard_phrases_approved") is not True or phrases is None:
             return _waiting("실제 호출어와 같은 낱말이 들어 있지 않은 비호출 문구인지 확인하세요.",
                             input_kind="hard_phrases", suggestions=propose_hard_phrases(config["wakeword"]))
+        if phrases == []:
+            if any((root / "runs").rglob("contract.json")):
+                raise ValueError("학습이 시작된 뒤에는 유사어 사용 여부를 변경할 수 없습니다.")
+            manifest = resolved(root, config["manifests"]["hard_negative"])
+            if manifest.exists() and manifest.stat().st_size:
+                raise ValueError("학습에 연결된 유사어 자료가 있으면 유사어를 생략할 수 없습니다.")
+            reduced = {**config, "batch": dict(NO_HARD_BATCH), "hard_negative_samples": 0}
+            destination = workspace / ("project-without-hard-" + identity(reduced) + ".json")
+            if destination.is_file():
+                if read_json(destination) != reduced:
+                    raise ValueError("유사어를 제외한 학습 설정 저장본이 변경되었습니다.")
+            else:
+                write_json(destination, reduced)
+            return _completed({"phrases": [], "user_approved": True, "phrase_count": 0, "total": 0,
+                               "project_without_hard": {"path": str(destination), "sha256": digest(destination)}},
+                              [destination])
         phrases = _phrases(phrases, config["wakeword"])
         return _completed({"phrases": phrases, "user_approved": True,
                            **hard_generation_budget(settings, phrases)})
@@ -1213,7 +1235,7 @@ def run_stage(project, workspace, settings, stage_id, context=None, *, pause_req
         from .features import build_features, verify_cache
         from .gpu_features import cuda_feature_frontend, feature_backend
 
-        directories = {role: resolved(root, config["pool_features"][role]) for role in BATCH}
+        directories = {role: resolved(root, config["pool_features"][role]) for role in training_batch(config)}
         backend = feature_backend(directories.values(), context.get("inputs", {}).get("dependency_backend"))
         device_id = int(config["training"]["device"].partition(":")[2] or 0)
         resource = nullcontext()
@@ -1244,7 +1266,7 @@ def run_stage(project, workspace, settings, stage_id, context=None, *, pause_req
         return _completed({"pools": outputs, "positive_expected_rows": expected,
                            "positive_actual_rows": positive["feature_rows"],
                            **({"cuda_feature_qualification": qualification} if qualification else {})},
-                          [resolved(root, config["pool_features"][role]) / "metadata.json" for role in BATCH])
+                          [directory / "metadata.json" for directory in directories.values()])
 
     if stage_id == "training":
         from .train import train

@@ -1148,7 +1148,8 @@
     const counts = $("hard-generation-counts");
     counts.hidden = !show;
     if (!show) { counts.textContent = ""; return; }
-    const summary = `유사어 ${number(phrases)}종 · 문구당 ${number(perPhrase)}개 · 총 ${number(phrases * perPhrase)}개`;
+    const summary = phrases ? `유사어 ${number(phrases)}종 · 문구당 ${number(perPhrase)}개 · 총 ${number(phrases * perPhrase)}개`
+      : "입력한 유사어 0종 · 유사어 없이 진행";
     if (counts.textContent !== summary) counts.textContent = summary;
   }
   function renderInputMode(project) {
@@ -1479,9 +1480,8 @@
     const values = hard ? phrases.values : $("input-value").value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
     const dependencies = project.input.kind === "dependency_setup";
     const sourceMode = project.input.kind === "material_admissions" && $("material-mode").value === "source";
-    if (!dependencies && !sourceMode && !values.length) {
-      message(hard ? "유사어를 한 개 이상 입력해 주세요." : "안내에 맞게 한 항목 이상 입력하세요.", true);
-      if (hard) hardPhraseFields[0]?.input.focus();
+    if (!hard && !dependencies && !sourceMode && !values.length) {
+      message("안내에 맞게 한 항목 이상 입력하세요.", true);
       return false;
     }
     let body = dependencies ? { dependency_backend: "cu128", defer_dependency_install: true }
