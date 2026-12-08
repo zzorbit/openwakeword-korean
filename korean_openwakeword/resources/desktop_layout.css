@@ -1,0 +1,79 @@
+.pc-access-notice {
+  display: none;
+}
+
+html[data-pc-access="blocked"] {
+  overflow: hidden !important;
+}
+
+/* Keep chapter and iframe measurements valid while the window is resized. */
+html[data-pc-access="blocked"] body > :not(.pc-access-notice),
+html[data-pc-access="blocked"] body > :not(.pc-access-notice) *,
+html[data-pc-access="blocked"] :is(dialog, [popover])::backdrop {
+  visibility: hidden !important;
+}
+
+html[data-pc-access="blocked"] .pc-access-notice {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 24px;
+  background: #171a1f;
+  color: #eaedf1;
+  font: 600 20px/1.5 system-ui, "Malgun Gothic", sans-serif;
+  text-align: center;
+}
+
+.pc-dashboard {
+  box-sizing: border-box;
+  width: min(var(--pc-panel-width, 1080px), 100% - 48px);
+  margin-inline: auto;
+  min-width: 0;
+}
+
+.embedded .pc-dashboard {
+  width: 100%;
+}
+
+.pc-listening-page {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #171a1f;
+  color: #e3e7ec;
+  color-scheme: dark;
+  font: 16px/24px system-ui, "Malgun Gothic", sans-serif;
+}
+
+.pc-listening-page *, .pc-listening-page *::before, .pc-listening-page *::after {
+  box-sizing: border-box;
+}
+
+.pc-listening-page body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+}
+
+.pc-listening-panel {
+  width: min(var(--pc-panel-width, 760px), 100%);
+  height: 100%;
+  margin-inline: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: safe center;
+}
+
+html.listening-embedded, html.listening-embedded body {
+  background: transparent;
+}
+
+html.listening-embedded .pc-listening-panel {
+  padding: 0;
+}

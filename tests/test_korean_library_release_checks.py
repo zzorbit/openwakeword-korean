@@ -68,6 +68,7 @@ def test_source_release_retains_all_browser_checks_and_only_allowlisted_data(sou
     assert (output / "tests/test_studio_future.py").is_file()
     assert (output / "tests/fixtures/frozen_contract.json").is_file()
     paths = {entry["path"] for entry in result["files"]}
+    assert {"FEATURES.md", "PLANS.md"} <= paths
     assert {path for path in paths if path.startswith("scripts/") and path.endswith(".cmd")} == {"scripts/Start-Web.cmd"}
     assert "scripts/Start-Web.ps1" in paths
     assert "scripts/Stop-Web.ps1" not in paths

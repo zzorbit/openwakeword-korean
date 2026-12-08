@@ -3,20 +3,35 @@ import json
 from importlib.resources import files
 
 
+DESKTOP_LAYOUT_ASSETS = ("desktop_layout.css", "desktop_layout.js")
+RESULTS_VIEW_ASSETS = (*DESKTOP_LAYOUT_ASSETS, "results_scope.js", "results_ui.js", "results.css",
+                       "audio_listening.css", "listening_player.js")
+
+
+def render_results_page(resources, *, paged=False):
+    page = (resources / "results.html").read_bytes()
+    if paged:
+        return page.replace(b'src="results.js"', b'src="results_paged.js"', 1)
+    return page
+
+
 def render_page_config(template, config=None):
     marker = "<!--KOWW_PAGE_CONFIG-->"
     if template.count(marker) != 1:
         raise ValueError("Page requires one configuration slot")
-    # Standalone review serves a single HTML page. Embed the same small style
-    # asset used by Studio so it needs no extra endpoint or network request.
-    stylesheet = '<link rel="stylesheet" href="/audio_listening.css">'
-    if stylesheet in template:
-        css = (files("korean_openwakeword") / "resources" / "audio_listening.css").read_text(encoding="utf-8")
-        template = template.replace(stylesheet, '<style data-koww-listening>' + css + '</style>')
-    player_script = '<script src="/listening_player.js"></script>'
-    if player_script in template:
-        javascript = (files("korean_openwakeword") / "resources" / "listening_player.js").read_text(encoding="utf-8")
-        template = template.replace(player_script, '<script>' + javascript + '</script>')
+    # Standalone review serves a single HTML page with its shared assets inline.
+    resources = files("korean_openwakeword") / "resources"
+    for name in ("desktop_layout.css", "audio_listening.css"):
+        tag = f'<link rel="stylesheet" href="/{name}">'
+        if tag in template:
+            attribute = " data-koww-listening" if name == "audio_listening.css" else ""
+            css = (resources / name).read_text(encoding="utf-8")
+            template = template.replace(tag, f"<style{attribute}>{css}</style>")
+    for name in ("desktop_layout.js", "listening_player.js"):
+        tag = f'<script src="/{name}"></script>'
+        if tag in template:
+            javascript = (resources / name).read_text(encoding="utf-8")
+            template = template.replace(tag, f"<script>{javascript}</script>")
     # ASCII JSON also escapes U+2028/U+2029. Escape HTML delimiters so no
     # supplied text can close the data script or introduce markup.
     data = json.dumps(config or {}, ensure_ascii=True, allow_nan=False)

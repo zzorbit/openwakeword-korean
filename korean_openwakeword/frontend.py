@@ -47,13 +47,14 @@ class StreamingFrontend:
         import openwakeword.utils
         from openwakeword.utils import AudioFeatures
         self.ncpu = ncpu
-        from .training_context import clip_samples
+        from .studio import _compute_dispatch_compatible_digest
+        from .training_context import clip_samples, feature_frames
+
+        frames = feature_frames({"feature_frames": frames})
         self.clip_samples = clip_samples(frames)
         self.feature_shape = (frames, 96)
-        adapter_digest = sha256_file(Path(__file__))
-        if frames == FEATURE_SHAPE[0]:
-            from .studio import _context_profile_compatible_digest
-            adapter_digest = _context_profile_compatible_digest(adapter_digest)
+        context = {"context_frames": frames} if frames != FEATURE_SHAPE[0] else {}
+        adapter_digest = _compute_dispatch_compatible_digest("frontend.py", sha256_file(Path(__file__)), **context)
         self.runtime_kwargs = dict(melspec_model_path=str(paths["melspectrogram.onnx"]),
                                    embedding_model_path=str(paths["embedding_model.onnx"]),
                                    device="cpu", ncpu=ncpu)

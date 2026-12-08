@@ -39,66 +39,62 @@ def test_prepare_all_groups_once_reuses_model_and_never_admits_or_marks_heard(pl
     assert digest(damaged) == changed
 
 
-def test_larger_train_pool_resumes_within_a_group_and_verifies_every_batch(planned):
+def test_expanded_pool_finishes_the_group_after_two_resumable_pages(planned):
     root, project, settings, _, _, calls, model = planned
-    settings["reference_train_candidates_per_group"] = 10
+    settings = {**settings, "reference_train_candidates_per_group": 10,
+                "reference_validation_candidates_per_group": 10}
     slots = candidates.source_slots(project, settings)
+    state_path = root / ".studio/reference-candidates/state.json"
+    assert slots[0]["source_binding"]["train_candidates_per_group"] == 10
     assert candidates._planned_slots(root, slots[0]["source_binding"]) == slots
-    pending = candidates.preparation_status(root, verify=False, train_candidates_per_group=10)
-    assert [row["total"] for row in pending["rows"]] == [100, 50]
+    assert candidates.preparation_status(root, train_candidates_per_group=10, validation_goal=10)["total"] == 200
 
-    paused = candidates.prepare_initial_candidate_batches(project, slots, load_model=lambda *args: model,
-                                                         should_pause=lambda: len(calls) >= 5)
-    assert paused["completed_groups"] == 0 and paused["completed"] == 5
-    ledger = root / ".studio/reference-candidates/state.json"
-    first = read_json(ledger)
-    group = first["groups"][0]["key"]
-    result = candidates.prepare_initial_candidate_batches(project, slots, load_model=lambda *args: model)
-    assert result["completed_groups"] == 20 and result["completed"] == result["total"] == 150
-    assert len(calls) == 150
-    assert [row["completed"] for row in result["rows"]] == [100, 50]
-    saved = read_json(ledger)
-    assert saved["batches"][group][0] == first["batches"][group][0]
-    assert saved["current_batch"][group] == first["current_batch"][group]
-    assert saved["groups"][0]["target"] == 2 and saved["groups"][-1]["target"] == 3
-    assert all(len(saved["batches"][g["key"]]) == (2 if g["split"] == "train" else 1) for g in saved["groups"])
-    assert candidates.verify_initial_candidate_preparation(project, slots, result["receipt"])["completed"] == 150
-    archive = read_json(root / result["receipt"]["path"])
-    assert len(archive["initial_batches"][group]) == 2
-    assert saved["selected"] == saved["heard"] == {} and saved["approved"] == []
+    first = candidates.prepare_initial_candidate_batches(project, slots, load_model=lambda *args: model,
+        should_pause=lambda: len(calls) >= 5)
+    assert first["status"] == "paused" and first["completed"] == 5
+    assert first["completed_groups"] == 0 and first["total"] == 200
+    pending = read_json(state_path)
+    key = pending["groups"][0]["key"]
+    first_page = pending["batches"][key][0]
+
+    second = candidates.prepare_initial_candidate_batches(project, slots, load_model=lambda *args: model,
+        should_pause=lambda: len(calls) >= 10)
+    assert second["status"] == "paused" and second["completed"] == 10
+    assert second["completed_groups"] == 1 and second["reused_candidates"] == 0
+    saved = read_json(state_path)
+    assert saved["batches"][key][0] == first_page
+    assert saved["current_batch"][key] == first_page["batch_id"]
+    assert len(candidates.candidate_review_view(root, saved)["items"]) == 5
+    assert len(saved["batches"][key]) == 2
 
 
-def test_validation_top_up_preserves_old_receipt_and_training_decisions(planned):
-    root, project, settings, slots, _, calls, model = planned
-    old = candidates.prepare_initial_candidate_batches(project, slots, load_model=lambda *args: model)
-    path = root / ".studio/reference-candidates/state.json"
-    saved = read_json(path)
-    first = candidates.candidate_review_view(root, saved)
-    for row in first["items"][:2]:
-        candidates.candidate_action(root, saved, "toggle", candidate_id=row["id"], sha256=row["sha256"])
-    candidates.candidate_action(root, saved, "approve")
-    write_json(path, saved)
-    before = deepcopy(saved)
-    old_receipt = root / old["receipt"]["path"]
-    before_digest = digest(old_receipt)
+def test_old_initial_receipt_stays_valid_after_validation_top_up(planned, monkeypatch):
+    from korean_openwakeword.common import snapshot_json
 
-    supplemental = candidates.prepare_initial_candidate_batches(project, slots,
-        load_model=lambda *args: model, validation_goal=10)
-    assert supplemental["status"] == "completed" and supplemental["generated_candidates"] == 50
-    assert [row["completed"] for row in supplemental["rows"]] == [50, 100] and len(calls) == 150
-    after = read_json(path)
-    assert all(after["candidates"][key] == row for key, row in before["candidates"].items())
-    assert all(after[key] == before[key] for key in ("selected", "heard", "approved", "current_batch", "slot_ids"))
-    assert digest(old_receipt) == before_digest
-    assert candidates.verify_initial_candidate_preparation(project, slots, old["receipt"])["completed"] == 100
-    assert candidates.verify_initial_candidate_preparation(project, slots, supplemental["receipt"])["completed"] == 150
-    assert all(group["target"] == 3 for group in after["groups"] if group["split"] == "validation")
+    root, project, _, slots, saved, _, _ = planned
+    monkeypatch.setattr(candidates, "_verify_candidate", lambda *_: None)
+    initial = {}
+    for group in saved["groups"]:
+        key = group["key"]
+        initial[key] = []
+        for _ in range(2 if group["split"] == "validation" else 1):
+            plan = candidates._plan_candidate_batch(project, saved, group)
+            candidates._register_candidate_batch(saved, plan, group, initial=True)
+            initial[key].append(plan["batch_id"])
+            for item in plan["candidates"]:
+                saved["candidates"][item["candidate_id"]] = {"group_key": key, "batch_id": plan["batch_id"]}
+    state = root / ".studio/reference-candidates/state.json"
+    write_json(state, saved)
 
-    settings.update(reference_train_candidates_per_group=10, reference_validation_candidates_per_group=10)
-    new_slots = candidates.source_slots(project, settings)
-    new_ledger = candidates.create_candidate_review(new_slots)
-    assert candidates._planned_slots(root, new_slots[0]["source_binding"]) == new_slots
-    assert [row["total"] for row in candidates.preparation_status(root, new_ledger, verify=False)["rows"]] == [100, 100]
+    old = {key: pages[:1] for key, pages in initial.items()}
+    previous = candidates._initial_preparation_receipt(saved, old)
+    expanded = candidates._initial_preparation_receipt(saved, initial, 10)
+    assert all(isinstance(value, str) for value in previous["initial_batches"].values())
+    assert list(map(len, expanded["initial_batches"].values())).count(2) == 10
+    assert expanded["supplemental_validation_goal"] == 10
+    for receipt, completed in ((previous, 100), (expanded, 150)):
+        binding = snapshot_json(root, receipt, "reference_initial_candidates")
+        assert candidates.verify_initial_candidate_preparation(project, slots, binding)["completed"] == completed
 
 
 def test_legacy_selected_two_and_old_batch_pointer_survive_backfill(pool):

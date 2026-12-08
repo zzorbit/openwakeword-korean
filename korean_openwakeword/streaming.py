@@ -1,9 +1,9 @@
 """Temporary disk indexes for exact audits of large window manifests."""
 from collections import OrderedDict, namedtuple
-from pathlib import Path
 from contextlib import contextmanager
 import json
 import math
+from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
@@ -14,17 +14,18 @@ _VerifiedAudioInfo = namedtuple("_VerifiedAudioInfo", "frames duration samplerat
 
 
 class VerifiedAudioFiles:
-    """Share exact file checks within one preflight invocation.
+    """Share exact file checks only within one operation.
 
     Each new operation creates a new instance; no entry is loaded from disk or
     trusted across runs. A cache hit still checks filesystem identity. Replaced
     or touched files are hashed and inspected again, and a change during the
-    initial hash/header read is rejected. Call ``clear`` before scoring to
-    release the temporary per-file facts when they are no longer needed.
+    initial hash/header read is rejected. The optional limit bounds memory for
+    callers that rescan several manifests. Uncached files are always verified.
     """
-    def __init__(self):
+    def __init__(self, max_files=None):
         self._files = {}
-        self._declared_paths = {}
+        self._max_files = max_files
+        self._declared_paths = {} if max_files is None else None
 
     @staticmethod
     def _identity(path):
@@ -35,11 +36,11 @@ class VerifiedAudioFiles:
         import soundfile as sf
         from .common import bound_file, resolved
 
-        declared = Path(root) / row["path"]
         path = resolved(root, row["path"])
         key = str(path), row["sha256"]
         before = self._identity(path)
-        self._declared_paths[declared] = before
+        if self._declared_paths is not None:
+            self._declared_paths[Path(root) / row["path"]] = before
         cached = self._files.get(key)
         if cached is not None and cached[0] == before:
             return path, cached[1]
@@ -52,11 +53,14 @@ class VerifiedAudioFiles:
             raise ValueError(f"Audio changed during hash/header verification: {path}")
         info = _VerifiedAudioInfo(original.frames, original.duration, original.samplerate,
                                   original.channels, original.subtype)
-        self._files[key] = after, info
+        if self._max_files is None or len(self._files) < self._max_files:
+            self._files[key] = after, info
         return checked, info
 
     def unchanged(self):
-        """Check that the same verified files still back a reusable audit."""
+        """Check the identities needed to reuse a complete project audit."""
+        if self._declared_paths is None:
+            return False
         try:
             return all(self._identity(path) == stamp for path, stamp in self._declared_paths.items())
         except OSError:
@@ -64,7 +68,8 @@ class VerifiedAudioFiles:
 
     def clear(self):
         self._files.clear()
-        self._declared_paths.clear()
+        if self._declared_paths is not None:
+            self._declared_paths.clear()
 
 
 def _key(value):

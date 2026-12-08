@@ -5,6 +5,7 @@ model files are never changed. Point estimates suffice for ranking; expensive
 bootstrap intervals are not recomputed hundreds of times for identical calls.
 """
 from collections import defaultdict
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 import math
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import append_row, digest, identity, now, read_json, write_json, writer_lock
+from .common import digest, identity, now, read_json, write_json, writer_lock
 from .data import CATEGORIES
 from .evaluate import CALL_MATCHING_REVISION, EvaluationPaused, _calls_need_sort, adoption, adoption_criteria
 from .events import chronological_call_indices
@@ -24,6 +25,7 @@ from .storage import project_storage
 METHOD = "joint_cached_hard_conditions_v5"
 COARSE_THRESHOLDS = tuple(i / 100 for i in range(1, 100))
 CONSECUTIVE_COUNTS = (1, 2, 3, 4, 5, 6)
+COMPARISON_COMMIT_ROWS = 32
 _LEGACY_HARD_CONDITIONS = tuple(
     [(reverb, category, snr) for reverb in ("none", "moderate", "strong")
      for category in CATEGORIES for snr in (10, 5)]
@@ -501,6 +503,31 @@ def _comparison_rows(path):
                 return
 
 
+@contextmanager
+def _comparison_appender(path):
+    pending = []
+
+    def append(row):
+        pending.append(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+
+    def flush():
+        nonlocal pending
+        if pending:
+            # A failed append may already have written bytes. The journal
+            # reader checks them on retry; never append the same batch again.
+            rows, pending = pending, []
+            with path.open("a", encoding="utf-8") as stream:
+                stream.writelines(rows)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+    try:
+        yield append, flush
+    finally:
+        # Explicit pause and callback exceptions still preserve completed rows.
+        flush()
+
+
 @project_storage
 def recommend(project, bundle, evaluation, output, progress_callback=None, *, pause_requested=None):
     """Recommend one jointly searched gate for every single and mean candidate.
@@ -550,7 +577,7 @@ def recommend(project, bundle, evaluation, output, progress_callback=None, *, pa
         declaration["call_matching"] = CALL_MATCHING_REVISION
     journal = output / "comparisons.jsonl"
     comparisons = defaultdict(dict)
-    with writer_lock(output):
+    with writer_lock(output), _comparison_appender(journal) as (append_comparison, flush_comparisons):
         if result := completed():
             return result
         declaration_path = output / "search.json"
@@ -591,9 +618,11 @@ def recommend(project, bundle, evaluation, output, progress_callback=None, *, pa
                     entry = {"runtime": runtime, "metrics": metrics, "adoption": adoption([metrics], config, candidate["id"]),
                              "constraint_checks": _constraint_checks(metrics, declaration["recommendation_criteria"])}
                     row = {"candidate": candidate["id"], "entry": entry}
-                    append_row(journal, dict(row, checksum=identity(row)))
+                    append_comparison(dict(row, checksum=identity(row)))
                     cache[key] = entry
                 completed += 1
+                if completed % COMPARISON_COMMIT_ROWS == 0 or completed == total_coarse:
+                    flush_comparisons()
                 if progress_callback:
                     progress_callback({"phase": "runtime_recommendation", "candidate": candidate["id"],
                                        "done": completed, "completed": completed,
@@ -640,6 +669,7 @@ def recommend(project, bundle, evaluation, output, progress_callback=None, *, pa
                     for reverb in _REPORT_REVERB_LEVELS}
         if _bindings(project, bundle, evaluation) != bindings:
             raise ValueError("Automatic detection recommendation inputs changed during search")
+        flush_comparisons()
         write_json(output / "recommendation.json", result)
         write_json(output / "receipt.json", {"schema_version": 1, "bindings": bindings,
                    "recommendation_sha256": digest(output / "recommendation.json"), "completed_at": now()})

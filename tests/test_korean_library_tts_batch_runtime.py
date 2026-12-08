@@ -1,4 +1,4 @@
-"""Four-row CUDA inference protects individual endings and the serial runtime."""
+"""Fixed-width CUDA inference preserves individual endings and the serial runtime."""
 from contextlib import contextmanager, nullcontext
 from itertools import cycle
 from types import SimpleNamespace
@@ -14,6 +14,7 @@ class FakeTalker:
     def __init__(self):
         self.code_predictor = SimpleNamespace(generate=object())
         self.model = SimpleNamespace(forward=object())
+        self.width = 4
 
     def generate(self, *, max_new_tokens, eos_token_id):
         return SimpleNamespace(sequences=torch.tensor([
@@ -21,7 +22,7 @@ class FakeTalker:
             [3, 4, 5, eos_token_id],
             [3, 4, 5, 6],
             [eos_token_id, eos_token_id, eos_token_id, eos_token_id],
-        ]))
+        ] * (self.width // 4)))
 
 
 @pytest.mark.parametrize("limit,unfinished", [(4, "token_limit"), (6, "without_eos")])
@@ -40,6 +41,10 @@ def mock_batch_runtime(tmp_path, monkeypatch, scenario=None):
     gpu_rng = torch.Generator()
     gpu_rng.manual_seed(99)
     monkeypatch.setattr(torch.cuda, "device", lambda index: nullcontext())
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda index: (12 * 1024**3, 24 * 1024**3))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda index: 3 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda index: .5, raising=False)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda index: None)
     monkeypatch.setattr(torch.cuda, "manual_seed", gpu_rng.manual_seed)
     monkeypatch.setattr(torch.cuda, "get_rng_state", lambda index: gpu_rng.get_state())
@@ -60,6 +65,7 @@ def mock_batch_runtime(tmp_path, monkeypatch, scenario=None):
     stock_methods = (talker.code_predictor.generate, talker.model.forward)
     single_methods = (object(), object())
     batch_methods = (object(), object())
+    wide_methods = (object(), object())
     timeline = []
     wave = .15 * np.sin(2 * np.pi * 230 * np.arange(9600) / 16000)
 
@@ -68,14 +74,16 @@ def mock_batch_runtime(tmp_path, monkeypatch, scenario=None):
         fail_replay = False
 
         def generate_voice_clone(self, *, text, language, voice_clone_prompt, max_new_tokens):
-            assert text == ["보라야"] * 4 and language == "Korean" and len(voice_clone_prompt) == 1
+            width = len(text)
+            assert width in (4, 8) and text == ["보라야"] * width and language == "Korean" and len(voice_clone_prompt) == 1
+            talker.width = width
             methods = talker.code_predictor.generate, talker.model.forward
-            assert methods in (stock_methods, batch_methods)
-            accelerated = methods == batch_methods
+            assert methods in (stock_methods, wide_methods if width == 8 else batch_methods)
+            accelerated = methods != stock_methods
             timeline.append(methods)
             if self.fail_replay and accelerated:
                 raise torch.cuda.OutOfMemoryError("test batch OOM")
-            offset = (torch.rand(4) + torch.rand(4, generator=gpu_rng)).numpy()
+            offset = (torch.rand(width) + torch.rand(width, generator=gpu_rng)).numpy()
             if accelerated and scenario == "rng":
                 torch.rand(1, generator=gpu_rng)
             samples = [wave + value * .002 for value in offset]
@@ -92,12 +100,12 @@ def mock_batch_runtime(tmp_path, monkeypatch, scenario=None):
 
     def capture_predictor(model, *, exact_shapes, batch_size):
         assert (talker.code_predictor.generate, talker.model.forward) == stock_methods
-        assert exact_shapes and batch_size == 4
-        talker.code_predictor.generate = batch_methods[0]
+        assert exact_shapes and batch_size in (4, 8)
+        talker.code_predictor.generate = (wide_methods if batch_size == 8 else batch_methods)[0]
 
     def capture_talker(model, *, batch_size):
-        assert batch_size == 4
-        talker.model.forward = batch_methods[1]
+        assert batch_size in (4, 8)
+        talker.model.forward = (wide_methods if batch_size == 8 else batch_methods)[1]
         return {"graphs": {}}
 
     monkeypatch.setattr(tts_cuda_graph, "enable_predictor_graph", capture_predictor)
@@ -162,6 +170,37 @@ def test_eight_row_oom_allows_the_already_qualified_four_row_fallback(tmp_path, 
     assert runtime.generate_short_clone_wide_batch(batch_seed=814, expected_reuses=30, text="보라야",
                                                   language="Korean", voice_clone_prompt=prompt) is None
     assert runtime._disabled_batch_sizes == {8} and 4 in runtime._batch_graphs
+    assert generate(runtime, prompt)
+
+
+def test_eight_row_qualification_preserves_pcm_endings_and_four_row_replay(tmp_path, monkeypatch):
+    runtime, gpu_rng, _, talker, _, _, single = mock_batch_runtime(tmp_path, monkeypatch)
+    prompt = [object()]
+    before_cpu, before_cuda = torch.get_rng_state(), gpu_rng.get_state()
+    fourth = generate(runtime, prompt)
+    inputs = {"text": "보라야", "language": "Korean", "voice_clone_prompt": prompt}
+    first = runtime.generate_short_clone_wide_batch(batch_seed=814, expected_reuses=30, **inputs)
+    second = runtime.generate_short_clone_wide_batch(batch_seed=814, expected_reuses=30, **inputs)
+    assert len(first[0]) == len(first[3]) == 8 and first[1:] == second[1:]
+    assert all(np.array_equal(before, after) for before, after in zip(first[0], second[0], strict=True))
+    assert set(runtime._batch_graphs) == {4, 8}
+    assert runtime._batch_graphs[4][:2] != runtime._batch_graphs[8][:2]
+    fallback = generate(runtime, prompt)
+    assert all(np.array_equal(before, after) for before, after in zip(fourth[0], fallback[0], strict=True))
+    assert (talker.code_predictor.generate, talker.model.forward) == single
+    assert torch.equal(before_cpu, torch.get_rng_state()) and torch.equal(before_cuda, gpu_rng.get_state())
+    assert [(row["batch_size"], row["accepted"]) for row in runtime.report["batch_qualifications"]] == [(4, True), (8, True)]
+
+
+def test_wide_capture_respects_headroom_without_running_a_wide_eager_probe(tmp_path, monkeypatch):
+    runtime, _, timeline, _, _, _, _ = mock_batch_runtime(tmp_path, monkeypatch)
+    gib = 1024**3
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda index: (gib + gib // 2, 24 * gib))
+    prompt = [object()]
+    assert runtime.generate_short_clone_wide_batch(batch_seed=814, expected_reuses=30, text="보라야",
+                                                  language="Korean", voice_clone_prompt=prompt) is None
+    assert not timeline
+    assert runtime.report["batch_qualifications"][-1]["capture_budget"]["required_headroom_bytes"] == 2 * gib
     assert generate(runtime, prompt)
 
 

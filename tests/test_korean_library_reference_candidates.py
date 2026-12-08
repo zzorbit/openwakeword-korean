@@ -1,6 +1,8 @@
 """The candidate pool is resumable and only the explicit chosen audio is used."""
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import random
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -121,6 +123,137 @@ def test_plan_uses_all_five_age_valid_options_fresh_seeds_and_korean_model(pool)
     elder = candidates.OPTIONS["ages"]["older adult"]
     controls = {field: options[0]["id"] for field, options in elder["controls"].items()}
     assert "80" in candidates.candidate_instruction("man", "older adult", controls)
+
+
+@pytest.mark.parametrize(("available", "failed_widths", "calls", "selected", "actual"), [
+    (3, (), [5], candidates.FULL_DESIGN_BATCH_POLICY, candidates.FULL_DESIGN_BATCH_POLICY),
+    (0, (), [4, 1], candidates.DESIGN_BATCH_POLICY, candidates.DESIGN_BATCH_POLICY),
+    (3, (5,), [5, 4, 1], candidates.FULL_DESIGN_BATCH_POLICY, candidates.DESIGN_BATCH_POLICY),
+    (3, (5, 4), [5, 4, 1, 1, 1, 1, 1], candidates.FULL_DESIGN_BATCH_POLICY, "scalar"),
+])
+def test_adaptive_reference_batch_records_gpu_dispatch_and_resumes(pool, monkeypatch, available, failed_widths,
+                                                                 calls, selected, actual):
+    import torch
+    from korean_openwakeword import reference_attempt, tts_runtime
+
+    root, project, config, _, saved, model = pool
+    config["tts"]["reference_batch_policy"] = candidates.ADAPTIVE_DESIGN_BATCH_POLICY
+    model.device = SimpleNamespace(type="cuda")
+    model.model = SimpleNamespace(talker=SimpleNamespace())
+    monkeypatch.setattr(reference_attempt, "_measure_design_headroom", lambda model:
+        {"cuda": True, "limiting_factor": "available_vram", "limits_bytes": {"available_vram": available * 1024**3}})
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "manual_seed", lambda seed: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.random, "fork_rng", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(tts, "_qwen_audio_token_limit", lambda *args: 64)
+
+    @contextmanager
+    def termination(model, limit, batch_size):
+        yield [{"termination": "eos", "generated_tokens": 30, "token_limit": limit}] * batch_size
+
+    monkeypatch.setattr(tts_runtime, "_capture_batch_termination", termination)
+    widths = []
+
+    def generate(text, **kwargs):
+        width = len(text) if isinstance(text, list) else 1
+        widths.append(width)
+        if width in failed_widths:
+            raise RuntimeError("CUDA error: out of memory")
+        return [np.tile(waveform(len(widths) * 17 + offset + 300), 3) for offset in range(width)], 16000
+
+    model.generate_voice_design = generate
+    plan, rows, output = batch(pool)
+    assert widths == calls and len(rows) == 5
+    dispatch_path = output / "design_batch" / "dispatch.json"
+    dispatch = read_json(dispatch_path)
+    assert dispatch["selected_policy"] == selected and dispatch["actual_policy"] == actual
+    assert dispatch["plan_sha256"] == digest(output / "plan.json")
+    assert all(row["reference_design_dispatch"]["sha256"] == digest(dispatch_path) for row in rows)
+    assert sum("reference_design_batch" in row for row in rows) == {"scalar": 0,
+        candidates.DESIGN_BATCH_POLICY: 4, candidates.FULL_DESIGN_BATCH_POLICY: 5}[actual]
+    assert candidates.generate_candidate_batch(project, output, plan["batch_id"], plan, [],
+        load_model=lambda *args: pytest.fail("Stable dispatch and completed WAVs should be reused")) == rows
+    assert widths == calls
+    # An otherwise replayable decision must still match the published binding.
+    write_json(dispatch_path, {**dispatch, "reason": "edited"})
+    monkeypatch.setattr(candidates, "prepare_adaptive_reference_batch",
+                        lambda *args: pytest.fail("Corrupt dispatch cannot prepare a batch"))
+    with pytest.raises(ValueError, match="자원 선택 기록이 다릅니다"):
+        candidates.generate_candidate_batch(project, output, plan["batch_id"], plan, [],
+            load_model=lambda *args: pytest.fail("Corrupt dispatch cannot start inference"))
+
+
+@pytest.mark.parametrize(("headroom_mib", "graph_unavailable", "graph_calls", "static_calls", "engine"), [
+    (1536, False, [5], 0, "predictor"),
+    (768, False, [], 5, "static"),
+    (1536, True, [5], 5, "static"),
+    (32, False, [1] * 5, 0, "scalar"),
+])
+def test_engine_reference_dispatch_binds_actual_cuda_path(pool, monkeypatch, headroom_mib, graph_unavailable,
+                                                         graph_calls, static_calls, engine):
+    import torch
+    from korean_openwakeword import reference_attempt as attempt, reference_cuda, tts_runtime
+
+    root, project, config, _, _, model = pool
+    config["tts"]["reference_batch_policy"] = attempt.ENGINE_DESIGN_BATCH_POLICY
+    model.device = SimpleNamespace(type="cuda")
+    model.model = SimpleNamespace(talker=SimpleNamespace())
+    headroom = headroom_mib * 1024**2
+    monkeypatch.setattr(attempt, "_measure_design_headroom", lambda model:
+        {"cuda": True, "limits_bytes": {"torch_allocator": headroom}})
+    monkeypatch.setattr(reference_cuda, "reference_cuda_supported", lambda model: True)
+    monkeypatch.setattr(reference_cuda, "static_decoder_available", lambda: True)
+    monkeypatch.setattr(tts, "_qwen_audio_token_limit", lambda *args: 64)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "manual_seed", lambda seed: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.random, "fork_rng", lambda **kwargs: nullcontext())
+    observed_graph, observed_static = [], []
+    termination = {"termination": "eos", "generated_tokens": 30, "token_limit": 64}
+
+    @contextmanager
+    def predictor_runtime(model, width):
+        if graph_unavailable:
+            observed_graph.append(width)
+            raise reference_cuda.ReferenceEngineUnavailable("test capture error")
+        yield
+
+    @contextmanager
+    def endings(model, limit, batch_size):
+        yield [termination] * batch_size
+
+    @contextmanager
+    def single_ending(model, limit):
+        yield termination
+
+    def generate(text, **kwargs):
+        width = len(text) if isinstance(text, list) else 1
+        observed_graph.append(width)
+        return [np.tile(waveform(len(observed_graph) * 11 + i + 400), 3) for i in range(width)], 16000
+
+    def generate_static(model, text, instruction, settings, limit):
+        observed_static.append(instruction)
+        return [np.tile(waveform(len(observed_static) + 600), 3)], 16000, termination
+
+    model.generate_voice_design = generate
+    monkeypatch.setattr(reference_cuda, "predictor_engine", predictor_runtime)
+    monkeypatch.setattr(reference_cuda, "static_decode", generate_static)
+    monkeypatch.setattr(tts_runtime, "_capture_batch_termination", endings)
+    monkeypatch.setattr(tts, "_capture_qwen_termination", single_ending)
+    plan, rows, output = batch(pool)
+    dispatch = read_json(output / "design_batch" / "dispatch.json")
+    expected = {"predictor": attempt.PREDICTOR_DESIGN_POLICY, "static": attempt.STATIC_DESIGN_POLICY, "scalar": "scalar"}
+    assert dispatch["actual_policy"] == expected[engine]
+    assert observed_graph == graph_calls and len(observed_static) == static_calls
+    assert [failure["reason"] for failure in dispatch["failed_attempts"]] == (
+        ["cuda_engine_unavailable"] if graph_unavailable else [])
+    assert dispatch["plan_sha256"] == digest(output / "plan.json")
+    if engine != "scalar":
+        assert all(row["reference_design_batch"] == dispatch["batch_receipt"] for row in rows)
+    assert candidates.generate_candidate_batch(project, output, plan["batch_id"], plan, [],
+        load_model=lambda *args: pytest.fail("Previous route must replay without loading CUDA")) == rows
+    assert observed_graph == graph_calls and len(observed_static) == static_calls
 
 
 def test_interrupted_batch_resumes_same_plan_without_regenerating_completed_audio(pool):

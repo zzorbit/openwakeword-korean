@@ -9,10 +9,10 @@ from .storage import project_storage
 HARD_SAMPLE_REVIEW_POLICY = "sample_before_generation_v2"
 
 
-def _implementation_sha256():
+def _implementation_sha256(**context):
     from .studio import _compute_dispatch_compatible_digest
 
-    return _compute_dispatch_compatible_digest("hard_pilot.py", digest(__file__))
+    return _compute_dispatch_compatible_digest("hard_pilot.py", digest(__file__), **context)
 
 
 @project_storage
@@ -27,6 +27,7 @@ def generate_hard_pilot(project, phrases, samples_per_phrase, model, *, revision
     root, config = load_project(project)
     from .training_context import pronunciation_limits
     limits = pronunciation_limits(config)
+    context = tts._pronunciation_writer_context(limits)
     if (root / "final_lock.json").exists():
         raise ValueError("Final is frozen; create a separate project for new Hard candidates")
     phrases = _phrases(phrases, config["wakeword"])
@@ -52,7 +53,8 @@ def generate_hard_pilot(project, phrases, samples_per_phrase, model, *, revision
     contract = {"kind": HARD_SAMPLE_REVIEW_POLICY, "word": config["wakeword"], "phrases": phrases,
                 **({"pronunciation_limits": limits} if limits else {}),
                 "samples_per_phrase": samples_per_phrase, "references": references, "tts": config["tts"],
-                "implementation_sha256": _implementation_sha256(), "technical_qc_sha256": tts._technical_qc_sha256(),
+                "implementation_sha256": _implementation_sha256(**context),
+                "technical_qc_sha256": tts._technical_qc_sha256(**context),
                 "short_clone_policy": tts.SHORT_CLONE_POLICY,
                 "positive_policy": {"path": "approval.json", "sha256": digest(approval_path)}}
     with writer_lock(output):

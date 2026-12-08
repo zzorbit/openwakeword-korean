@@ -1,5 +1,7 @@
 """Bulk TTS bookkeeping preserves accepted PCM and deterministic retries."""
 from collections import Counter
+import json
+import os
 from pathlib import Path
 import random
 import shutil
@@ -11,6 +13,78 @@ import soundfile as sf
 from korean_openwakeword import tts
 from korean_openwakeword.common import append_row, digest, identity, read_json, read_rows, write_json
 from korean_openwakeword.project import create_project
+
+
+def test_pronunciation_context_binds_call_and_hard_writer_fingerprints(monkeypatch):
+    from korean_openwakeword import hard_pilot, hard_tts, studio
+
+    def compatible(name, sha256, *, context_frames=16):
+        return "fixed-" + name if context_frames == 16 else sha256
+
+    monkeypatch.setattr(studio, "_compute_dispatch_compatible_digest", compatible)
+    fixed = {"wakeword": "보라야", "tts": {}}
+    extended = {**fixed, "runtime": {"feature_frames": 31}}
+    old_call = tts.call_generation_contract(fixed, "train", [], False, "design")
+    new_call = tts.call_generation_contract(extended, "train", [], False, "design")
+    assert old_call["implementation_sha256"] == "fixed-tts.py"
+    assert "pronunciation_limits" not in old_call
+    assert new_call["implementation_sha256"] == digest(tts.__file__)
+    limits = new_call["pronunciation_limits"]
+    assert limits == {"max_length": 3.04}
+
+    old_hard = hard_tts._current_hard_contract({}, pilot=False)
+    new_hard = hard_tts._current_hard_contract({"pronunciation_limits": limits}, pilot=False)
+    assert old_hard["implementation"]["sha256"] == "fixed-hard_tts.py"
+    assert new_hard["implementation"]["sha256"] == digest(hard_tts.__file__)
+    assert new_hard["technical_qc_implementation"]["sha256"] == digest(tts.__file__)
+
+    old_pilot = hard_tts._current_hard_contract({}, pilot=True)
+    new_pilot = hard_tts._current_hard_contract({"pronunciation_limits": limits}, pilot=True)
+    assert old_pilot["implementation_sha256"] == "fixed-hard_pilot.py"
+    assert new_pilot["implementation_sha256"] == digest(hard_pilot.__file__)
+    assert new_pilot["technical_qc_sha256"] == digest(tts.__file__)
+
+
+@pytest.mark.parametrize("preflight", [True, False])
+def test_saved_wide_cuda_rows_keep_their_exact_policy_geometry_and_seed(preflight, tmp_path):
+    reference_count = 12
+    if preflight:
+        scope = {"kind": "preflight", "batch_policy": tts.PREFLIGHT_BATCH_POLICY}
+        policy = tts.PREFLIGHT_WIDE_BATCH_POLICY
+        slots = list(range(10))
+    else:
+        scope = {"kind": "production", "batch_policy": tts.EAGER_VOICE_FILL_POLICY,
+                 "schedule": tts.VOICE_FILL_SCHEDULE}
+        policy = tts.PRODUCTION_WIDE_BATCH_POLICY
+        slots = [2 + index * reference_count for index in range(8)]
+    config, split = {"tts": {"seed": 17}}, "train"
+    scope_id, contract_id = identity(scope)[:16], identity({"scope": scope})
+    batch = tts._batch_identity(config, split, slots, scope_id, contract_id, policy)
+    row = {"slot": slots[-1], "attempt": 0, "cuda_batch": batch,
+           "short_clone_policy": tts.SHORT_CLONE_POLICY, "generation_token_limit": 24,
+           "ending_boundary_qc": {"policy": tts.CALL_BOUNDARY_POLICY, "token_limit": 24,
+                                  "generated_tokens": 20, "termination": "eos"}}
+    tts._validate_batch_entry(config, split, row, reference_count, scope, scope_id, contract_id)
+    for rejected in ({**batch, "seed": batch["seed"] + 1}, {**batch, "slots": slots[::-1]}):
+        with pytest.raises(ValueError, match="CUDA clone batch identity changed"):
+            tts._validate_batch_entry(config, split, {**row, "cuda_batch": rejected},
+                                      reference_count, scope, scope_id, contract_id)
+
+    settings = {"scope": scope}
+    output = tmp_path / "output"
+    write_json(output / "contract.json", settings)
+    rows = [{**row, "slot": slot} for slot in slots]
+    prefix = b'{"previous":true}\r\n'
+    payload = "".join(json.dumps(saved, ensure_ascii=False, allow_nan=False) + os.linesep for saved in rows).encode("utf-8")
+    journal = output / "candidates.jsonl"
+    journal.write_bytes(prefix + payload[:40])
+    intent = output / "pending_cuda_batch.json"
+    write_json(intent, {"contract_id": contract_id, "rows": rows, "offset": len(prefix)})
+    with pytest.raises(ValueError, match="does not belong to this generation contract"):
+        tts._recover_call_batch(tmp_path, output, config, split, [None] * reference_count, scope, scope_id, {})
+    assert intent.exists() and journal.read_bytes() == prefix + payload[:40]
+    tts._recover_call_batch(tmp_path, output, config, split, [None] * reference_count, scope, scope_id, settings)
+    assert not intent.exists() and journal.read_bytes() == prefix + payload
 
 
 def approved_project(path, method, count=6):
@@ -80,82 +154,6 @@ def stable_rows(path):
     rows = read_rows(path)
     return [{key: value for key, value in row.items() if key not in ("created_at", "generation_seconds")}
             for row in rows]
-
-
-class CallBatches(SeededQwen):
-    def make_batch(self, size, seed):
-        limit = 32
-        return ([self.waveform((seed + i) % 2**32) for i in range(size)], 16000, limit,
-                [{"termination": "eos", "generated_tokens": 8, "token_limit": limit} for _ in range(size)])
-
-    def generate_short_clone_batch(self, *, batch_seed, **kwargs):
-        return self.make_batch(4, batch_seed)
-
-
-class WiderCallBatches(CallBatches):
-    def generate_short_clone_wide_batch(self, *, batch_seed, **kwargs):
-        return self.make_batch(8, batch_seed)
-
-    def generate_short_clone_wide_mixed_voice_batch(self, *, batch_seed, voice_clone_prompts, **kwargs):
-        assert len(voice_clone_prompts) == 10
-        return self.make_batch(10, batch_seed)
-
-
-def test_wide_production_replays_pending_batch_after_legacy_prefix(tmp_path, monkeypatch):
-    monkeypatch.setattr(tts, "_seed", cpu_seed)
-    project = approved_project(tmp_path, "clone", count=40)
-    config = read_json(project)
-    scope = {"kind": "production", "references": read_rows(tmp_path / "data/references/train/references.jsonl"),
-             "batch_policy": tts.EAGER_VOICE_FILL_POLICY, "schedule": tts.VOICE_FILL_SCHEDULE}
-    output, _ = tts.call_generation_location(tmp_path, "train", scope)
-    journal = output / "candidates.jsonl"
-    legacy = tts.generate(project, limit=8, pilot=True, staged_scope=scope, model=CallBatches(config))
-    assert legacy["technical_pass"] == 8
-    prefix = journal.read_bytes()
-    legacy_files = {row["path"]: row["sha256"] for row in read_rows(journal)}
-    contract = (output / "contract.json").read_bytes()
-    finish = tts._finish_call_batch
-
-    def disconnect(folder, intent):
-        if len(intent["rows"]) == 8:
-            raise RuntimeError("interrupted wide batch before journal commit")
-        finish(folder, intent)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(tts, "_finish_call_batch", disconnect)
-        with pytest.raises(RuntimeError, match="interrupted wide batch"):
-            tts.generate(project, limit=40, pilot=True, staged_scope=scope, model=WiderCallBatches(config))
-    pending = read_json(output / "pending_cuda_batch.json")["rows"]
-    resumed = tts.generate(project, limit=40, pilot=True, staged_scope=scope, model=WiderCallBatches(config))
-    assert resumed["technical_pass"] == resumed["attempts"] == 40
-    assert journal.read_bytes().startswith(prefix) and (output / "contract.json").read_bytes() == contract
-    assert all(digest(tmp_path / path) == sha for path, sha in legacy_files.items())
-    assert not (output / "pending_cuda_batch.json").exists()
-    batches = {row["sample_id"]: row for row in read_rows(journal)}
-    assert {row["cuda_batch"]["policy"] for row in batches.values()} == {
-        tts.EAGER_VOICE_FILL_POLICY, tts.PRODUCTION_WIDE_BATCH_POLICY}
-    assert all(batches[row["sample_id"]] == row for row in pending)
-
-
-def test_preflight_dispatches_ten_voices_and_keeps_a_short_tail(tmp_path, monkeypatch):
-    monkeypatch.setattr(tts, "_seed", cpu_seed)
-    project = approved_project(tmp_path, "clone", count=12)
-    config = read_json(project)
-    voices = read_rows(tmp_path / "data/references/train/references.jsonl")
-    for index in range(2, 12):
-        path = tmp_path / f"voice_{index}.wav"
-        sf.write(path, SeededQwen.waveform(index), 16000, subtype="PCM_16")
-        voices.append({**voices[0], "voice_family_id": f"voice_{index}", "path": path.name, "sha256": digest(path)})
-    scope = {"kind": "preflight", "references": voices, "batch_policy": tts.PREFLIGHT_BATCH_POLICY}
-    model = WiderCallBatches(config)
-    for _ in range(2):
-        summary = tts.generate(project, limit=12, pilot=True, staged_scope=scope, model=model, attempt_ceiling=1)
-        assert summary["technical_pass"] == summary["attempts"] == 12
-    output, _ = tts.call_generation_location(tmp_path, "train", scope)
-    rows = read_rows(output / "candidates.jsonl")
-    assert [row["slot"] for row in rows] == list(range(12))
-    assert all(row["cuda_batch"]["policy"] == tts.PREFLIGHT_WIDE_BATCH_POLICY for row in rows[:10])
-    assert all("cuda_batch" not in row for row in rows[10:])
 
 
 @pytest.mark.parametrize("method", ["clone", "design"])

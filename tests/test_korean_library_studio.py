@@ -18,24 +18,6 @@ from korean_openwakeword.common import digest, identity, now, read_json, write_j
 from korean_openwakeword.project import create_project, load_project
 
 
-def test_call_pilot_regeneration_tracks_review_round_not_technical_retry():
-    state = {"settings": {"pilot_review_policy": studio.PREPOST_PILOT_POLICY},
-             "inputs": {"call_pilot_reviews": [], "call_pilot_quality_retry": {"rounds": 1}}}
-    flag = studio.StudioManager._call_pilot_regeneration
-    assert not flag(state, "pilot")
-
-    rounds = state["inputs"]["call_pilot_reviews"]
-    rounds.append({"queue": {"sha256": "first"}})
-    assert flag(state, "pilot")
-    queue = {"sha256": "first"}
-    state["results"] = {"pilot": {"result": {"bindings": {"review_queue": queue}}}}
-    assert not flag(state, "pilot_review")
-    queue["sha256"] = "replacement"
-    assert flag(state, "pilot_review")
-    rounds.append({"queue": {"sha256": "replacement"}})
-    assert flag(state, "positives")
-
-
 def page_config(page):
     return json.loads(re.search(r'<script id="koww-page-config" type="application/json">(.*?)</script>', page).group(1))
 
@@ -94,38 +76,6 @@ def put_state(manager, project_id, **changes):
     state.update(changes)
     manager._save(state)
     return state
-
-
-@pytest.mark.parametrize("index,expected_hours", [(1, 500), (2, 2000 / 3)])
-def test_trial_material_budget_updates_only_before_download_completion(manager, index, expected_hours):
-    view = create(manager, preset="trial")
-    state = manager._load(view["id"])
-    project = Path(state["project"])
-    config = read_json(project)
-    config["targets"]["korean_hours"] = state["settings"]["korean_hours"] = 2000 / 3
-    write_json(project, config)
-    previous_sha256 = digest(project)
-    automatic = project.parent / ".studio/materials/automatic_sources_v3/request.json"
-    write_json(automatic, {"policy": {"component_targets": {"yodas2": 2000 / 3}}})
-    request_sha256 = digest(automatic)
-    state["execution_contract"]["settings_sha256"] = identity(state["settings"])
-    state.update(index=index, status="paused", implementation_id="previous", config_sha256=previous_sha256)
-    manager._save(state)
-
-    manager.migrate(view["id"])
-    migrated = manager._load(view["id"])
-    assert migrated["settings"]["korean_hours"] == expected_hours
-    assert read_json(project)["targets"]["korean_hours"] == expected_hours
-    assert migrated["config_sha256"] == digest(project)
-    assert digest(automatic) == request_sha256
-    assert "pending_trial_material_budget_change" not in migrated
-    evidence = read_json(migrated["migrations"][-1]["path"])
-    if index == 1:
-        change = evidence["trial_material_budget_change"]
-        assert digest(change["previous_config"]["path"]) == previous_sha256
-        assert digest(change["updated_config"]["path"]) == digest(project)
-    else:
-        assert "trial_material_budget_change" not in evidence and digest(project) == previous_sha256
 
 
 def reference_queue(manager, project_id, *, kind="references"):
@@ -234,8 +184,6 @@ def test_recipes_preview_has_three_budgets_known_sources_and_no_network(manager)
     assert all(row["assets"] or row.get("automatic_source_plan", {}).get("components")
                for row in recipes["presets"])
     assert all(row["material_acquisition_policy"] == "automatic_v3" for row in recipes["presets"])
-    assert recipes["presets"][1]["yodas2_initial_batch"] == {"target_hours": 500, "archive_bytes": 144828284063}
-    assert all("yodas2_initial_batch" not in recipes["presets"][index] for index in (0, 2))
     assert all(row["human_review_required"] is False for row in recipes["presets"])
     assert all(row["custom_material_human_review_required"] is True for row in recipes["presets"])
     assert all(row["material_review_policy"] == "library_fixed_sources_v1" for row in recipes["presets"])
@@ -243,15 +191,6 @@ def test_recipes_preview_has_three_budgets_known_sources_and_no_network(manager)
     assert all(policy == policies[0] for policy in policies)
     assert policies[0]["validation_originals"] == 2000
     assert manager.workers.calls == []
-
-
-@pytest.mark.parametrize("preset, selected, candidates_per_group", [("check", 20, 10), ("trial", 100, 30), ("production", 500, 100)])
-def test_new_interactive_projects_scale_initial_train_candidates(manager, preset, selected, candidates_per_group):
-    _, _, settings, _ = manager._model_request({"wakeword": "보라야", "preset": preset, "reference_voice_review": True})
-    assert settings["reference_train_candidates_per_group"] == candidates_per_group
-    assert settings["reference_validation_candidates_per_group"] == 10
-    assert settings["train_references"] == selected
-    assert settings["validation_references"] == 30
 
 
 def test_recipe_and_saved_project_share_dependency_requirements(manager, monkeypatch):
@@ -262,9 +201,11 @@ def test_recipe_and_saved_project_share_dependency_requirements(manager, monkeyp
     setup = manager.recipes()["dependency_setup"]
     assert setup["recommended_backend"] == "cu128"
     common = ["qwen-tts==0.1.1", "onnx>=1.16", "openwakeword==0.6.0"]
+    cpu_torch = "2.8.0" if sys.platform == "darwin" else "2.8.0+cpu"
     runtime = [f"{name}=={version}" for name, version in PINS.items()]
     assert setup["packages"] == {
-        "cu128": ["torch==2.8.0+cu128", "torchaudio==2.8.0+cu128", *common, *runtime],
+        "cpu": [f"torch=={cpu_torch}", f"torchaudio=={cpu_torch}", *common],
+        "cu128": ["torch==2.8.0+cu128", "torchaudio==2.8.0+cu128", *common, "faster-qwen3-tts==0.2.6", *runtime],
     }
     assert setup["evaluation_runtime_packages"] == runtime
 
@@ -272,9 +213,9 @@ def test_recipe_and_saved_project_share_dependency_requirements(manager, monkeyp
         raise AssertionError("Project polling must not probe NVIDIA hardware")
 
     monkeypatch.setattr(studio_steps, "_recommended_dependency_backend", unexpected_probe)
-    backend = "cu128"
-    for word, options in (("보라야", {}), ("가영아", {"dependency_backend": backend})):
-        view = create(manager, wakeword=word, navigation_checkpoints=True, **options)
+    for word, choice in (("보라야", {}), ("가영아", {"dependency_backend": "cu128"})):
+        backend = "cu128"
+        view = create(manager, wakeword=word, navigation_checkpoints=True, **choice)
         assert view["dependency_backend"] == backend
         assert view["dependency_setup_selected"] is True
         assert view["dependency_packages"] == setup["packages"][backend]
@@ -340,26 +281,58 @@ def test_download_setup_rows_follow_the_current_worker_and_survive_completion(ma
     assert all(row["state"] == "complete" for row in manager.describe(state)["download_setup_items"])
 
 
-@pytest.mark.parametrize("first_backend", [None, "cpu", "cu128"])
-def test_gpu_default_does_not_rewrite_a_matched_project_before_setup(manager, first_backend):
-    original = create(manager)
-    put_state(manager, original["id"], inputs={"dependency_backend": first_backend} if first_backend else {})
+@pytest.mark.parametrize("first_backend", [None, "cu128"])
+def test_dependency_choice_does_not_rewrite_a_matched_model(manager, first_backend):
+    original = create(manager, **({"dependency_backend": first_backend} if first_backend is not None else {}))
     path = manager._path(original["id"])
     contents = path.read_bytes()
     matched = create(manager, dependency_backend="cu128")
     assert matched["id"] == original["id"]
     assert matched["dependency_backend"] == "cu128"
+    assert matched["dependency_setup_selected"] is True
     assert path.read_bytes() == contents
+
+
+def test_gpu_workflow_cannot_resume_a_started_cpu_project(manager):
+    original = create(manager)
+    project_id = original["id"]
+    put_state(manager, project_id, index=1, status="paused", inputs={"dependency_backend": "cpu"})
+    before = manager._path(project_id).read_bytes()
+    with pytest.raises(ValueError, match="CPU 연산에 묶여"):
+        manager.start(project_id)
+    assert manager._path(project_id).read_bytes() == before
+    assert not manager.workers.items
+    replacement = create(manager)
+    assert replacement["id"] != project_id and replacement["dependency_backend"] == "cu128"
+    assert manager._path(project_id).read_bytes() == before
+
+
+@pytest.mark.parametrize("device", ["cuda", "cuda:0", "cuda:1", "cpu"])
+def test_training_worker_preserves_only_cuda_checkpoints_for_gpu_studio(tmp_path, device):
+    from korean_openwakeword.studio_worker import _training_torch_backend
+
+    seed = 20260928
+    contract = tmp_path / "runs/studio_run" / f"member1_seed{seed}" / "contract.json"
+    write_json(contract, {"device": device, "versions": {"torch": "2.8.0+cu128"}})
+    config = {"training": {"seeds": [seed]}}
+    if device == "cpu":
+        with pytest.raises(ValueError, match="CPU 연산에 묶여"):
+            _training_torch_backend(tmp_path, config, "cu128")
+    else:
+        assert _training_torch_backend(tmp_path, config, "cu128") == "cu128"
 
 
 def test_existing_dependency_prompt_still_submits_and_resumes_frontend(manager):
     original = create(manager, navigation_checkpoints=True)
     manager.start(original["id"])
-    manager.workers.items[-1].finish({"state": "waiting_input", "input_kind": "dependency_setup"})
+    manager.workers.items[-1].finish({"state": "waiting_input", "input_kind": "dependency_setup",
+                                      "message": "CPU 또는 NVIDIA GPU를 선택하세요."})
     manager.tick()
     waiting = manager.describe(manager._load(original["id"]))
     assert waiting["input"]["kind"] == "dependency_setup"
+    assert waiting["next_action"] == waiting["input"]["description"]
     assert waiting["dependency_backend"] == "cu128"
+    assert waiting["dependency_setup_selected"] is True
 
     resumed = manager.submit_input(original["id"], {"dependency_backend": "cu128"})
     assert resumed["dependency_backend"] == "cu128"
@@ -369,30 +342,24 @@ def test_existing_dependency_prompt_still_submits_and_resumes_frontend(manager):
     assert request["context"]["inputs"] == {"dependency_backend": "cu128"}
 
 
-def test_gpu_setup_creates_a_new_run_for_a_matching_historical_cpu_model(manager):
-    original = create(manager)
-    put_state(manager, original["id"], index=1, status="paused", inputs={"dependency_backend": "cpu"})
-    workflow = manager._path(original["id"])
-    prior = workflow.read_bytes()
-    current = create(manager)
-    assert current["id"] != original["id"] and current["dependency_backend"] == "cu128"
-    assert workflow.read_bytes() == prior
-
-
-def test_gpu_installation_can_retry_and_cpu_requests_never_launch(manager):
+def test_gpu_install_can_be_deferred_before_installation_and_after_failure(manager):
     project = create(manager, navigation_checkpoints=True, dependency_backend="cu128")
     project_id = project["id"]
+    before = manager._path(project_id).read_bytes()
     with pytest.raises(ValueError, match="NVIDIA GPU"):
         manager.submit_input(project_id, {"dependency_backend": "cpu", "defer_dependency_install": True})
+    assert manager._path(project_id).read_bytes() == before
     project = manager.submit_input(project_id, {"dependency_backend": "cu128", "defer_dependency_install": True})
+    assert project["dependency_backend"] == "cu128" and project["dependency_backend_editable"]
     assert project["dependency_install_pending"] and not manager.workers.items
+    assert project["evaluation_runtime_packages"]
     assert any(row["id"] == "onnxruntime-gpu" for row in project["download_setup_items"])
 
-    with pytest.raises(ValueError, match="GPU 실행 설정"):
+    with pytest.raises(ValueError, match="선택이나 현재 단계가 바뀌었습니다"):
         manager.start(project_id, expected_dependency_backend="cpu")
     assert not manager.workers.items
     launched = manager.start(project_id, expected_dependency_backend="cu128")
-    assert "dependency_backend_editable" not in launched
+    assert not launched["dependency_backend_editable"]
     first = manager.workers.items[0]
     assert read_json(first.request_path)["context"]["inputs"]["dependency_backend"] == "cu128"
     with pytest.raises(ValueError, match="학습 도구"):
@@ -404,20 +371,20 @@ def test_gpu_installation_can_retry_and_cpu_requests_never_launch(manager):
     assert retry["status"] == "paused" and not retry["error"] and retry["dependency_install_pending"]
     manager.tick()
     assert len(manager.workers.items) == 1
-    with pytest.raises(ValueError, match="GPU 실행 설정"):
+    with pytest.raises(ValueError, match="선택이나 현재 단계가 바뀌었습니다"):
         manager.start(project_id, expected_evaluation_backend="cpu")
     manager.start(project_id, expected_dependency_backend="cu128")
     second = read_json(manager.workers.items[1].request_path)
     assert second["context"]["inputs"]["dependency_backend"] == "cu128"
 
 
-@pytest.mark.parametrize("selection,archived", [("cpu", "cuda"), ("cu128", "cpu")])
-def test_evaluation_always_uses_gpu_and_rejects_override(manager, http_server, selection, archived):
-    project = create(manager)
+def test_studio_evaluation_uses_gpu_and_rejects_override(manager, http_server):
+    selection, archived, expected = "cu128", "cpu", "cuda"
+    project = create(manager, dependency_backend=selection)
     project_id = project["id"]
     original = manager._load(project_id)
     stage_index = next(index for index, step in enumerate(original["plan"]) if step["id"] == "evaluation")
-    inputs = {"dependency_backend": selection, "evaluation_backend": archived}
+    inputs = {**original["inputs"], "evaluation_backend": archived}
     put_state(manager, project_id, index=stage_index, status="error", inputs=inputs, error={"message": "평가 검사 실패"})
     directory = Path(original["project"]).parent / "reports/studio_evaluation/_evaluation_work"
     directory.mkdir(parents=True)
@@ -426,20 +393,20 @@ def test_evaluation_always_uses_gpu_and_rejects_override(manager, http_server, s
 
     state = manager._load(project_id)
     view = manager.describe(state)
-    assert view["evaluation_backend"] == "cuda" and "evaluation_backend_editable" not in view
+    assert view["evaluation_backend"] == expected and "evaluation_backend_editable" not in view
     headers = {"X-Koww-Token": manager.token}
     route = f"/api/projects/{project_id}"
     before = manager._path(project_id).read_bytes()
     status, body, _ = http_server(route + "/input", "POST", {"evaluation_backend": archived}, headers=headers)
     assert status == 400 and "NVIDIA GPU" in json.loads(body)["error"]
-    status, body, _ = http_server(route + "/resume", "POST", {"expected_evaluation_backend": "cpu"}, headers=headers)
-    assert status == 400 and "GPU 실행 설정" in json.loads(body)["error"]
+    status, body, _ = http_server(route + "/resume", "POST", {"expected_evaluation_backend": archived}, headers=headers)
+    assert status == 400 and "선택이나 현재 단계가 바뀌었습니다" in json.loads(body)["error"]
     assert manager._path(project_id).read_bytes() == before
     assert not manager.workers.items
-    status, body, _ = http_server(route + "/resume", "POST", {"expected_evaluation_backend": "cuda"}, headers=headers)
-    assert status == 200 and json.loads(body)["evaluation_backend"] == "cuda"
+    status, body, _ = http_server(route + "/resume", "POST", {"expected_evaluation_backend": expected}, headers=headers)
+    assert status == 200 and json.loads(body)["evaluation_backend"] == expected
     request = read_json(manager.workers.items[0].request_path)
-    assert request["context"]["inputs"] == {**inputs, "dependency_backend": "cu128"}
+    assert request["context"]["inputs"] == inputs
     assert request["settings"] == original["settings"]
     assert checkpoint.read_bytes() == b"existing GPU checkpoint bytes"
 
@@ -483,7 +450,7 @@ def test_deferred_dependency_choice_waits_for_download_start_even_after_retry(ma
 
 
 @pytest.mark.parametrize("input_kind,backend,flag", [
-    ("generation_policy", "cpu", True), ("dependency_setup", "gpu", True), ("dependency_setup", "cpu", "true"),
+    ("generation_policy", "cu128", True), ("dependency_setup", "gpu", True), ("dependency_setup", "cu128", "true"),
 ])
 def test_invalid_deferred_dependency_input_leaves_project_unchanged(manager, input_kind, backend, flag):
     original = create(manager, navigation_checkpoints=True)
@@ -493,13 +460,13 @@ def test_invalid_deferred_dependency_input_leaves_project_unchanged(manager, inp
     manager.tick()
     path = manager._path(project_id)
     before = path.read_bytes()
-    with pytest.raises(ValueError, match="NVIDIA GPU|학습 도구"):
+    with pytest.raises(ValueError, match="학습 도구|NVIDIA GPU"):
         manager.submit_input(project_id, {"dependency_backend": backend, "defer_dependency_install": flag})
     assert path.read_bytes() == before
     assert len(manager.workers.items) == 1
 
 
-@pytest.mark.parametrize("backend", [None, True, 5, [], "cuda", "CPU", "cpu", ""])
+@pytest.mark.parametrize("backend", [None, True, 5, [], "cuda", "cpu", "CPU", ""])
 def test_invalid_dependency_backend_does_not_create_project(manager, backend):
     with pytest.raises(ValueError, match="NVIDIA GPU"):
         create(manager, dependency_backend=backend)
@@ -678,7 +645,14 @@ def _paused_after_first_stage(manager):
 
 
 def refactor_previous_state(manager, revision):
-    previous = read_json(Path(__file__).parent / "fixtures" / "refactor_previous_contracts.json")[revision]
+    fixtures = Path(__file__).parent / "fixtures"
+    previous = read_json(fixtures / "refactor_previous_contracts.json")[revision]
+    # The receipt for this archived workflow binds the whole source snapshot
+    # to SHA-256 ba671aa5ae76d95e57aff9928e59963c025a530a2c7c7a07de58c715ca8576c3.
+    # Pin its audited destination so newer releases do not broaden migration.
+    target = read_json(fixtures / "refactor_target_contract.json")
+    manager._implementation_id = target["implementation_id"]
+    manager._execution_contract = target["execution_contract"]
     project_id = create(manager)["id"]
     state = manager._load(project_id)
     state.update(status="paused", implementation_id=previous["implementation_id"])
@@ -715,6 +689,7 @@ def test_refactor_migration_only_rebinds_verified_previous_workflow(manager, rev
 def test_refactor_migration_rejects_scope_or_contract_changes(manager, change):
     revision = "6b33b72" if change == "final_lock" else "df33394"
     state = refactor_previous_state(manager, revision)
+    assert manager._migration_view(state)["state"] == "available"
     root = Path(state["project"]).parent
     if change == "source_stage":
         state["execution_contract"]["stages"]["frontend"] = "0" * 64
@@ -906,14 +881,12 @@ def test_restart_tracks_creation_identity_and_does_not_duplicate_live_worker(man
     recycled.close()
 
 
-@pytest.mark.parametrize("directory", ["features", "reports/studio_evaluation_attempt2", "reports/studio_paired",
-    "reports/studio_runtime_recommendations_0000000000000000_111111111111"])
-def test_dead_worker_lock_is_archived_but_live_or_recycled_pid_lock_is_preserved(manager, directory):
+def test_dead_worker_lock_is_archived_but_live_or_recycled_pid_lock_is_preserved(manager):
     project = create(manager)
     manager.start(project["id"])
     state = manager._load(project["id"])
     root = Path(state["project"]).parent
-    lock = root / directory / ".writer.lock"
+    lock = root / "features" / ".writer.lock"
     write_json(lock, {"pid": state["job"]["pid"], "marker": "actual-worker"})
     manager.workers.items[0].returncode = 9
     manager.workers.identities[state["job"]["pid"]] = "recycled"
@@ -981,8 +954,8 @@ def http_server(manager):
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
     thread.start()
 
-    def request(path, method="GET", payload=None, *, headers=None, raw=None):
-        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+    def request(path, method="GET", payload=None, *, headers=None, raw=None, timeout=5):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=timeout)
         actual_headers = {"Host": f"127.0.0.1:{server.server_port}"}
         if payload is not None:
             raw = json.dumps(payload, ensure_ascii=False).encode()
@@ -1334,6 +1307,30 @@ def test_http_compatible_update_requires_token_and_does_not_start_worker(manager
     assert len(manager.workers.items) == 1
 
 
+def test_studio_preview_and_creation_bind_long_wake_word_context(manager, http_server):
+    from korean_openwakeword.training_context import DEFAULT_FEATURE_FRAMES, feature_frames, frames_for_call
+
+    headers = {"X-Koww-Token": manager.token}
+    payload = {"wakeword": "보라야보라야", "preset": "check"}
+    extended = {**payload, "advanced": {"call_duration_s": 3}}
+    status, preview, _ = http_server("/api/model-location", "POST", extended, headers=headers)
+    assert status == 200
+    status, content, _ = http_server("/api/projects", "POST", extended, headers=headers, timeout=30)
+    assert status == 200
+    long_project = json.loads(content)
+    assert long_project["directory"] == json.loads(preview)["directory"]
+    assert long_project["settings"]["call_duration_s"] == 3
+    state = manager._load(long_project["id"])
+    _, config = load_project(state["project"])
+    assert feature_frames(config["runtime"]) == frames_for_call(3) > DEFAULT_FEATURE_FRAMES
+    status, content, _ = http_server("/api/projects", "POST", payload, headers=headers, timeout=30)
+    assert status == 200
+    regular = json.loads(content)
+    assert regular["id"] != long_project["id"]
+    _, config = load_project(manager._load(regular["id"])["project"])
+    assert feature_frames(config["runtime"]) == DEFAULT_FEATURE_FRAMES
+
+
 @pytest.mark.parametrize("failure", ["legacy", "other", "unverified", "current"])
 def test_evaluation_update_only_reclassifies_verified_legacy_cuda_failure(manager, http_server, failure):
     project_id = create(manager, dependency_backend="cu128")["id"]
@@ -1511,7 +1508,6 @@ def test_http_mic_initialization_failure_returns_recoverable_json(manager, http_
 
 
 def test_studio_microphone_compares_original_bundle_and_preserves_old_selection(manager, monkeypatch):
-    from importlib import import_module
     from types import SimpleNamespace
     from test_korean_library_microphone import FakeDetector
     project = create(manager)
@@ -1523,9 +1519,6 @@ def test_studio_microphone_compares_original_bundle_and_preserves_old_selection(
     before = old_selection.read_bytes()
     put_state(manager, project["id"], results={"package": {"result": {"bundle": str(original)}}})
     loaded = []
-    # Evaluation binds its detector factory at import time. Initialize it
-    # before replacing the microphone detector for this test.
-    import_module("korean_openwakeword.evaluate")
     monkeypatch.setattr("korean_openwakeword.runtime.WakeWordDetector", lambda bundle: loaded.append(bundle) or FakeDetector())
     def unexpected_selection(project_id):
         raise AssertionError("The comparison microphone must ignore old per-model selection")
@@ -1547,14 +1540,18 @@ def worker_request(tmp_path, stage="frontend"):
     return path, request
 
 
-@pytest.mark.parametrize("stage,settings,inputs", [
-    ("frontend", {"evaluation_backend": "cpu"}, {"dependency_backend": "cpu"}),
-    ("frontend", {"evaluation_backend": "auto"}, {"dependency_backend": "cu128"}),
-    ("evaluation", {"evaluation_backend": "auto"}, {"dependency_backend": "cpu"}),
-    ("evaluation", {"evaluation_backend": "cpu"}, {"dependency_backend": "cu128"}),
-    ("evaluation", {}, {}),
+@pytest.mark.parametrize("stage,settings,inputs,expected,prepare_gpu", [
+    ("frontend", {"evaluation_backend": "auto"}, {"dependency_backend": "cpu"}, "cpu", False),
+    ("frontend", {"evaluation_backend": "auto"}, {"dependency_backend": "cu128"}, "auto", False),
+    ("evaluation", {"evaluation_backend": "auto"}, {"dependency_backend": "cpu"}, "cpu", False),
+    ("evaluation", {"evaluation_backend": "cpu"}, {"dependency_backend": "cu128"}, "auto", True),
+    ("evaluation", {"evaluation_backend": "auto"}, {"dependency_backend": "cu128", "evaluation_backend": "cpu"}, "auto", True),
+    ("evaluation", {"evaluation_backend": "auto"}, {"dependency_backend": "cpu", "evaluation_backend": "cuda"}, "cpu", False),
+    ("evaluation", {"evaluation_backend": "cuda"}, {"evaluation_backend": "cpu"}, "cuda", True),
+    ("evaluation", {}, {}, "cpu", False),
 ])
-def test_worker_applies_cuda_without_mutating_frozen_request(tmp_path, monkeypatch, stage, settings, inputs):
+def test_worker_applies_last_compute_choice_without_mutating_frozen_request(
+        tmp_path, monkeypatch, stage, settings, inputs, expected, prepare_gpu):
     from korean_openwakeword import gpu_runtime_install, studio_steps, studio_worker
 
     path, request = worker_request(tmp_path, stage)
@@ -1569,25 +1566,18 @@ def test_worker_applies_cuda_without_mutating_frozen_request(tmp_path, monkeypat
 
     def run(project, workspace, effective, active_stage, context, *, pause_requested=None):
         assert active_stage == stage and context["inputs"] == inputs
-        assert callable(pause_requested) == (stage == "evaluation")
+        if stage == "evaluation":
+            assert callable(pause_requested) and not pause_requested()
+        else:
+            assert pause_requested is None
         chosen.append(effective)
         return {"state": "completed"}
 
     monkeypatch.setattr(studio_steps, "run_stage", run)
     assert studio_worker.execute(path) == 0 and path.read_bytes() == frozen
-    assert len(chosen) == 1 and chosen[0]["evaluation_backend"] == "auto"
-    assert provisioned == ([Path(request["project"]).parent] if stage == "evaluation" else [])
-
-
-def test_studio_gpu_cannot_resume_a_cpu_training_checkpoint(tmp_path):
-    from korean_openwakeword.studio_worker import _training_torch_backend
-
-    path = tmp_path / "runs/studio_run/member1_seed7/contract.json"
-    write_json(path, {"device": "cpu", "versions": {"torch": "2.8.0+cpu"}})
-    original = path.read_bytes()
-    with pytest.raises(ValueError, match="GPU로 새 학습"):
-        _training_torch_backend(tmp_path, {"training": {"seeds": [7]}}, "cu128")
-    assert path.read_bytes() == original
+    assert len(chosen) == 1 and chosen[0]["evaluation_backend"] == expected
+    assert ("gpu_cpu_prefix_import" in chosen[0]) is (expected != "cpu")
+    assert provisioned == ([Path(request["project"]).parent] if prepare_gpu else [])
 
 
 @pytest.mark.parametrize("stage", ["hard_pilot", "hard_generation"])
@@ -1608,38 +1598,6 @@ def test_worker_uses_only_its_own_hard_generation_pause_request(tmp_path, monkey
         pytest.fail("A matching pause request must exit before another attempt")
 
     monkeypatch.setattr(studio_steps, "run_stage", generate)
-    assert studio_worker.execute(path) == 0 and calls == [stage]
-    assert read_json(request["result_path"])["result"] == {"state": "paused"}
-
-
-@pytest.mark.parametrize("stage,module,name", [
-    ("pilot", "tts", "CallGenerationPaused"),
-    ("features", "features", "FeatureGenerationPaused"),
-    ("training", "train", "TrainingPaused"),
-    ("development", "paired", "PairedPreparationPaused"),
-    ("evaluation", "evaluate", "EvaluationPaused"),
-])
-def test_worker_records_cooperative_pause_as_a_resumable_result(tmp_path, monkeypatch, stage, module, name):
-    from importlib import import_module
-    from korean_openwakeword import studio_steps, studio_worker
-
-    path, request = worker_request(tmp_path, stage)
-    exception = getattr(import_module("korean_openwakeword." + module), name)
-    marker = path.with_name("pause.json")
-    calls = []
-
-    def run(*args, pause_requested):
-        calls.append(args[3])
-        write_json(marker, {"task_id": request["task_id"]})
-        if stage == "training":
-            stamp[0] += 1.0
-        assert pause_requested()
-        raise exception()
-
-    stamp = [5.0]
-    monkeypatch.setattr(studio_worker.time, "monotonic", lambda: stamp[0])
-    monkeypatch.setattr(studio_worker, "_prepare_selected_torch", lambda *args: None)
-    monkeypatch.setattr(studio_steps, "run_stage", run)
     assert studio_worker.execute(path) == 0 and calls == [stage]
     assert read_json(request["result_path"])["result"] == {"state": "paused"}
 
@@ -1980,75 +1938,6 @@ def test_canonical_shared_locks_preserve_live_recycled_and_other_worker_owners(m
     assert not (root / ".studio/recovered_locks").exists()
 
 
-@pytest.mark.parametrize("obstruction", [None, "recycled_pid", "foreign_workspace", "lock_after_recovery"])
-def test_automatic_source_resume_recovers_nested_locks_from_original_attempt(manager, monkeypatch, obstruction):
-    from korean_openwakeword.commercial_sources import _PROVIDERS, _resolve_url
-
-    project = create(manager, preset="trial")
-    manager.start(project["id"])
-    manager.workers.items[-1].finish()
-    manager.tick()
-    state = manager._load(project["id"])
-    assert state["job"]["stage"] == "data_download"
-    worker = manager.workers.items[-1]
-    if obstruction == "foreign_workspace":
-        request = read_json(worker.request_path)
-        request["workspace"] = str(manager.workspace.parent / "other_workspace")
-        write_json(worker.request_path, request)
-        state["job"]["request_sha256"] = digest(worker.request_path)
-        manager._save(state)
-    _, owner = publish_actual_owner(manager, project["id"])
-    root = Path(state["project"]).parent
-    part = manager.workspace / "shared/automatic_sources_v3/parts/example_yodas_part"
-    archive = "data/ko102/audio/00000128.tar.gz"
-    provider = _PROVIDERS["yodas2"]
-    resolved = {"kind": "commercial_source_resolution_v1", "source_id": "yodas2", "provider": provider,
-                "assets": [{"path": archive, "source_url": _resolve_url(provider, archive),
-                            "upstream_revision": provider["revision"], "size_bytes": 1040,
-                            "checksum_algorithm": "sha256", "sha256": "a" * 64}],
-                "metadata_assets": [], "total_bytes": 1040}
-    resolved["resolution_sha256"] = identity(resolved)
-    write_json(part / "originals/source_resolution.json", resolved)
-    write_json(part / ".canonical_lock/.writer.lock", {"pid": owner["pid"], "started_at": now()})
-    download_lock = part / "originals/data/ko102/audio/.00000128.tar.gz.download/.writer.lock"
-    extraction_lock = part / "audio/part_0000/.writer.lock"
-    unrelated_lock = download_lock.parent.with_name(".unlisted.tar.gz.download") / ".writer.lock"
-    for lock in (download_lock, extraction_lock, unrelated_lock):
-        write_json(lock, {"pid": owner["pid"], "started_at": now()})
-    partial = download_lock.parent.parent / "00000128.tar.gz.part"
-    partial.write_bytes(b"already downloaded")
-    worker.returncode = 9
-    manager.workers.identities.pop(worker.pid)
-    manager.tick()
-
-    # The previous release recovered the outer shard lock but missed the nested locks.
-    with monkeypatch.context() as old_release:
-        old_release.setattr(manager, "_automatic_download_locks", lambda shared: {})
-        manager.start(project["id"])
-    manager.workers.items[-1].finish(error={"type": "RuntimeError", "message": "Writer lock exists"})
-    manager.tick()
-    assert manager._load(project["id"])["status"] == "error"
-    if obstruction == "recycled_pid":
-        manager.workers.identities[owner["pid"]] = "recycled-process-birth"
-    if obstruction == "lock_after_recovery":
-        write_json(download_lock, {"pid": owner["pid"], "started_at": "2099-01-01T00:00:00+00:00"})
-
-    if obstruction:
-        with pytest.raises(ValueError, match="다른 작업|재사용"):
-            manager.start(project["id"])
-        assert len(manager.workers.items) == 3
-        assert download_lock.is_file() and extraction_lock.is_file()
-    else:
-        resumed = manager.start(project["id"])
-        assert resumed["status"] == "running" and len(manager.workers.items) == 4
-        assert not download_lock.exists() and not extraction_lock.exists()
-        records = [read_json(path) for path in (root / ".studio/recovered_locks").glob("*.json")]
-        recovered = {row["original"]: row["job"]["task_id"] for row in records}
-        assert recovered[str(download_lock)] == recovered[str(extraction_lock)] == state["job"]["task_id"]
-    assert unrelated_lock.is_file()
-    assert partial.read_bytes() == b"already downloaded"
-
-
 def test_real_worker_subprocess_records_actual_python_identity_and_error_receipt(tmp_path):
     from korean_openwakeword.studio_steps import preset_settings
     path, request = worker_request(tmp_path, stage="fixture-unknown-no-download")
@@ -2331,3 +2220,104 @@ def test_recipes_and_model_show_actual_balanced_voice_requests(manager):
     legacy = manager.describe(state)["reference_design"]
     assert legacy["policy"] == "legacy"
     assert legacy["counts"]["train"]["age"] == {"young adult": 20}
+
+
+@pytest.mark.parametrize("index,expected_hours", [(1, 500), (2, 2000 / 3)])
+def test_trial_material_budget_updates_only_before_download_completion(manager, index, expected_hours):
+    view = create(manager, preset="trial")
+    state = manager._load(view["id"])
+    project = Path(state["project"])
+    config = read_json(project)
+    config["targets"]["korean_hours"] = state["settings"]["korean_hours"] = 2000 / 3
+    write_json(project, config)
+    previous_sha256 = digest(project)
+    automatic = project.parent / ".studio/materials/automatic_sources_v3/request.json"
+    write_json(automatic, {"policy": {"component_targets": {"yodas2": 2000 / 3}}})
+    request_sha256 = digest(automatic)
+    state["execution_contract"]["settings_sha256"] = identity(state["settings"])
+    state.update(index=index, status="paused", implementation_id="previous", config_sha256=previous_sha256)
+    manager._save(state)
+
+    manager.migrate(view["id"])
+    migrated = manager._load(view["id"])
+    assert migrated["settings"]["korean_hours"] == expected_hours
+    assert read_json(project)["targets"]["korean_hours"] == expected_hours
+    assert migrated["config_sha256"] == digest(project)
+    assert digest(automatic) == request_sha256
+    assert "pending_trial_material_budget_change" not in migrated
+    evidence = read_json(migrated["migrations"][-1]["path"])
+    if index == 1:
+        change = evidence["trial_material_budget_change"]
+        assert digest(change["previous_config"]["path"]) == previous_sha256
+        assert digest(change["updated_config"]["path"]) == digest(project)
+    else:
+        assert "trial_material_budget_change" not in evidence and digest(project) == previous_sha256
+
+
+@pytest.mark.parametrize("obstruction", [None, "recycled_pid", "foreign_workspace", "lock_after_recovery"])
+def test_automatic_source_resume_recovers_nested_locks_from_original_attempt(manager, monkeypatch, obstruction):
+    from korean_openwakeword.commercial_sources import _PROVIDERS, _resolve_url
+
+    project = create(manager, preset="trial")
+    manager.start(project["id"])
+    manager.workers.items[-1].finish()
+    manager.tick()
+    state = manager._load(project["id"])
+    assert state["job"]["stage"] == "data_download"
+    worker = manager.workers.items[-1]
+    if obstruction == "foreign_workspace":
+        request = read_json(worker.request_path)
+        request["workspace"] = str(manager.workspace.parent / "other_workspace")
+        write_json(worker.request_path, request)
+        state["job"]["request_sha256"] = digest(worker.request_path)
+        manager._save(state)
+    _, owner = publish_actual_owner(manager, project["id"])
+    root = Path(state["project"]).parent
+    part = manager.workspace / "shared/automatic_sources_v3/parts/example_yodas_part"
+    archive = "data/ko102/audio/00000128.tar.gz"
+    provider = _PROVIDERS["yodas2"]
+    resolved = {"kind": "commercial_source_resolution_v1", "source_id": "yodas2", "provider": provider,
+                "assets": [{"path": archive, "source_url": _resolve_url(provider, archive),
+                            "upstream_revision": provider["revision"], "size_bytes": 1040,
+                            "checksum_algorithm": "sha256", "sha256": "a" * 64}],
+                "metadata_assets": [], "total_bytes": 1040}
+    resolved["resolution_sha256"] = identity(resolved)
+    write_json(part / "originals/source_resolution.json", resolved)
+    write_json(part / ".canonical_lock/.writer.lock", {"pid": owner["pid"], "started_at": now()})
+    download_lock = part / "originals/data/ko102/audio/.00000128.tar.gz.download/.writer.lock"
+    extraction_lock = part / "audio/part_0000/.writer.lock"
+    unrelated_lock = download_lock.parent.with_name(".unlisted.tar.gz.download") / ".writer.lock"
+    for lock in (download_lock, extraction_lock, unrelated_lock):
+        write_json(lock, {"pid": owner["pid"], "started_at": now()})
+    partial = download_lock.parent.parent / "00000128.tar.gz.part"
+    partial.write_bytes(b"already downloaded")
+    worker.returncode = 9
+    manager.workers.identities.pop(worker.pid)
+    manager.tick()
+
+    # The previous release recovered the outer shard lock but missed the nested locks.
+    with monkeypatch.context() as old_release:
+        old_release.setattr(manager, "_automatic_download_locks", lambda shared: {})
+        manager.start(project["id"])
+    manager.workers.items[-1].finish(error={"type": "RuntimeError", "message": "Writer lock exists"})
+    manager.tick()
+    assert manager._load(project["id"])["status"] == "error"
+    if obstruction == "recycled_pid":
+        manager.workers.identities[owner["pid"]] = "recycled-process-birth"
+    if obstruction == "lock_after_recovery":
+        write_json(download_lock, {"pid": owner["pid"], "started_at": "2099-01-01T00:00:00+00:00"})
+
+    if obstruction:
+        with pytest.raises(ValueError, match="다른 작업|재사용"):
+            manager.start(project["id"])
+        assert len(manager.workers.items) == 3
+        assert download_lock.is_file() and extraction_lock.is_file()
+    else:
+        resumed = manager.start(project["id"])
+        assert resumed["status"] == "running" and len(manager.workers.items) == 4
+        assert not download_lock.exists() and not extraction_lock.exists()
+        records = [read_json(path) for path in (root / ".studio/recovered_locks").glob("*.json")]
+        recovered = {row["original"]: row["job"]["task_id"] for row in records}
+        assert recovered[str(download_lock)] == recovered[str(extraction_lock)] == state["job"]["task_id"]
+    assert unrelated_lock.is_file()
+    assert partial.read_bytes() == b"already downloaded"

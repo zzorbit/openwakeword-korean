@@ -40,4 +40,4 @@
 
 ## Qwen CUDA 가속 구성요소
 
-`tts_cuda_predictor.py`와 `tts_cuda_sampling.py`는 [faster-qwen3-tts](https://github.com/andimarafioti/faster-qwen3-tts)의 MIT 코드에서 가져왔습니다. 원본 commit과 파일 해시는 [상위 소스 기록](korean_openwakeword/resources/faster_qwen3_tts_UPSTREAM.json), 라이선스는 [MIT 원문](korean_openwakeword/resources/faster_qwen3_tts_LICENSE.txt)에 보존합니다. 한국어 라이브러리 adapter는 기본 Qwen 호출과 같은 출력인지 별도로 검증합니다.
+`tts_cuda_predictor.py`와 `tts_cuda_sampling.py`에는 faster-qwen3-tts의 MIT 코드가 포함됩니다. 상위 소스 기록에는 이 코드의 원본 커밋과 파일 해시가 있으며, 해당 사용 범위는 이 코드가 반입된 시점을 설명합니다. 현재 `tts` 선택 의존성에는 기준 목소리의 고정 KV 캐시 디코더를 위한 `faster-qwen3-tts==0.2.6` 패키지도 별도로 지정되어 있습니다. [상위 프로젝트](https://github.com/andimarafioti/faster-qwen3-tts) · [상위 소스 기록](korean_openwakeword/resources/faster_qwen3_tts_UPSTREAM.json) · [MIT 원문](korean_openwakeword/resources/faster_qwen3_tts_LICENSE.txt)

@@ -30,6 +30,8 @@ def review(manager, monkeypatch):
     state = manager._load(model["id"])
     state["settings"].pop("reference_selection_policy", None)  # Preserve the existing-source v2 fixture.
     state["settings"].pop("reference_preparation_policy", None)
+    state["settings"].pop("reference_train_candidates_per_group", None)
+    state["settings"].pop("reference_validation_candidates_per_group", None)
     root = Path(state["project"]).parent
     families = read_json(root / "voices.json")["families"]
     config = read_json(state["project"])
@@ -86,11 +88,79 @@ def install_resident(manager, monkeypatch):
         reference_review=True, load_model=lambda *args: fake_model)
 
 
+def test_reopens_published_historical_window_pages_without_starting_a_worker(review):
+    service, project_id, root = review
+    state, originals = service.reference_preview_rows(project_id, include_design=True)
+    saved = service._reference_candidate_load(state, originals)
+    group = candidates.active_candidate_group(saved)
+    task_id = "a" * 32
+    directory = candidates.candidate_jobs(root) / task_id
+    plans = []
+    for _ in range(2):
+        plan = {**candidates.plan_candidate_batch(state["project"], saved, group),
+                "batch_policy": candidates.DESIGN_WINDOW_POLICY}
+        candidates.register_candidate_batch(saved, plan)
+        plans.append(plan)
+    saved["current_batch"][group] = plans[0]["batch_id"]
+    request = directory / "request.json"
+    write_json(request, {"kind": candidates.WINDOW_REQUEST_KIND, "task_id": task_id, "plans": plans,
+                         "project": state["project"], "config_sha256": state["config_sha256"]})
+    saved["job"] = {"kind": candidates.WINDOW_REQUEST_KIND, "status": "running", "group": group,
+                    "task_id": task_id, "directory": str(directory), "request_sha256": digest(request),
+                    "first_page": plans[0]["batch_id"]}
+    ledger = service._reference_candidate_path(state)
+    write_json(ledger, saved)
+    before = ledger.read_bytes()
+
+    hashes = set()
+    bindings = []
+    for index, plan in enumerate(plans, 1):
+        output = directory / f"page_{index}" / "audio"
+        assert candidates._preparation_output(root, saved, plan) == output
+        rows = candidates.generate_candidate_batch(state["project"], output, task_id, plan, hashes,
+            load_model=lambda *_: service.fake_model)
+        hashes.update(row[key] for row in rows for key in ("sha256", "decoded_pcm_sha256"))
+        if index == 1:
+            row = rows[0]
+            stop = directory / "shared_design" / "stop.json"
+            write_json(stop, {"kind": "historical_test_stop"})
+            receipt = stop.with_name("batch.json")
+            prep = row["reference_preparation"]
+            write_json(receipt, {"batch": {"policy": candidates.DESIGN_WINDOW_POLICY,
+                                           "generation_ids": [identity(prep["generation"])]},
+                                 "rows": [{"raw": prep["source"],
+                                           "stop": {"path": stop.relative_to(root).as_posix(), "sha256": digest(stop)}}]})
+            record = root / row.pop("candidate_record")["path"]
+            row["reference_design_batch"] = {"path": receipt.relative_to(root).as_posix(), "sha256": digest(receipt)}
+            write_json(record, {"kind": candidates.BATCH_KIND, "candidate": row})
+            row["candidate_record"] = {"path": record.relative_to(root).as_posix(), "sha256": digest(record)}
+        page = output.parent / "result.json"
+        write_json(page, {"task_id": task_id, "batch_id": plan["batch_id"],
+                          "request_sha256": digest(request), "candidates": rows})
+        bindings.append({"path": page.relative_to(root).as_posix(), "sha256": digest(page)})
+        if index == 1:
+            partial = service._reference_candidate_load(state, originals)
+            assert len(partial["candidates"]) == 5 and partial["job"]["resumable"] is False
+            assert ledger.read_bytes() == before
+
+    completed = directory / "result.json"
+    write_json(completed, {"task_id": task_id, "request_sha256": digest(request), "pages": bindings})
+    protected = {item: digest(item) for item in (request, completed, *(root / binding["path"] for binding in bindings))}
+    opened = service._reference_candidate_load(state, originals)
+    assert opened["job"] is None and len(opened["candidates"]) == 10
+    assert opened["current_batch"][group] == plans[0]["batch_id"]
+    assert not service.residents
+    assert protected == {item: digest(item) for item in protected}
+    assert service._reference_candidate_load(state, originals) == opened
+
+
 @pytest.fixture
 def planned_review(manager, monkeypatch):
     model = create(manager, reference_voice_review=True, navigation_checkpoints=True)
     state = manager._load(model["id"])
     state["settings"].pop("reference_preparation_policy", None)  # Existing metadata-only v3 compatibility fixture.
+    state["settings"].pop("reference_train_candidates_per_group", None)
+    state["settings"].pop("reference_validation_candidates_per_group", None)
     state["execution_contract"]["settings_sha256"] = identity(state["settings"])
     manager._save(state)
     root = Path(state["project"]).parent
@@ -104,47 +174,6 @@ def send(service, project_id, action, row=None, **values):
     if row is not None:
         values.update(id=row["id"], sha256=row["sha256"])
     return service.reference_preview_queue(project_id, {"action": action, **values})
-
-
-def test_add_ten_exposes_first_five_while_running_and_navigates_without_generation(review, monkeypatch):
-    service, project_id, _ = review
-    monkeypatch.setattr(service, "_reference_candidate_window_enabled", lambda state: True)
-    initial = service.reference_preview_queue(project_id)
-    assert initial["generation_count"] == 10
-    group = initial["active_group"]
-    pending = send(service, project_id, "more", group=group)
-    assert pending["job"]["total"] == 10 and not pending["items"]
-    generate = service.fake_model.generate_voice_design
-    published = []
-
-    def observe(**kwargs):
-        if service.fake_model.counter == 5:
-            first = service.reference_preview_queue(project_id)
-            page = first["view_batch"]
-            assert first["job"]["first_page"] == page and first["job"]["completed"] == 5
-            assert len(first["items"]) == 5 and len(first["batches"]) == 1
-            row = first["items"][0]
-            assert service.reference_candidate_audio(project_id, row["id"], row["sha256"]).is_file()
-            assert service.reference_preview_queue(project_id, {"action": "toggle", "id": row["id"],
-                "sha256": row["sha256"]}, batch_id=page)["accepted"]
-            published.extend(first["items"])
-        return generate(**kwargs)
-
-    monkeypatch.setattr(service.fake_model, "generate_voice_design", observe)
-    assert service.finish_candidates() == 0
-    front = service.reference_preview_queue(project_id)
-    assert [row["id"] for row in front["items"]] == [row["id"] for row in published]
-    assert not front["job"] and [page["count"] for page in front["batches"]] == [5, 5]
-    next_page = front["batches"][1]["id"]
-    back = service.reference_preview_queue(project_id, batch_id=next_page)
-    assert [row["number"] for row in back["items"]] == [6, 7, 8, 9, 10]
-    assert service.fake_model.counter == 10 and len(service.residents) == 1
-    with pytest.raises(ValueError, match="저장된 다음 후보"):
-        service.reference_preview_queue(project_id, {"action": "more", "group": group}, batch_id=front["view_batch"])
-    pending = service.reference_preview_queue(project_id, {"action": "more", "group": group}, batch_id=next_page)
-    assert not pending["items"] and pending["view_batch"] == pending["current_batch"]
-    assert pending["view_batch"] not in {front["view_batch"], next_page}
-    assert service.fake_model.counter == 10 and len(service.residents) == 1
 
 
 def test_get_is_idle_then_more_allows_zero_selection_and_reuses_worker(review):

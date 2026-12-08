@@ -1,16 +1,18 @@
 """Selection must deploy the exact judged heads, with no network/audio rerun."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
 import os
 from pathlib import Path
 import shutil
+from threading import Event
 
 import numpy as np
 import pytest
 import soundfile as sf
 
 from korean_openwakeword import selection as selection_module
-from korean_openwakeword.common import digest, read_json, write_json
+from korean_openwakeword.common import digest, read_json, require_final_lock, write_json
 from korean_openwakeword.project import create_project, load_project
 from korean_openwakeword.runtime import (WakeWordDetector, bundle_candidates,
                                         deployment_candidate, sample_bundle, verify_bundle)
@@ -253,6 +255,69 @@ def test_freeze_rejects_single_judgement_with_three_deployed_heads(experiment, t
     assert len(lock["selected_candidate"]["members"]) == 1
     with pytest.raises(ValueError, match="frozen"):
         select_candidate(project, bundle, evaluation, tmp_path / "after_final", ids[1])
+
+
+def test_competing_freezes_cannot_overwrite_the_published_final_lock(experiment, tmp_path, monkeypatch):
+    from korean_openwakeword import bundle as bundle_module
+
+    project, bundle, evaluation, ids = experiment
+    selected = select_candidate(project, bundle, evaluation, tmp_path / "selected", ids[1])
+    arguments = project, selected["bundle"], Path(selected["evaluation"]) / "report.json"
+    lock_path = project.parent / "final_lock.json"
+    publishing, release = Event(), Event()
+    original_write = bundle_module.write_json
+
+    def pause_first_write(path, value):
+        if not publishing.is_set():
+            publishing.set()
+            assert release.wait(timeout=60)
+        original_write(path, value)
+
+    monkeypatch.setattr(bundle_module, "write_json", pause_first_write)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        first = worker.submit(freeze, *arguments)
+        try:
+            assert publishing.wait(timeout=60)
+            with pytest.raises(RuntimeError, match="Writer lock exists"):
+                freeze(*arguments)
+            assert not lock_path.exists()
+        finally:
+            release.set()
+        published = first.result()
+
+    assert read_json(lock_path) == published
+    original_bytes = lock_path.read_bytes()
+    with pytest.raises(ValueError, match="Final lock is immutable"):
+        freeze(*arguments)
+    assert lock_path.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("changed", ["project", "report"])
+def test_freeze_rejects_inputs_updated_after_adoption_check(experiment, tmp_path, monkeypatch, changed):
+    from korean_openwakeword import evaluate as evaluation_module
+
+    project, bundle, evaluation, ids = experiment
+    selected = select_candidate(project, bundle, evaluation, tmp_path / "selected", ids[1])
+    report = Path(selected["evaluation"]) / "report.json"
+    changed_path = project if changed == "project" else report
+    original_bytes = changed_path.read_bytes()
+
+    def adoption_then_update(*args):
+        result = adoption(*args)
+        changed_path.write_bytes(original_bytes + b"\n")
+        return result
+
+    with monkeypatch.context() as patches:
+        patches.setattr(evaluation_module, "adoption", adoption_then_update)
+        with pytest.raises(ValueError, match="changed before freeze publication"):
+            freeze(project, selected["bundle"], report)
+    assert not (project.parent / "final_lock.json").exists()
+
+    changed_path.write_bytes(original_bytes)
+    lock = freeze(project, selected["bundle"], report)
+    assert lock["project_config_sha256"] == digest(project)
+    assert lock["development_report_sha256"] == digest(report)
+    assert require_final_lock(project) == lock
 
 
 def test_tune_default_and_explicit_heads_are_actually_deployed(experiment, tmp_path):

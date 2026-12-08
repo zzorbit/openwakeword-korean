@@ -194,3 +194,40 @@ def test_precompiled_noise_sampler_preserves_pcm_and_metadata(tmp_path):
         a, details_a = augment(root, row, "positive", round_id, config["augmentation"], noises, [])
         b, details_b = augment(root, row, "positive", round_id, config["augmentation"], noises, [], index)
         assert np.array_equal(a, b) and details_a == details_b
+
+
+def test_positive_audio_reuse_preserves_rounds_and_rejects_changed_source(tmp_path, monkeypatch):
+    from korean_openwakeword import features
+    from korean_openwakeword.common import digest
+
+    root, config = load_project(create_project(tmp_path / "word", "보라야", "bora"))
+    audio = root / "data" / "fixture.wav"
+    times = np.arange(32000) / 16000
+    sf.write(audio, .1 * np.sin(2 * np.pi * 230 * times), 16000, subtype="PCM_16")
+    row = dict(sample_id="positive", source_id="qwen:fixture", path=str(audio.relative_to(root)),
+               call_start_s=.2, call_end_s=1.0, sha256=digest(audio))
+    settings = config["augmentation"]
+    before = [features.augment(root, row, "positive", i, settings, [], []) for i in range(5)]
+    monkeypatch.setattr(features, "host_memory_headroom", lambda: {"available_ram": 2**30})
+    monkeypatch.setattr(features, "windows_job_commit_headroom", lambda: {"windows_job_commit": 2**20})
+    assert features._repeat_positive_windows(root, 5)[0] is None
+    monkeypatch.setattr(features, "windows_job_commit_headroom", lambda: {})
+    assert features._repeat_positive_windows(root, 1)[0] is None
+    actual_read = features.seek_audio
+    calls = []
+
+    def count_read(*args):
+        calls.append(1)
+        return actual_read(*args)
+
+    monkeypatch.setattr(features, "seek_audio", count_read)
+    read_window, decision = features._repeat_positive_windows(root, 5)
+    assert decision["strategy"] == "reuse_decoded_window"
+    for i, (expected_pcm, expected_journal) in enumerate(before):
+        pcm, journal = features.augment(root, row, "positive", i, settings, [], [], positive_window=read_window)
+        assert np.array_equal(pcm, expected_pcm)
+        assert journal == expected_journal
+    assert len(calls) == 1
+    audio.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="changed between augmentation rounds"):
+        read_window(row)

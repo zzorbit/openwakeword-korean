@@ -19,8 +19,8 @@ def make_project(tmp_path, preset="check"):
     return project, settings
 
 
-def run(project, settings, stage, context=None):
-    return steps.run_stage(project, project.parent.parent, settings, stage, context)
+def run(project, settings, stage, context=None, *, pause_requested=None):
+    return steps.run_stage(project, project.parent.parent, settings, stage, context, pause_requested=pause_requested)
 
 
 def pilot_rows(project, count, split="train"):
@@ -62,15 +62,17 @@ def test_legacy_pilot_keeps_frozen_twenty_four_generation_and_review(tmp_path, m
     write_immutable_rows(queue, rows)
     calls = []
 
+    def check_pause():
+        return False
+
     def generate(*args, pause_requested):
-        assert pause_requested is None
-        calls.append(args)
+        calls.append((args, pause_requested))
         return {"full_target_reached": True, "technical_pass": 24, "review_queue": str(queue)}
 
     monkeypatch.setattr(tts_runtime, "generate_with_runtime", generate)
     before = (project.parent / "approval.json").read_bytes()
-    result = run(project, settings, "pilot")
-    assert calls == [(project, "train", 24, True, "clone")]
+    result = run(project, settings, "pilot", pause_requested=check_pause)
+    assert calls == [((project, "train", 24, True, "clone"), check_pause)]
     assert len(read_rows(result["result"]["queue"])) == 24
     assert run(project, settings, "pilot_review")["state"] == "waiting_review"
     assert (project.parent / "approval.json").read_bytes() == before
@@ -87,9 +89,11 @@ def test_current_pilot_stage_prepares_one_call_per_voice_in_both_banks_and_keeps
     before = {path: digest(path) for path in (project, project.parent / "voices.json", project.parent / "approval.json", queue)}
     calls = []
 
+    def check_pause():
+        return False
+
     def prepare(path, supplied_settings, *, prior_rounds, pause_requested):
-        assert pause_requested is None
-        calls.append((path, supplied_settings, prior_rounds))
+        calls.append((path, supplied_settings, prior_rounds, pause_requested))
         return {"target": expected + 30, "technical_pass": expected + 30, "full_target_reached": True,
                 "review_queue": str(queue), "split_counts": {
                     "train": {"target": expected, "technical_pass": expected},
@@ -99,8 +103,8 @@ def test_current_pilot_stage_prepares_one_call_per_voice_in_both_banks_and_keeps
     monkeypatch.setattr(pilot, "prepare_prepost_pilot", prepare)
     monkeypatch.setattr(pilot, "prepare_pilot", lambda *args, **kwargs: pytest.fail("Current policy cannot use the legacy helper"))
     monkeypatch.setattr(tts_runtime, "generate_with_runtime", lambda *args: pytest.fail("Current stage delegates to the two-stage helper"))
-    result = run(project, settings, "pilot")
-    assert result["state"] == "completed" and calls == [(project, settings, [])]
+    result = run(project, settings, "pilot", pause_requested=check_pause)
+    assert result["state"] == "completed" and calls == [(project, settings, [], check_pause)]
     selected = read_rows(result["result"]["queue"])
     assert len(selected) == len({row["voice_family_id"] for row in selected}) == expected + 30
     assert sum(row["split"] == "train" for row in selected) == expected

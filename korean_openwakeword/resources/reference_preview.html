@@ -1,12 +1,13 @@
 <!doctype html>
-<html lang="ko">
+<html lang="ko" class="pc-listening-page">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>기준 목소리 검수</title>
+<link rel="stylesheet" href="/desktop_layout.css">
+<script src="/desktop_layout.js"></script>
 <style>
-:root{color-scheme:dark;font-family:system-ui,"Malgun Gothic",sans-serif;background:#171a1f;color:#e3e7ec}
-*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden}body{padding:16px;font-size:16px;line-height:24px}
-main{width:min(640px,100%);height:100%;margin:auto;display:flex;flex-direction:column;justify-content:center}
+.listen-preview{--pc-panel-width:680px}
 #reference-workspace[hidden],#reference-startup[hidden],#reference-startup-retry[hidden]{display:none!important}
 #audio[hidden],#reference-volume[hidden]{display:none!important}
 #preview-previous[hidden],#preview-next[hidden]{display:none}
@@ -20,13 +21,13 @@ button:focus-visible,select:focus-visible,audio:focus-visible{outline:2px solid 
 .controls{display:flex;align-items:center;justify-content:center;gap:8px}
 audio{width:100%;height:44px;flex:none}p{margin:0;color:#c3cbd6;overflow-wrap:anywhere}p:empty{display:none}
 #error{color:#f2a5a0}
-@media(max-width:400px),(max-height:320px){body{padding:12px}button{width:80px;padding:8px}.controls{gap:8px}}
+@media(max-height:320px){button{width:80px;padding:8px}}
 @media(max-height:320px){main{justify-content:flex-start;overflow:auto}select,.controls{flex:none}}
 @media(prefers-reduced-motion:reduce){select,button{transition:none}}
 </style>
 <link rel="stylesheet" href="/audio_listening.css">
 <style>
-html.listen-voice-compact main.listen-preview{width:min(680px,100%);justify-content:center;overflow:visible}
+html.listen-voice-compact main.listen-preview{justify-content:safe center;overflow:visible}
 html.listen-voice-compact .listen-status{position:static;max-height:40px;overflow:auto;font-size:14px;line-height:20px}
 html.listen-voice-compact main:has(#error:not(:empty)) .listen-player{gap:6px}
 .reference-decisions[hidden],.listen-player .reference-decisions button[hidden]{display:none}
@@ -50,7 +51,6 @@ html.reference-grouped main.listen-preview{justify-content:safe center;overflow:
 html.reference-grouped .listen-workspace{flex:none;margin:0 auto;padding-block:3px}
 html.reference-grouped .listen-position{min-width:48px}
 html.reference-grouped #reference-status{color:#c3cbd6}
-@media(max-width:400px){.reference-voices:not([hidden]){max-height:76px}.reference-group-nav{gap:5px}.reference-group-nav button{padding-inline:7px}}
 .listen-voice-compact .listen-controls.is-compact .listen-skip{width:24px}
 /* Candidate cards use a plain audio engine, not the list-view transport. */
 .reference-listening-view{display:contents}
@@ -66,12 +66,11 @@ html.reference-candidates #reference-group-count[data-complete="true"]::after{co
 .candidate-volume .listen-mute:hover:not(:disabled){background:#394555}
 .candidate-volume .listen-mute svg{width:22px;height:22px}
 .candidate-volume .listen-volume{appearance:none;-webkit-appearance:none;width:80px;min-width:0;height:20px;min-height:0;margin:0;padding:0;border:0;box-shadow:none;background:transparent;--listen-track:#35404e;--listen-played:#a7bdd9;cursor:pointer}
-@media(max-width:480px){html.reference-candidates .reference-group-head{flex-wrap:wrap}.candidate-head-tools{gap:7px;margin-left:auto}.candidate-volume{gap:2px}.candidate-volume .listen-volume{width:56px}.candidate-volume .listen-mute{width:26px;height:26px;min-height:26px}}
 html.reference-candidates,html.reference-candidates body{height:auto;min-height:0;overflow:visible}
-html.reference-candidates main.listen-preview{width:min(820px,100%);height:auto;min-height:0;justify-content:center;overflow:visible}
+html.reference-candidates main.listen-preview{--pc-panel-width:820px;height:auto;min-height:0;justify-content:safe center;overflow:visible}
 html.reference-candidates .listen-workspace{width:100%;max-width:820px}
 html.reference-candidates .listen-player{gap:8px}
-.candidate-list{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;align-items:stretch}
+.candidate-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,124px),1fr));gap:8px;align-items:stretch}
 .candidate-row{display:flex;align-items:center;gap:10px;min-height:38px;padding:4px 10px;border:1px solid #36404d;border-radius:10px;background:#20262e;color:#e9edf2}
 .candidate-row[data-playing="true"]{background:#354a63;border-color:#8ba8c8}
 .candidate-row[data-selected="true"]{border-color:#8295ae}
@@ -114,7 +113,6 @@ html.reference-candidates .listen-player{gap:8px}
 .candidate-add #candidate-previous{font-size:28px;font-weight:300;line-height:1}
 .candidate-add #candidate-more-label{font-size:28px;font-weight:300;line-height:1}
 .candidate-add #candidate-more:focus-visible{outline:2px solid #bac5d6;outline-offset:2px}
-@media(max-width:480px){.candidate-deck{grid-template-columns:34px minmax(0,1fr) 34px;gap:6px}}
 .candidate-job-icon{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;margin-right:7px;vertical-align:-2px;color:#fff}
 .candidate-job-icon[data-state="running"]::before{content:"";display:inline-block;box-sizing:border-box;width:12px;height:12px;flex:none;border:2px solid #70c981;border-right-color:transparent;border-radius:50%;animation:candidate-spin 3s linear infinite}
 .candidate-job-icon[data-state="complete"]::before{content:"✓";font-size:16px;line-height:16px}
@@ -133,11 +131,11 @@ html.reference-candidates .reference-group-nav button{height:34px;min-height:34p
 html.reference-candidates .reference-group-head p{white-space:nowrap}
 @keyframes candidate-spin{to{transform:rotate(1turn)}}
 @media(prefers-reduced-motion:reduce){.candidate-job-icon[data-state="running"]::before{animation:none}.candidate-progress span{transition:none}.candidate-progress[data-indeterminate="true"] span{animation:none}}
-@media(max-width:400px){.candidate-row{gap:7px;padding-inline:7px}.candidate-actions button{padding-inline:10px}.candidate-number{font-size:13px}}
-@media(max-width:679px){.candidate-list{grid-template-columns:repeat(2,minmax(0,1fr))}.candidate-card{padding:9px 10px}.candidate-card .candidate-settings{gap:4px}}
-@media(max-width:400px){.candidate-list{grid-template-columns:minmax(0,1fr)}.candidate-card{grid-template-columns:34px minmax(0,1fr);padding:10px}.candidate-card .candidate-settings{grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 12px}.candidate-card .candidate-number{font-size:14px}}
 </style>
-<main class="listen-preview">
+</head>
+<body>
+<p class="pc-access-notice">PC에서 접속해 주세요</p>
+<main class="pc-listening-panel listen-preview">
   <div id="reference-startup" class="reference-startup" role="status" aria-busy="true"><p id="reference-startup-status">목소리 목록을 불러오고 있습니다...</p><button id="reference-startup-retry" type="button" hidden>다시 시도</button></div>
   <div id="reference-workspace" class="listen-workspace" hidden>
   <div class="listen-player">
@@ -357,7 +355,7 @@ function audioUrl(value){
   return url.pathname+url.search;
 }
 async function playCurrent(){
-  if(!items.length||document.hidden||(candidateMode?candidateReviewLocked():loading||saving||regenerationRunning()))return;
+  if(!items.length||document.hidden||(candidateMode?candidateControlsLocked():loading||saving||regenerationRunning()))return;
   playbackAllowed=true;
   if(!audio.getAttribute('src'))audio.src=items[currentIndex].audio;
   const version=++playbackVersion;
@@ -484,9 +482,6 @@ function heard(item){return item.heard===true||((candidateMode||!editable)&&sess
 function regenerationRunning(){return job?.status==='running'||candidateMode&&job?.status==='queued';}
 // Saving an individual selection does not take over the candidate controls.
 function candidateControlsLocked(){return loading||saving||regenerationRunning()||candidateSelectionBlocked;}
-let candidateGenerationCount=5;
-function candidateFirstPageReady(){return Boolean(regenerationRunning()&&job?.first_page===candidateViewBatch&&candidateRows.length===5);}
-function candidateReviewLocked(){return loading||saving||candidateSelectionBlocked||regenerationRunning()&&!candidateFirstPageReady();}
 function playedWholeClip(){
   const ranges=audio.played, tolerance=0.05;
   if(!Number.isFinite(audio.duration)||!ranges?.length)return false;
@@ -732,7 +727,7 @@ function finishCandidateSelection(writer,saved=false){
 }
 function requestCandidateSelection(item,selected){
   const group=groups[groupIndex],key=selectionKey(item),projected=projectedCandidateSelection();
-  if(!candidateMode||!group||!editable||group.approved||candidateReviewLocked()||
+  if(!candidateMode||!group||!editable||group.approved||candidateControlsLocked()||
     !candidateRows.some(row=>row.id===item.id&&row.sha256===item.sha256)||
     selected&&!projected.has(key)&&projected.size>=group.target){syncCandidates();return;}
   // At most the current five cards have pending desired states. Repeated clicks
@@ -830,9 +825,7 @@ function syncCandidates(forceReport=false){
   const locked=candidateControlsLocked(), canEdit=editable&&!group.approved;
   const approving=candidateSaveAction==='approve', starting=candidateSaveAction==='more';
   const running=regenerationRunning(), creating=starting||running, working=approving||creating;
-  const firstPageReady=candidateFirstPageReady(), reviewLocked=candidateReviewLocked();
-  syncCandidateWorkView(working&&!firstPageReady);
-  candidateProgressSlot.hidden=!working;
+  syncCandidateWorkView(working);
   const preparing=running&&job?.phase==='preparing';
   const projected=projectedCandidateSelection();
   const target=group.target, selected=projected.size, current=items[currentIndex];
@@ -851,8 +844,8 @@ function syncCandidates(forceReport=false){
   candidatePrevious.hidden=working;candidatePrevious.disabled=locked||!history.previous;
   candidateMore.hidden=working;candidateMore.disabled=locked||!candidateDeckAction('next',history,selected);
   candidateMoreLabel.textContent=history.next?'›':'+';candidateMoreLabel.hidden=!history.next&&creating;
-  candidateMore.setAttribute('aria-label',history.next?'다음 후보 5개':preparing?'목소리 분류 준비 중':creating?`후보 생성 중 · ${Number(job?.completed)||0} / ${Number(job?.total)||candidateGenerationCount}`:'기준 목소리 후보 더 뽑기');
-  candidateMore.title=history.next?'다음 후보 5개':selected>=target?'필요한 목소리를 선택했습니다. 아래 다음 버튼을 누르세요.':`기준 목소리 후보 ${candidateGenerationCount}개 더 생성`;
+  candidateMore.setAttribute('aria-label',history.next?'다음 후보 5개':preparing?'목소리 분류 준비 중':creating?`후보 생성 중 · ${Math.min(5,Number(job?.completed)||0)} / ${Number(job?.total)||5}`:'기준 목소리 후보 더 뽑기');
+  candidateMore.title=history.next?'다음 후보 5개':selected>=target?'필요한 목소리를 선택했습니다. 아래 다음 버튼을 누르세요.':'기준 목소리 후보 5개 더 생성';
   candidateJobIcon.hidden=!working;
   const iconState=working?'running':!history.next&&(candidateRows.length||group.approved)?'complete':null;
   if(candidateJobIcon.getAttribute('data-state')!==iconState){
@@ -864,7 +857,7 @@ function syncCandidates(forceReport=false){
   const progressKnown=!starting&&running&&!preparing&&
     Number.isSafeInteger(job?.completed)&&Number.isSafeInteger(job?.total)&&
     job.completed>=0&&job.total>0&&job.completed<=job.total;
-  const completed=progressKnown?job.completed:0, maximum=progressKnown?job.total:candidateGenerationCount;
+  const completed=progressKnown?job.completed:0, maximum=progressKnown?job.total:5;
   candidateProgress.hidden=!creating;
   candidateProgress.setAttribute('data-indeterminate',String(creating&&!progressKnown));
   candidateProgress.setAttribute('aria-valuemax',String(maximum));
@@ -877,7 +870,7 @@ function syncCandidates(forceReport=false){
     else candidateProgress.removeAttribute('aria-valuetext');
   }
   candidateProgressFill.style.width=progressKnown?`${Math.min(100,100*completed/maximum)}%`:creating?'25%':'0%';
-  candidateEmpty.hidden=(!working||firstPageReady)&&Boolean(candidateRows.length);
+  candidateEmpty.hidden=!working&&Boolean(candidateRows.length);
   const statusText=approving?'선택한 기준 목소리를 확정하고 있습니다...':creating?'추가 기준 목소리 후보를 생성하고 있습니다...':
     group.approved?'선택한 목소리를 확정했습니다.':job?.status==='failed'?'후보 생성을 다시 시도해 주세요.':'기준 목소리 후보를 생성해 주세요.';
   if(candidateStatusLabel.textContent!==statusText)candidateStatusLabel.textContent=statusText;
@@ -891,11 +884,11 @@ function syncCandidates(forceReport=false){
     const selectedItem=projected.has(selectionKey(item));
     const listening=current?.id===item.id&&current?.sha256===item.sha256&&playing;
     view.row.setAttribute('data-playing',String(listening));view.row.setAttribute('data-selected',String(selectedItem));
-    view.play.disabled=reviewLocked;view.play.setAttribute('aria-pressed',String(listening));
+    view.play.disabled=locked;view.play.setAttribute('aria-pressed',String(listening));
     view.play.setAttribute('aria-label',`${candidateNumber(item)} ${listening?'일시정지':'재생'}`);
     view.check.hidden=true;view.checkbox.checked=selectedItem;
     // A poll or save does not replace or disable the focused checkbox.
-    view.checkbox.disabled=reviewLocked||!canEdit||!selectedItem&&selected>=target;
+    view.checkbox.disabled=locked||!canEdit||!selectedItem&&selected>=target;
     view.checkbox.setAttribute('aria-label',`${candidateNumber(item)} ${selectedItem?'선택 해제':'선택'}`);
     view.choice.title=!selectedItem&&selected>=target?'이 분류의 목표 개수를 모두 선택했습니다.':'';
   }
@@ -943,10 +936,9 @@ function applyCandidates(payload){
   const combined=[...rows,...accepted.filter(item=>!rows.some(value=>value.id===item.id))];
   mountCandidateView();
   // Capture the current card area before a queued/running response clears it.
-  if(['queued','running'].includes(payload.job?.status)&&!(payload.job.first_page===viewBatch&&rows.length===5))syncCandidateWorkView(true);
+  if(['queued','running'].includes(payload.job?.status))syncCandidateWorkView(true);
   const samePlayback=previousGroup===payload.groups[index].key&&previous&&combined.some(item=>item.id===previous.id&&item.sha256===previous.sha256&&item.audio===previous.audio);
   candidateMode=true;groups=payload.groups;groupIndex=index;editable=payload.editable;job=payload.job||null;
-  candidateGenerationCount=payload.generation_count===10?10:5;
   candidatePollFailures=0;candidatePollPaused=false;
   candidateRows=rows;acceptedRows=accepted;
   items=combined;
@@ -1079,8 +1071,7 @@ async function saveReview(action,fields,nextKey){
   if(candidateMode)candidateLoadVersion++;
   try{
     if(candidateMode&&candidateHearWrites.size)await Promise.all(candidateHearWrites.values());
-    const usePage=candidateMode&&(action==='toggle'||action==='more'&&candidateGenerationCount===10);
-    const saveUrl=usePage?candidateBatchUrl(config.save_url):config.save_url;
+    const saveUrl=candidateMode&&action==='toggle'?candidateBatchUrl(config.save_url):config.save_url;
     const response=await fetch(saveUrl,{method:'POST',headers:{'Content-Type':'application/json','X-Koww-Token':config.token},
       body:JSON.stringify({action,...fields})});
     const payload=await response.json();
@@ -1155,4 +1146,5 @@ if(typeof ResizeObserver==='function'){
 }
 loadPreview();
 </script>
+</body>
 </html>

@@ -25,7 +25,7 @@
   const names = { check: "동작 확인용", trial: "시험 모델용", production: "상용 모델용" };
   // Counts are from the pinned AudioSet archive and MIT 16 kHz provider inventory.
   const trainingDownloadInventory = {
-    audioset: { archive: "bal_train09.tar", shard: "09", clips: 685 },
+    audioset: { archive: "bal_train09.tar", scope: "09번 묶음", clips: 685 },
     mit_rir: { format: "16 kHz WAV", files: 270 },
   };
   const steps = [
@@ -171,6 +171,14 @@
     if (Math.abs(baseline - budget.reference_subtotal_bytes) > 1) return null;
     return { ...budget, variables, rows, reference_subtotal_bytes: subtotal };
   }
+  function eta(value) {
+    if (Array.isArray(value) && value.length === 2) {
+      const low = duration(value[0]), high = duration(value[1]);
+      return low && high ? `${low}–${high}` : "";
+    }
+    if (value && typeof value === "object") return eta([value.min ?? value.low, value.max ?? value.high]);
+    return duration(value);
+  }
   function progressValue(project) {
     const progress = project.progress;
     if (!progress || typeof progress !== "object") return null;
@@ -214,6 +222,8 @@
       if (raw === "" || raw === null || raw === undefined) continue;
       const value = Number(raw);
       if (!Number.isFinite(value) || value < (integerKeys.has(key) ? 1 : 0) || (integerKeys.has(key) && !Number.isInteger(value))) throw new Error("세부 설정의 수량과 시간을 확인하세요.");
+      if (key === "call_duration_s" && (value <= 0 || value > 8))
+        throw new Error("호출어 발음 길이는 0초 초과, 8초 이하로 입력하세요.");
       advanced[key] = value;
     }
     if (Object.keys(advanced).length) result.advanced = advanced;
@@ -259,7 +269,7 @@
   let snapshot = { projects: [] }, recipes = [], selectedId = "", selectedPreset = "check";
   let newProject = false, busy = false, refreshTask = null, pollTimer = null, recipeReady = false;
   let dependencySetup = null;
-  let selectionRevision = 0, recipeTask = null, jobAction = "";
+  let selectionRevision = 0, recipeTask = null;
   let pageSuspended = false, logRequest = null;
   let locationTimer = null, locationRevision = 0, modelLocation = { key: "", directory: "", error: "" };
   let reviewIdentity = "", referencePreviewIdentity = "", hardPreviewIdentity = "", inputIdentity = "", resultIdentity = "", resultMode = "results", logProject = "";
@@ -595,8 +605,8 @@
       if (automaticKorean.length) noise.push(...automaticKorean.map(item => reused({ ...item, content: "학습용 한국어 원본 음원 재사용", amount: "원본 재사용", bytes: undefined })));
       else if (asset("zeroth")) noise.push(reused(source("Zeroth Korean", "학습용 한국어 낭독 재사용", hours(suppliedKorean), suppliedKorean * 3600, asset("zeroth"))));
       if (asset("audioset")) {
-        const { archive, shard, clips } = trainingDownloadInventory.audioset;
-        noise.push(source(`AudioSet (${shard})`, `${archive} · 균형 학습 세트`, count(clips), null,
+        const { archive, scope, clips } = trainingDownloadInventory.audioset;
+        noise.push(source(`AudioSet ${scope} (${count(clips)})`, `${archive} · 균형 학습 세트`, count(clips), null,
           asset("audioset"), bundleSize(["audioset", "audioset_segments", "audioset_ontology"])));
       }
     }
@@ -1031,7 +1041,7 @@
         hardSynthesis && project.can_edit_hard_phrases ? " 같은 문구에서 실패가 반복되면 ‘이전’을 눌러 유사어를 수정할 수 있습니다." : ""}`;
     } else {
       $("input-title").textContent = input.title || synthesisFailure || (!editable ? "작업을 확인해주세요" : dependencies ? "학습 도구를 준비해주세요" : hard ? "유사어 후보를 정해주세요" : "추가 자료를 연결해주세요");
-      const description = input.description || (!editable ? "자동으로 해결할 수 없는 문제가 있어 멈췄습니다. 오류 안내에서 원인과 필요한 조치를 확인하세요." : dependencies ? "이 가상환경에 NVIDIA GPU(CUDA 12.8) 학습 도구를 준비합니다." : hard ? "호출어와 헷갈릴 수 있는 표현을 입력하세요." : "자동으로 준비할 수 없는 자료가 있습니다. 안내에 맞는 검수·승인 기록을 연결하면 이어서 진행합니다.");
+      const description = input.description || (!editable ? "자동으로 해결할 수 없는 문제가 있어 멈췄습니다. 오류 안내에서 원인과 필요한 조치를 확인하세요." : dependencies ? "이 가상 환경에 필요한 음성 생성·학습 도구를 설치합니다. 사용할 연산 환경을 선택하세요." : hard ? "호출어와 헷갈릴 수 있는 표현을 입력하세요." : "자동으로 준비할 수 없는 자료가 있습니다. 안내에 맞는 검수·승인 기록을 연결하면 이어서 진행합니다.");
       $("input-description").textContent = synthesisFailure && hardSynthesis && project.can_edit_hard_phrases
         ? description + "\n\n‘이전’을 눌러 유사어를 수정한 뒤 다시 생성하세요." : description;
     }
@@ -1040,8 +1050,9 @@
     $("input-label").htmlFor = hard ? "hard-phrase-1" : "input-value";
     $("input-value").hidden = dependencies || hard; $("input-value").required = !dependencies && !hard;
     $("hard-phrase-editor").hidden = !hard;
+    $("dependency-backend").hidden = !dependencies;
     if (input.kind !== "material_admissions") {
-      const submitText = dependencies ? "확인" : "저장하고 이어서 진행";
+      const submitText = dependencies ? "선택 저장" : "저장하고 이어서 진행";
       if ($("input-submit").textContent !== submitText) $("input-submit").textContent = submitText;
     }
     $("input-hint").textContent = dependencies ? "" : input.hint || (hard ? "확인한 후보로 소수의 검수용 음성을 먼저 만듭니다." : "직접 준비한 자료의 승인 기록이 필요합니다. 원본 음원 경로만 입력하면 승인된 것으로 처리하지 않습니다.");
@@ -1062,6 +1073,7 @@
     renderInputMode(project);
     renderHardGenerationCounts(project);
     if ($("input-submit").disabled !== busy) $("input-submit").disabled = busy;
+    if ($("dependency-backend").disabled !== busy) $("dependency-backend").disabled = busy;
     if ($("hard-phrase-add").disabled !== busy) $("hard-phrase-add").disabled = busy;
     for (const field of hardPhraseFields) { field.input.disabled = busy; field.remove.disabled = busy; }
   }
@@ -1318,7 +1330,7 @@
       $("progress-percent").textContent = `${progress.percent.toFixed(1)}%`;
       $("progress").value = progress.percent;
     }
-    const currentElapsed = duration(project.current_stage_elapsed_seconds), elapsed = duration(project.elapsed_seconds);
+    const currentElapsed = duration(project.current_stage_elapsed_seconds), elapsed = duration(project.elapsed_seconds), remaining = eta(project.eta_seconds);
     $("elapsed").textContent = currentElapsed ? `이 작업 경과 ${currentElapsed}${elapsed ? " · 전체 경과 " + elapsed : ""}` : elapsed ? `전체 경과 ${elapsed}` : "";
     if (project.timing) {
       const measured = project.timing;
@@ -1330,25 +1342,28 @@
       $("elapsed").textContent = parts.join(" · ");
     }
     $("elapsed").title = project.timing?.legacy_estimate ? "과거 기록에서 확인 가능한 구간만 분리했습니다." : "";
+    let timingText = remaining ? `이 작업 예상 남은 시간 ${remaining}` : running ? "예상 시간: 처리 속도를 측정한 뒤 표시합니다" : "";
     const transfer = project.progress || {};
-    let activityDetail = transfer.bytes_per_second > 0 && Number.isFinite(transfer.bytes_per_second)
-      ? `${bytes(transfer.bytes_per_second)}/초` : "";
-    if (transfer.phase === "retry") activityDetail = `연결 재시도 ${number(transfer.attempt)} / ${number(transfer.retry_limit)}`;
-    if (project.status === "pausing") activityDetail = "현재 작업을 마친 뒤 일시정지합니다.";
-    else if (running && stageId === "package") activityDetail = "학습을 마쳤습니다. 시험할 모델 묶음을 준비하고 있습니다.";
-    else if (evaluationFinalizing) activityDetail = $("current-description").textContent;
-    else if (evaluationActive) activityDetail = transfer.phase === "runtime_recommendation"
+    if (transfer.bytes_per_second > 0 && Number.isFinite(transfer.bytes_per_second)) {
+      const speed = `${bytes(transfer.bytes_per_second)}/초`;
+      timingText = remaining ? `${speed} · 이 작업 예상 남은 시간 ${remaining}` : speed;
+    }
+    if (transfer.phase === "retry") timingText = `연결 재시도 ${number(transfer.attempt)} / ${number(transfer.retry_limit)}`;
+    if (project.status === "pausing") timingText = "현재 작업을 마친 뒤 일시정지합니다.";
+    else if (running && stageId === "package") timingText = "학습을 마쳤습니다. 시험할 모델 묶음을 준비하고 있습니다.";
+    else if (evaluationFinalizing) timingText = $("current-description").textContent;
+    else if (evaluationActive) timingText = transfer.phase === "runtime_recommendation"
       ? "저장 점수에서 모델별 감지 설정을 비교하고 있습니다."
       : progress && !stageCount ? "음원 수 기준 · 긴 비호출 음원은 더 오래 걸립니다." : "평가 음원의 무결성과 형식을 확인하고 있습니다.";
     const activityText = running && project.status !== "pausing" && stageId === "evaluation" && transfer.phase === "scoring" ? evaluationActivityText(transfer.activity) : "";
-    if (activityText) activityDetail = activityText;
-    if (running && project.status !== "pausing" && stageId === "development") activityDetail = transfer.phase === "preparation_finalizing"
+    if (activityText) timingText = activityText;
+    if (running && project.status !== "pausing" && stageId === "development") timingText = transfer.phase === "preparation_finalizing"
       ? "음원 생성을 마쳤습니다. 자료 목록과 연결 상태를 검증하고 있습니다."
       : transfer.phase === "preparation_generation" ? "평가용 음원을 생성하고 있습니다. 최종 검증 후 다음 작업으로 이어집니다."
         : "평가 자료의 원본과 생성 조건을 확인하고 있습니다.";
     Object.assign($("eta").style, { whiteSpace: activityText ? "nowrap" : "", overflow: activityText ? "hidden" : "", textOverflow: activityText ? "ellipsis" : "" });
     $("eta").title = activityText;
-    if ($("eta").textContent !== activityDetail) $("eta").textContent = activityDetail;
+    if ($("eta").textContent !== timingText) $("eta").textContent = timingText;
     if (story?.ownsProjectNotice !== true) {
       const retry = evaluationRetryMessage(project);
       projectNotice(retry || projectErrorText(project.error), retry ? "info" : "error");
@@ -1427,24 +1442,10 @@
   }
   async function runAction(action, payload = {}, projectId = selectedId) {
     if (busy || !selectedId || newProject || selectedId !== projectId) return false;
-    const revision = selectionRevision;
-    const startsJob = action === "start" || action === "resume";
-    busy = true; jobAction = startsJob ? action : ""; message(""); render();
-    try {
-      const project = await api(`/api/projects/${encodeURIComponent(projectId)}/${action}`, "POST", payload);
-      jobAction = "";
-      if (startsJob && project?.id === projectId && typeof project.status === "string"
-        && revision === selectionRevision && selectedId === projectId && !newProject) {
-        // The action returns the same project detail as a poll. Ignore reads begun before this result.
-        selectionRevision++;
-        snapshot.projects = snapshot.projects.map(row => row.id === projectId ? project : row);
-        render();
-      }
-      await refresh({ fresh: true });
-      return true;
-    }
+    const id = selectedId; busy = true; message(""); render();
+    try { await api(`/api/projects/${encodeURIComponent(id)}/${action}`, "POST", payload); await refresh({ fresh: true }); return true; }
     catch (error) { message(error.message, true); await refresh(); return false; }
-    finally { busy = false; jobAction = ""; render(); }
+    finally { busy = false; render(); }
   }
   async function create(event, { downloadCheckpoint = false, navigationCheckpoints = false, dependencyBackend } = {}) {
     event.preventDefault(); if (busy) return;
@@ -1566,7 +1567,7 @@
   }
   async function initializeStudio() {
     if (window.KowwStory) story = window.KowwStory.create({
-      state: () => ({ project: newProject ? null : selectedProject(), recipes, selectedPreset, busy, jobAction, recipeReady,
+      state: () => ({ project: newProject ? null : selectedProject(), recipes, selectedPreset, busy, recipeReady,
         dependencySetup, locationError: modelLocation.error }),
       wakewordError,
       retryLocation: previewLocation,
@@ -1713,6 +1714,6 @@
       finishMinimum(false);
     }
   }
-  window.KowwStudio = Object.freeze({ duration, bytes, storageEstimate, storageBudget, progressValue, requestBody, wakewordError, localUrl, webUrl });
+  window.KowwStudio = Object.freeze({ duration, bytes, storageEstimate, storageBudget, eta, progressValue, requestBody, wakewordError, localUrl, webUrl });
   if (!window.KOWW_STUDIO_TEST) boot();
 })();

@@ -14,7 +14,8 @@ import time
 from pathlib import Path
 import numpy as np
 
-from .common import digest, identity, now, read_json, resolved, write_json, append_row, writer_lock
+from .common import digest, host_memory_headroom, identity, now, read_json, resolved, write_json, append_row, writer_lock
+from .common import windows_job_commit_headroom as _windows_job_commit_headroom
 from .checkpoint_io import publish_checkpoint, write_checkpoint_json
 from .features import FeatureGenerationPaused, verify_cache
 from .project import BATCH, LEGACY_BATCH, training_batch, load_project, workload_summary
@@ -24,17 +25,21 @@ from .storage import project_storage
 _TRAINING_PROGRESS = ContextVar("training_progress_callback", default=None)
 _RECOVERY_INTERVAL_S = 60.0
 _RECOVERY_INTERVAL_UPDATES = 1000
-_POOL_COPY_ROWS = 4096
+_ORDERED_MMAP_MIN_BYTES = 1024 ** 3
+# The small, repeated native trials recovered setup after about 37–56 updates.
+_GRAPH_MIN_UPDATES = 80
+_GRAPH_RESERVE_BYTES = 1024**3
 
 
 class TrainingPaused(RuntimeError):
     """Model training stopped after safely saving its completed updates."""
 
 
-def _training_implementation_sha256():
+def _training_implementation_sha256(frames=16):
     from .studio import _compute_dispatch_compatible_digest
 
-    return _compute_dispatch_compatible_digest("train.py", digest(__file__))
+    context = {"context_frames": frames} if frames != 16 else {}
+    return _compute_dispatch_compatible_digest("train.py", digest(__file__), **context)
 
 
 @contextmanager
@@ -156,161 +161,367 @@ def lr_at(step, settings):
     return settings["learning_rate"] * factor
 
 
-class _FeaturePoolFile:
-    """Keep the verified NPY layout without holding its mapped pages open."""
-
-    def __init__(self, path):
-        self.path = path
-        self.stamp = self._stamp(path.stat())
-        array = self.map()
-        self.shape = array.shape
-        self.dtype = array.dtype
-        self.nbytes = array.nbytes
-        self.offset = array.offset
-        self.contiguous = array.flags.c_contiguous
-
-    def __len__(self):
-        return self.shape[0]
-
-    @staticmethod
-    def _stamp(stat):
-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-    def _check(self, stat):
-        if self._stamp(stat) != self.stamp:
-            raise ValueError("Training feature file changed after validation")
-
-    def map(self):
-        self._check(self.path.stat())
-        array = np.load(self.path, mmap_mode="r", allow_pickle=False)
-        self._check(self.path.stat())
-        return array
-
-    def blocks(self):
-        if not self.contiguous:
-            array = self.map()
-            for start in range(0, len(self), _POOL_COPY_ROWS):
-                yield start, np.array(array[start:start + _POOL_COPY_ROWS], copy=True, order="C")
-            self._check(self.path.stat())
-            return
-        items_per_row = math.prod(self.shape[1:])
-        self._check(self.path.stat())
-        with self.path.open("rb") as stream:
-            # Windows reports different timestamp precision for a path and a
-            # file descriptor. Compare each identity using the same API.
-            opened = self._stamp(os.fstat(stream.fileno()))
-            stream.seek(self.offset)
-            for start in range(0, len(self), _POOL_COPY_ROWS):
-                rows = min(_POOL_COPY_ROWS, len(self) - start)
-                block = np.fromfile(stream, dtype=self.dtype, count=rows * items_per_row)
-                if block.size != rows * items_per_row:
-                    raise ValueError("Training feature file ended before all verified rows were read")
-                yield start, block.reshape((rows, *self.shape[1:]))
-            if self._stamp(os.fstat(stream.fileno())) != opened:
-                raise ValueError("Training feature file changed while reading")
-        self._check(self.path.stat())
-
-    def load_in_ram(self, pause_requested):
-        try:
-            host = np.empty(self.shape, dtype=self.dtype)
-        except MemoryError:
-            return None
-        label = "학습 자료를 RAM에 준비"
-        _report_training_progress("host_cache_loading", label, 0, self.nbytes, "bytes")
-        copied = 0
-        with closing(self.blocks()) as blocks:
-            for start, block in blocks:
-                if pause_requested is not None and pause_requested():
-                    raise TrainingPaused("모델 학습을 일시정지했습니다.")
-                host[start:start + len(block)] = block
-                copied += block.nbytes
-                _report_training_progress("host_cache_loading", label, copied, self.nbytes, "bytes")
-        host.flags.writeable = False
-        return host
-
-
-def _host_cache_budget_bytes():
-    # Windows reports reclaimable file cache as available physical RAM. Keep a
-    # reserve for the desktop, CUDA driver and later ensemble members.
+def _windows_available_commit():
+    """Report the additional system memory the current Windows process can commit."""
     if os.name != "nt":
-        return 0
-    import ctypes
+        return None
+    return host_memory_headroom().get("windows_host_commit")
 
-    class MemoryStatus(ctypes.Structure):
-        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
-            (field, ctypes.c_uint64) for field in
-            ("total", "available", "page_total", "page_available", "virtual_total", "virtual_available", "extended_available")]
 
-    status = MemoryStatus()
-    status.length = ctypes.sizeof(status)
-    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-        return 0
-    return max(0, status.available - 4 * 1024**3)
+def _cuda_cache_plan(device, budget_mb, preloaded_bytes=0, *, reserve=2 * 1024**3):
+    import torch
+
+    free, total = torch.cuda.mem_get_info(device)
+    limits = {"available_vram": max(0, free - reserve)}
+    commit_available = _windows_available_commit()
+    if commit_available is not None:
+        # Windows GPU allocations can also consume host commit.
+        limits["windows_host_commit"] = max(0, commit_available - reserve)
+    job_headroom = _windows_job_commit_headroom()
+    limits.update({name: max(0, headroom - reserve) for name, headroom in job_headroom.items()})
+    get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+    if get_fraction is not None:
+        fraction = get_fraction(device)
+        if fraction < 1:
+            remaining = int(total * fraction) - torch.cuda.memory_reserved(device)
+            limits["pytorch_allocator"] = max(0, remaining - reserve)
+    if budget_mb:
+        limits["configured_cache_cap"] = max(0, budget_mb * 1024**2 - preloaded_bytes)
+    constraint = min(limits, key=limits.__getitem__)
+    return {"device_free_bytes": free, "device_total_bytes": total,
+            "windows_available_commit_bytes": commit_available, "windows_job_commit_headroom_bytes": job_headroom,
+            "reserved_for_training_bytes": reserve,
+            "cache_limits_bytes": limits, "cache_budget_bytes": limits[constraint], "limiting_factor": constraint}
+
+
+class _TrainingUpdate:
+    """Capture fixed-shape loss and gradients, leaving AdamW and its state eager."""
+
+    def __init__(self, model, optimizer, device, settings, remaining):
+        import torch
+        self.torch, self.model, self.optimizer = torch, model, optimizer
+        self.device, self.weight = device, settings["positive_loss_weight"]
+        self.parameters = tuple(model.parameters())
+        self.graph = self.static = None
+        self.remaining = remaining
+        self.probe_interval = settings["log_every"]
+        self.report = {"route": "eager", "graph_updates": 0}
+        self.qualify = (device.startswith("cuda") and torch.version.hip is None
+                        and torch.__version__.split("+", 1)[0] == "2.8.0"
+                        and settings["architecture"] == "cnn128" and settings["optimizer"] == "AdamW"
+                        and settings["backend"]["cudnn_deterministic"]
+                        and not settings["backend"]["cudnn_benchmark"] and remaining >= _GRAPH_MIN_UPDATES)
+        if not self.qualify:
+            self.report["reason"] = ("short_workload" if remaining < _GRAPH_MIN_UPDATES
+                                     else "unsupported_device_or_backend")
+
+    def _headroom(self):
+        plan = _cuda_cache_plan(self.device, 0, reserve=_GRAPH_RESERVE_BYTES)
+        limits = dict(plan["cache_limits_bytes"])
+        physical = host_memory_headroom().get("available_ram")
+        if physical is not None:
+            limits["available_ram"] = max(0, physical - _GRAPH_RESERVE_BYTES)
+        limiting = min(limits, key=limits.__getitem__)
+        budget = {"above_reserve_bytes": limits[limiting], "limiting_factor": limiting,
+                  "reserve_bytes": _GRAPH_RESERVE_BYTES}
+        self.report["resources"] = budget
+        return budget["above_reserve_bytes"] > 0
+
+    def _backward(self, x, y, *, clear=True):
+        if clear:
+            self.optimizer.zero_grad(set_to_none=True)
+        # The audited Generic cache retains its original 16-frame windows.
+        # Both lengths share the same CNN weights and contribute to one update.
+        logits = self.torch.cat([self.model(chunk) for chunk in x]) if isinstance(x, tuple) else self.model(x)
+        elements = self.torch.nn.functional.binary_cross_entropy_with_logits(logits, y, reduction="none")
+        loss = elements.mean() if self.weight == 1 else (elements * (1 + (self.weight - 1) * y)).mean()
+        loss.backward()
+        return loss
+
+    def _rng(self):
+        return self.torch.get_rng_state().clone(), self.torch.cuda.get_rng_state(self.device).clone()
+
+    def _restore_rng(self, state):
+        self.torch.set_rng_state(state[0])
+        self.torch.cuda.set_rng_state(state[1], self.device)
+
+    def _timed(self, operation):
+        self.torch.cuda.synchronize(self.device)
+        started = time.perf_counter()
+        result = operation()
+        self.torch.cuda.synchronize(self.device)
+        return result, time.perf_counter() - started
+
+    def _capture(self, x, y, original_rng):
+        torch = self.torch
+        started = time.perf_counter()
+        static_x, static_y = x.clone(), y.clone()
+        current, warm = torch.cuda.current_stream(self.device), torch.cuda.Stream(device=self.device)
+        warm.wait_stream(current)
+        with torch.cuda.stream(warm):
+            for _ in range(3):
+                self._backward(static_x, static_y)
+        current.wait_stream(warm)
+        self.optimizer.zero_grad(set_to_none=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            loss = self._backward(static_x, static_y, clear=False)
+        self._restore_rng(original_rng)
+        torch.cuda.synchronize(self.device)
+        self.graph, self.static = graph, (static_x, static_y, loss)
+        return time.perf_counter() - started
+
+    def _replay(self, x, y):
+        static_x, static_y, loss = self.static
+        static_x.copy_(x)
+        static_y.copy_(y)
+        self.graph.replay()
+        return loss
+
+    def _fallback(self, reason):
+        self.close()
+        # Captured .grad tensors can keep their entire private pool alive.
+        self.optimizer.zero_grad(set_to_none=True)
+        if self.report["graph_updates"]:
+            self.report["fallback_reason"] = reason
+        else:
+            self.report["reason"] = reason
+        self.torch.cuda.empty_cache()
+
+    def _qualify(self, x, y):
+        torch = self.torch
+        selected = torch.device(self.device).index
+        # torch.cuda.graph uses the current device's default capture stream.
+        if selected is not None and selected != torch.cuda.current_device():
+            self.report["reason"] = "selected_cuda_device_is_not_current"
+            return self._backward(x, y)
+        if not self._headroom():
+            self.report["reason"] = "insufficient_cuda_or_host_headroom"
+            return self._backward(x, y)
+        original_rng = self._rng()
+        eager, eager_seconds = self._timed(lambda: self._backward(x, y).detach().clone())
+        gradients = tuple(p.grad.detach().clone() for p in self.parameters)
+        eager_rng = self._rng()
+        started = time.perf_counter()
+        try:
+            self._restore_rng(original_rng)
+            capture_seconds = self._capture(x, y, original_rng)
+            replay, graph_seconds = self._timed(lambda: self._replay(x, y))
+            exact = (torch.equal(eager, replay)
+                     and all(torch.equal(p.grad, grad) for p, grad in zip(self.parameters, gradients, strict=True))
+                     and all(torch.equal(left, right) for left, right in zip(self._rng(), eager_rng, strict=True)))
+            overhead = time.perf_counter() - started
+            savings = (eager_seconds - graph_seconds) * (self.remaining - 1)
+            self.report["qualification"] = {"exact_loss_gradients_rng": exact, "capture_seconds": capture_seconds,
+                "eager_seconds": eager_seconds, "graph_seconds": graph_seconds,
+                "overhead_seconds": overhead, "projected_saved_seconds": savings}
+            if exact and savings > overhead:
+                self.report.update(route="cuda_forward_backward_graph_eager_optimizer", reason="exact_and_amortized")
+                return replay
+            reason = "capture_cost_exceeds_projected_gain" if exact else "loss_gradients_or_rng_differ"
+        except (ValueError, RuntimeError, TypeError, AttributeError) as error:
+            reason = str(error)
+        # A local reference to the captured loss would retain its CUDA pool.
+        replay = None
+        self._fallback(reason)
+        for parameter, gradient in zip(self.parameters, gradients, strict=True):
+            parameter.grad = gradient
+        self._restore_rng(eager_rng)
+        return eager
+
+    def __call__(self, x, y, step):
+        if self.qualify:
+            self.qualify = False
+            loss = self._qualify(x, y)
+        elif self.graph is not None:
+            same = all(a.shape == b.shape and a.dtype == b.dtype and a.device == b.device
+                       for a, b in zip((x, y), self.static[:2], strict=True))
+            if not same or step % self.probe_interval == 0 and not self._headroom():
+                self._fallback("input_shape_or_resources_changed")
+                loss = self._backward(x, y)
+            else:
+                rng = self._rng()
+                try:
+                    loss = self._replay(x, y)
+                except (ValueError, RuntimeError, TypeError, AttributeError) as error:
+                    reason = str(error)
+                else:
+                    reason = None
+                if reason is not None:
+                    self._fallback(reason)
+                    self._restore_rng(rng)
+                    loss = self._backward(x, y)
+        else:
+            loss = self._backward(x, y)
+        self.optimizer.step()
+        if self.graph is not None:
+            self.report["graph_updates"] += 1
+        return loss
+
+    def close(self):
+        self.graph = self.static = None
+
+
+class _GenericCachePrime:
+    """Hold a CUDA prefix until the original NPY verification succeeds."""
+
+    def __init__(self, device, budget_mb, *, support_pools=None, support_batch=None, planned_draws=None,
+                 pause_requested=None):
+        self.device, self.budget_mb = device, budget_mb
+        self.tensor, self.plan, self.rows = None, None, 0
+        self.capacity = 0
+        self.support_pools = support_pools or {}
+        self.support_batch = support_batch
+        self.planned_draws = planned_draws
+        self.pause_requested = pause_requested
+        self.cached_support = {}
+
+    def __call__(self, header):
+        import torch
+
+        if header.dtype != np.float16 or not torch.cuda.is_available():
+            return None
+        if self.support_pools:
+            support = InputDelivery(self.support_pools, self.device, self.budget_mb, batch=self.support_batch,
+                                    pause_requested=self.pause_requested)
+            self.cached_support = support.cached
+        support_bytes = sum(self.support_pools[role].nbytes for role in self.cached_support)
+        plan = _cuda_cache_plan(self.device, self.budget_mb, support_bytes)
+        row_bytes = header.strides[0]
+        self.capacity = min(len(header), plan["cache_budget_bytes"] // row_bytes)
+        self.plan = {**plan, "support_cache_bytes": support_bytes, "support_cache_roles": list(self.cached_support),
+                     "affordable_generic_rows": self.capacity, "planned_generic_draws": self.planned_draws}
+        # Avoid splitting every training batch for a small cached fraction.
+        if not self.capacity or self.capacity * row_bytes < min(header.nbytes, _ORDERED_MMAP_MIN_BYTES):
+            self.plan["decision"] = "insufficient_budget_for_generic_cache"
+            return None
+        if (self.capacity < len(header) and self.planned_draws is not None and self.planned_draws < self.capacity):
+            self.plan["decision"] = "partial_cache_larger_than_planned_draws"
+            return None
+        try:
+            self.tensor = torch.empty((self.capacity, *header.shape[1:]), dtype=torch.float16, device=self.device)
+        except torch.cuda.OutOfMemoryError:
+            self.plan["decision"] = "generic_cache_allocation_failed"
+            return None
+        self.plan["decision"] = "whole_generic_cache" if self.capacity == len(header) else "generic_prefix_cache"
+        return self._copy_rows
+
+    def _copy_rows(self, rows):
+        import torch
+
+        count = min(len(rows), self.capacity - self.rows)
+        if not count:
+            return
+        end = self.rows + count
+        # The verifier's buffer is read-only. PyTorch needs a writable view.
+        self.tensor[self.rows:end].copy_(torch.from_numpy(rows[:count].copy()))
+        self.rows = end
 
 
 class InputDelivery:
     """Preserve stored dtype on GPU, convert sampled rows to float32 exactly.
 
-    Verified files are streamed to GPU without keeping their host mappings.
-    A mixed CUDA run can keep the remaining pools in RAM. The same read-ahead
-    path handles both RAM and file-backed rows.
+    Large pools are copied in bounded sequential chunks only if they fit the
+    measured budget. For mixed CUDA runs, CPU read-ahead prepares the next
+    sampled rows from uncached mmap pools.
     """
-    def __init__(self, pools, device, budget_mb=0, mode="auto", batch=None, *, pause_requested=None):
+    def __init__(self, pools, device, budget_mb=0, mode="auto", batch=None, *, pause_requested=None, generic_cache=None):
         import torch
         self.batch_counts = dict(batch if batch is not None else LEGACY_BATCH if set(pools) == set(LEGACY_BATCH) else BATCH)
-        self.pools, self.device, self.cached, self.cpu_pools = pools, device, {}, {}
+        self.pools, self.device, self.cached = pools, device, {}
         budget = 0
+        self.cache_plan = None
+        self.generic_prefix = None
+        preloaded_bytes = 0
+        preloaded_rows = 0
+        if generic_cache is not None:
+            for role, tensor in generic_cache.cached_support.items():
+                if generic_cache.device != device or pools[role] is not generic_cache.support_pools[role]:
+                    raise ValueError("Preloaded support does not match its verified training pool")
+                self.cached[role] = tensor
+                preloaded_bytes += pools[role].nbytes
+        if generic_cache is not None and generic_cache.tensor is not None:
+            generic_pool = pools["generic_negative"]
+            preloaded_rows = generic_cache.rows
+            if (generic_cache.device != device or preloaded_rows != generic_cache.capacity
+                    or preloaded_rows > len(generic_pool)):
+                raise ValueError("Verified Generic cache does not match its training pool")
+            if preloaded_rows == len(generic_pool):
+                self.cached["generic_negative"] = generic_cache.tensor
+            else:
+                self.generic_prefix = generic_cache.tensor
+            preloaded_bytes += preloaded_rows * generic_pool.strides[0]
         if device.startswith("cuda") and mode != "mmap":
-            free, _ = torch.cuda.mem_get_info(device)
-            safe = max(0, free - 2 * 1024**3)
-            budget = min(safe, budget_mb * 1024**2) if budget_mb else safe
-        ordered = sorted(pools, key=lambda r: pools[r].nbytes, reverse=True)
-        selected = []
+            self.cache_plan = _cuda_cache_plan(device, budget_mb, preloaded_bytes)
+            budget = self.cache_plan["cache_budget_bytes"]
+            if generic_cache is not None and generic_cache.plan is not None:
+                self.cache_plan["generic_cache_preparation"] = generic_cache.plan
+            if preloaded_rows:
+                self.cache_plan["verification_stream"] = {"bytes": preloaded_rows * generic_pool.strides[0], "rows": preloaded_rows,
+                                                          "admission": generic_cache.plan}
+        elif device.startswith("cuda"):
+            self.cache_plan = {"cache_budget_bytes": 0, "limiting_factor": "requested_mmap"}
+        ordered = sorted((role for role in pools if role not in self.cached
+                          and (role != "generic_negative" or self.generic_prefix is None)),
+                         key=lambda r: pools[r].nbytes, reverse=True)
+        remaining, cache_bytes = budget, 0
         for role in ordered:
-            if pools[role].nbytes <= budget:
-                selected.append(role)
-                budget -= pools[role].nbytes
-        cache_bytes = sum(pools[role].nbytes for role in selected)
+            if pools[role].nbytes <= remaining:
+                cache_bytes += pools[role].nbytes
+                remaining -= pools[role].nbytes
         copied_bytes = 0
         if cache_bytes:
             _report_training_progress("gpu_cache_loading", "학습 자료를 GPU에 준비", 0, cache_bytes, "bytes")
-        for role in selected:
+        for role in ordered:
             array = pools[role]
-            cached = torch.empty(array.shape, dtype=torch.float16 if array.dtype == np.float16 else torch.float32, device=device)
-            blocks = array.blocks() if isinstance(array, _FeaturePoolFile) else (
-                (i, np.array(array[i:i + _POOL_COPY_ROWS], copy=True)) for i in range(0, len(array), _POOL_COPY_ROWS))
-            with closing(blocks):
-                for start, block in blocks:
+            if array.nbytes <= budget:
+                cached = torch.empty(array.shape, dtype=torch.float16 if array.dtype == np.float16 else torch.float32, device=device)
+                for i in range(0, len(array), 4096):
                     if pause_requested is not None and pause_requested():
                         raise TrainingPaused("모델 학습을 일시정지했습니다.")
-                    cached[start:start + len(block)].copy_(torch.from_numpy(block))
+                    block = np.array(array[i:i + 4096], copy=True)
+                    cached[i:i + len(block)].copy_(torch.from_numpy(block))
                     copied_bytes += block.nbytes
                     _report_training_progress("gpu_cache_loading", "학습 자료를 GPU에 준비", copied_bytes, cache_bytes, "bytes")
-            self.cached[role] = cached
-        placement = dict.fromkeys(self.cached, "GPU_pool_cache")
-        for role in ordered:
-            if role in self.cached:
-                continue
-            source = pools[role]
-            host = None
-            if (isinstance(source, _FeaturePoolFile) and device.startswith("cuda") and mode != "mmap"
-                    and source.nbytes <= _host_cache_budget_bytes()):
-                host = source.load_in_ram(pause_requested)
-            if host is not None:
-                self.cpu_pools[role] = host
-                placement[role] = "CPU_RAM_pool_cache"
-            else:
-                self.cpu_pools[role] = source.map() if isinstance(source, _FeaturePoolFile) else source
-                placement[role] = "CPU_mmap_gather"
-        self.report = {r: {"mode": placement[r], "rows": len(a), "storage_bytes": a.nbytes} for r, a in pools.items()}
+                self.cached[role] = cached
+                budget -= array.nbytes
+        self.report = {r: {"mode": "GPU_pool_cache" if r in self.cached else "CPU_mmap_gather",
+                          "rows": len(a), "storage_bytes": a.nbytes} for r, a in pools.items()}
+        self.ordered_mmap_roles = {
+            role for role, array in pools.items()
+            if device.startswith("cuda") and role not in self.cached
+            and isinstance(array, np.memmap) and array.nbytes >= _ORDERED_MMAP_MIN_BYTES
+        }
+        for role in self.ordered_mmap_roles:
+            self.report[role]["read_order"] = "storage_order_then_sampler_order"
+        if preloaded_rows:
+            self.report["generic_negative"]["cache_preparation"] = "verification_stream"
+            if self.generic_prefix is not None:
+                self.report["generic_negative"].update(mode="GPU_prefix_cache_mmap", cached_rows=preloaded_rows)
+        if self.cache_plan is not None:
+            self.cache_plan["selected_cache_bytes"] = preloaded_bytes + cache_bytes
 
     @property
     def uses_read_ahead(self):
         return self.device.startswith("cuda") and len(self.cached) < len(self.pools)
 
+    def _read_rows(self, role, indices):
+        array = self.pools[role]
+        if role in self.ordered_mmap_roles:
+            # Read physical rows in ascending order to reduce HDD seeks, then
+            # restore the original sampler order and every repeated draw.
+            storage_rows, sampler_positions = np.unique(indices, return_inverse=True)
+            return np.asarray(array[storage_rows], dtype=np.float32)[sampler_positions]
+        return np.asarray(array[indices], dtype=np.float32)
+
     def read_uncached(self, indices):
-        return {role: np.asarray(self.cpu_pools[role][indices[role]], dtype=np.float32)
+        return {role: self._read_rows(role, self._uncached_indices(role, indices[role]))
                 for role in self.batch_counts if role not in self.cached}
+
+    def _uncached_indices(self, role, indices):
+        if role == "generic_negative" and self.generic_prefix is not None:
+            return indices[indices >= len(self.generic_prefix)]
+        return indices
 
     def batch(self, indices, prepared=None):
         import torch
@@ -319,14 +530,23 @@ class InputDelivery:
             if role in self.cached:
                 x = self.cached[role][torch.as_tensor(indices[role], device=self.device)].float()
             else:
-                data = (prepared[role] if prepared is not None else
-                        np.asarray(self.cpu_pools[role][indices[role]], dtype=np.float32))
+                data = (prepared[role] if prepared is not None
+                        else self._read_rows(role, self._uncached_indices(role, indices[role])))
                 x = torch.from_numpy(data).to(self.device)
+                if role == "generic_negative" and self.generic_prefix is not None:
+                    selected = indices[role]
+                    cached = selected < len(self.generic_prefix)
+                    restored = torch.empty((count, *x.shape[1:]), dtype=torch.float32, device=self.device)
+                    restored[torch.as_tensor(np.flatnonzero(~cached), device=self.device)] = x
+                    restored[torch.as_tensor(np.flatnonzero(cached), device=self.device)] = self.generic_prefix[
+                        torch.as_tensor(selected[cached], device=self.device)].float()
+                    x = restored
             xs, ys = groups.setdefault(x.shape[1:], ([], []))
             xs.append(x)
             ys.append(torch.full((count, 1), float(role == "positive"), device=self.device))
         inputs = tuple(torch.cat(xs) for xs, _ in groups.values())
-        return (inputs[0] if len(inputs) == 1 else inputs), torch.cat([y for _, ys in groups.values() for y in ys])
+        labels = torch.cat([label for _, ys in groups.values() for label in ys])
+        return (inputs[0] if len(inputs) == 1 else inputs), labels
 
 
     def validate_member(self, pools, device, batch):
@@ -341,23 +561,23 @@ class _SharedInputDelivery:
     """Invocation-local cache, constructed after the first unfinished model.
 
     InputDelivery's usual free-VRAM measurement and 2 GiB model/optimizer
-    reserve stay unchanged. Constructing after model allocation also avoids
-    consuming memory for a completed-only resume. No sampler or RNG is shared.
+    reserve apply to the remaining pools after model allocation. A large
+    verified Generic copy can be reused directly. No sampler or RNG is shared.
     """
-    def __init__(self, pools, settings, *, pause_requested=None):
+    def __init__(self, pools, settings, *, pause_requested=None, generic_cache=None):
         self.pools, self.settings = pools, settings
         self.pause_requested = pause_requested
+        self.generic_cache = generic_cache
         self.value, self.creations, self.member_uses = None, 0, 0
 
     def __call__(self, device, batch):
         created = self.value is None
         if created:
+            options = {"generic_cache": self.generic_cache} if self.generic_cache is not None else {}
             self.value = InputDelivery(self.pools, device,
                 self.settings.get("gpu_cache_budget_mb", 0), self.settings.get("delivery", "auto"), batch,
-                pause_requested=self.pause_requested)
+                pause_requested=self.pause_requested, **options)
             self.creations += 1
-            print("Training input placement: " + ", ".join(
-                f"{role}={record['mode']}" for role, record in self.value.report.items()), flush=True)
         self.value.validate_member(self.pools, device, batch)
         self.member_uses += 1
         self.value._member_reuse_receipt = {
@@ -396,7 +616,7 @@ def _training_batches(delivery, sampler, count):
             pending.cancel()
 
 
-def _resume_training_checkpoint(output, contract_id, updates):
+def _resume_training_checkpoint(output, contract_id, device, updates):
     import torch
 
     candidates = []
@@ -414,9 +634,7 @@ def _resume_training_checkpoint(output, contract_id, updates):
         if not path.is_file() or digest(path) != record["sha256"]:
             continue
         # Load only this run's own hash-bound trusted file, never an arbitrary pickle.
-        # Let the model and optimizer place their own tensors. Mapping the
-        # whole file to CUDA also moves Adam's host-side step counters there.
-        state = torch.load(path, map_location="cpu", weights_only=False)
+        state = torch.load(path, map_location=device, weights_only=False)
         if state["contract_id"] != contract_id or state["step"] != step:
             raise ValueError("Checkpoint belongs to a different experiment or update")
         return state
@@ -466,6 +684,9 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
         raise TrainingPaused("모델 학습을 일시정지했습니다.")
     _report_training_progress("model_initialization", "학습 모델 준비")
     import torch
+    from .training_context import feature_frames
+
+    frames = feature_frames(config.get("runtime", {}))
     settings = config["training"]
     device = selected_device or settings["device"]
     if device == "auto":
@@ -484,7 +705,8 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
     sampler = PoolSampler({r: len(a) for r, a in pools.items()}, seed, batch)
     versions = {"torch": torch.__version__, "numpy": np.__version__}
     contract = {"schema_version": 1, "config": config, "seed": seed, "smoke_test_only": smoke,
-        "metadata": metadata, "device": device, "versions": versions, "implementation_sha256": _training_implementation_sha256()}
+        "metadata": metadata, "device": device, "versions": versions,
+        "implementation_sha256": _training_implementation_sha256(frames) if frames != 16 else _training_implementation_sha256()}
     contract_id = identity(contract)
     with writer_lock(output):
         prior = output / "contract.json"
@@ -512,7 +734,7 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
             "sampler_and_random_states_shared": False,
         }))
         step = 0
-        state = _resume_training_checkpoint(output, contract_id, settings["updates"]) if resume else None
+        state = _resume_training_checkpoint(output, contract_id, device, settings["updates"]) if resume else None
         if state is not None:
             model.load_state_dict(state["model"]); optimizer.load_state_dict(state["optimizer"])
             sampler.restore(state["sampler"]); step = state["step"]
@@ -528,18 +750,18 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
             "started_at": now(), "completed_updates": step, "total_updates": settings["updates"], "device": device})
         rate_step, rate_stamp = step, time.perf_counter()
         saved_step, saved_at = rate_step, rate_stamp
+        update = _TrainingUpdate(model, optimizer, device, settings, settings["updates"] - step)
+        if frames != 16:
+            update.qualify = False
+            update.report["reason"] = "extended_feature_context"
         batches = _training_batches(delivery, sampler, settings["updates"] - step)
-        with closing(batches):
+        with closing(batches), closing(update):
             for step, ((x, y), next_rng) in enumerate(batches, step + 1):
+                # Release the previous graph-owned loss before a possible fallback.
+                loss = None
                 for group in optimizer.param_groups:
                     group["lr"] = lr_at(step, settings)
-                optimizer.zero_grad(set_to_none=True)
-                # The audited publisher cache retains its real 16-frame input.
-                # CNN weights are shared across the original and longer contexts.
-                logits = torch.cat([model(chunk) for chunk in x]) if isinstance(x, tuple) else model(x)
-                elements = torch.nn.functional.binary_cross_entropy_with_logits(logits, y, reduction="none")
-                loss = elements.mean() if settings["positive_loss_weight"] == 1 else (elements * (1 + (settings["positive_loss_weight"] - 1) * y)).mean()
-                loss.backward(); optimizer.step()
+                loss = update(x, y, step)
                 if step == 1 or step % settings["log_every"] == 0 or step == settings["updates"]:
                     loss_value = float(loss.detach().cpu())
                     if not math.isfinite(loss_value):
@@ -567,13 +789,12 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
                     saved_step, saved_at = step, time.perf_counter()
                 if paused:
                     write_json(output / "progress.json", {"state": "paused", "completed_updates": step,
-                               "total_updates": settings["updates"], "device": device})
+                               "total_updates": settings["updates"], "device": device, "step_execution": update.report})
                     raise TrainingPaused("모델 학습을 일시정지했습니다.")
+        loss = None
         _report_training_progress("training_finalizing", "학습 모델 내보내기·검증", eta_eligible=False)
         model.eval().cpu()
         scoring = torch.nn.Sequential(model, torch.nn.Sigmoid()).eval()
-        from .training_context import feature_frames
-        frames = feature_frames(config["runtime"])
         torch.onnx.export(scoring, torch.zeros(1, frames, 96), str(output / "model.onnx"), input_names=["input"],
             output_names=["wake_score"], dynamic_axes={"input": {0: "batch"}, "wake_score": {0: "batch"}},
             opset_version=17, dynamo=False)
@@ -593,9 +814,12 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
             "input_delivery_reuse": delivery_reuse,
             "input_read_ahead_batches": int(bool(getattr(delivery, "uses_read_ahead", False))),
             "device": device, "compute_precision": "float32 with recorded backend; no AMP",
+            "step_execution": update.report,
             "elapsed_this_invocation_s": time.perf_counter() - started,
             "onnx_max_absolute_export_error": float(np.max(np.abs(actual - expected))), "completed_at": now()}
         receipt["selected_workload"] = workload_summary(config)
+        if getattr(delivery, "cache_plan", None) is not None:
+            receipt["input_cache_plan"] = delivery.cache_plan
         write_json(output / "receipt.json", receipt)
         write_json(output / "progress.json", {"state": "completed", "completed_updates": step})
         return receipt
@@ -603,25 +827,53 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
 
 @project_storage
 def train(project, output=None, smoke=False, resume=False, *, pause_requested=None):
+    from .training_context import feature_frames
+
     root, config = load_project(project)
+    frames = feature_frames(config.get("runtime", {}))
     workload = workload_summary(config)
     name = f"{config['project_id']}_{config['training']['architecture']}_R{config['augmentation_rounds']}"
     if workload["workload_kind"] != "reference_100k_R5_50k" or workload["model_count"] != 3:
         name += f"_N{workload['positive_tts_originals']}_U{workload['updates_per_model']}_M{workload['model_count']}"
     directory = Path(output).resolve() if output else root / "runs" / name
-    from .training_context import feature_frames
-    frames = feature_frames(config["runtime"])
+    settings = config["training"]
+    configured_device = settings["device"]
+    selected_backend = os.environ.get("KOWW_STUDIO_TORCH_BACKEND")
+    prior = directory / f"member1_seed{settings['seeds'][0]}" / "contract.json"
+    selected_device = None
+    if resume and prior.exists() and (configured_device == "auto" or selected_backend in ("cpu", "cu128")):
+        selected_device = read_json(prior)["device"]
+    elif selected_backend == "cpu":
+        selected_device = "cpu"
+    elif selected_backend == "cu128":
+        selected_device = configured_device if configured_device.startswith("cuda") else "cuda:0"
+    prime_device = selected_device or configured_device
+    completed = resume and all((directory / f"member{index}_seed{seed}" / "receipt.json").is_file()
+                               for index, seed in enumerate(settings["seeds"], 1))
     metadata, pools = {}, {}
     roles = training_batch(config)
+    generic_cache = None
+    prepare_generic = (prime_device.startswith("cuda") and settings.get("delivery", "auto") != "mmap" and not completed)
+    verification_order = list(roles)
+    if prepare_generic and "generic_negative" in roles:
+        # A small complete pool is reused far more often than a Generic prefix.
+        verification_order.remove("generic_negative")
+        verification_order.append("generic_negative")
     labels = {"generic_negative": "일반 비호출", "korean_negative": "한국어 비호출",
               "positive": "호출어 음성", "hard_negative": "유사어 음성"}
-    for index, role in enumerate(roles):
+    for index, role in enumerate(verification_order):
         if pause_requested is not None and pause_requested():
             raise TrainingPaused("모델 학습을 일시정지했습니다.")
         _report_training_progress("feature_validation", labels.get(role, role) + " 학습 자료 검증", index, len(roles), "개 자료")
         cache = resolved(root, config["pool_features"][role])
+        options = {"pause_requested": pause_requested} if pause_requested else {}
+        if role == "generic_negative" and prepare_generic:
+            generic_cache = _GenericCachePrime(prime_device, settings.get("gpu_cache_budget_mb", 0),
+                support_pools=dict(pools), support_batch={name: roles[name] for name in pools},
+                planned_draws=roles[role] * settings["updates"] * len(settings["seeds"]), pause_requested=pause_requested)
+            options["_prepare_generic_copy"] = generic_cache
         try:
-            meta = verify_cache(cache, pause_requested=pause_requested) if pause_requested else verify_cache(cache)
+            meta = verify_cache(cache, **options)
         except FeatureGenerationPaused as error:
             raise TrainingPaused("모델 학습을 일시정지했습니다.") from error
         if meta.get("role") != role or meta.get("split") != "train" or not meta.get("split_audit_passed"):
@@ -629,11 +881,15 @@ def train(project, output=None, smoke=False, resume=False, *, pause_requested=No
         if not smoke and (meta.get("smoke_test_only") or meta.get("quality_review") != "accepted"):
             raise ValueError("Formal training refuses smoke or unapproved feature inputs")
         metadata[role] = meta
-        pools[role] = _FeaturePoolFile(resolved(cache, meta.get("feature_path", "features.npy")))
-        expected_frames = 16 if role == "generic_negative" and meta.get("legacy_generic_bridge") else frames
-        if pools[role].shape[1:] != (expected_frames, 96):
-            raise ValueError("Training input does not match the declared model context")
+        pools[role] = np.load(resolved(cache, meta.get("feature_path", "features.npy")), mmap_mode="r", allow_pickle=False)
+        if frames != 16:
+            expected = 16 if role == "generic_negative" and meta.get("legacy_generic_bridge") else frames
+            if pools[role].shape[1:] != (expected, 96):
+                raise ValueError("Training input does not match the declared model context")
         _report_training_progress("feature_validation", labels.get(role, role) + " 학습 자료 검증", index + 1, len(roles), "개 자료")
+    # The delivery and checkpoint use the established role order.
+    metadata = {role: metadata[role] for role in roles}
+    pools = {role: pools[role] for role in roles}
     ids = {m["frontend_id"] for m in metadata.values() if not m.get("legacy_generic_bridge")}
     if len(ids) != 1:
         raise ValueError("Feature pools use different frontend identities")
@@ -650,17 +906,7 @@ def train(project, output=None, smoke=False, resume=False, *, pause_requested=No
     if not smoke:
         validate_training_scale(config, metadata)
     receipts = []
-    selected_device = None
-    configured_device = config["training"]["device"]
-    selected_backend = os.environ.get("KOWW_STUDIO_TORCH_BACKEND")
-    prior = directory / f"member1_seed{config['training']['seeds'][0]}" / "contract.json"
-    if resume and prior.exists() and (configured_device == "auto" or selected_backend in ("cpu", "cu128")):
-        selected_device = read_json(prior)["device"]
-    elif selected_backend == "cpu":
-        selected_device = "cpu"
-    elif selected_backend == "cu128":
-        selected_device = configured_device if configured_device.startswith("cuda") else "cuda:0"
-    elif configured_device == "auto":
+    if selected_device is None and configured_device == "auto":
         _report_training_progress("device_selection", "학습 장치 확인")
         from .benchmark import benchmark_training, doctor
         resource = doctor()
@@ -670,7 +916,8 @@ def train(project, output=None, smoke=False, resume=False, *, pause_requested=No
         probe_path = root / "reports" / f"resource_probe_{probe_key}.json"
         probe = read_json(probe_path) if probe_path.exists() else benchmark_training(probe_path, steps=10, architecture=config["training"]["architecture"], batch=training_batch(config))
         selected_device = probe["fastest_measured"]
-    shared_delivery = _SharedInputDelivery(pools, config["training"], pause_requested=pause_requested)
+    shared_delivery = _SharedInputDelivery(pools, settings, pause_requested=pause_requested,
+                                          generic_cache=generic_cache)
     for index, seed in enumerate(config["training"]["seeds"], 1):
         receipts.append(_train_member(config, root, metadata, pools, seed,
             directory / f"member{index}_seed{seed}", smoke, resume, selected_device, shared_delivery, pause_requested))

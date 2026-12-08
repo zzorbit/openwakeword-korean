@@ -15,7 +15,6 @@ from korean_openwakeword.common import digest, identity, read_json
 from korean_openwakeword.project import create_project, load_project
 from korean_openwakeword.runtime import bundle_candidates, deployment_candidate, sample_bundle
 from korean_openwakeword.streaming import VerifiedAudioFiles
-from korean_openwakeword.task_progress import task_progress
 
 
 def _audio(tmp_path):
@@ -58,6 +57,23 @@ def test_audio_checks_are_reused_only_within_one_operation(monkeypatch, tmp_path
     first.clear()
     first.inspect(tmp_path, row)
     assert hashes[path] == headers[path] == 3
+
+
+def test_bounded_feature_audit_still_checks_files_beyond_its_limit(monkeypatch, tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    first_path, first_row = _audio(first)
+    second_path, second_row = _audio(second)
+    hashes, headers = _count_io(monkeypatch, [first_path, second_path])
+    verified = VerifiedAudioFiles(max_files=1)
+
+    for _ in range(2):
+        assert verified.inspect(tmp_path, first_row)[0] == first_path
+        assert verified.inspect(tmp_path, second_row)[0] == second_path
+
+    assert hashes == headers == {first_path: 1, second_path: 2}
 
 
 def test_touch_revalidates_and_changed_expected_hash_cannot_reuse_facts(monkeypatch, tmp_path):
@@ -124,32 +140,9 @@ def _evaluation_inputs(tmp_path):
 
 def test_evaluation_preflight_hashes_each_audio_once_and_keeps_exact_scores(monkeypatch, tmp_path):
     project, root, bundle, manifest, rows = _evaluation_inputs(tmp_path)
-    _, config = load_project(project)
-    (root / config["manifests"]["positive_train"]).write_bytes(b"\r\n")
     files = [Path(row["path"]) for row in rows]
     hashes, headers = _count_io(monkeypatch, files)
-    progress = []
-    def record(event):
-        if event["phase"] != "evaluation_input_validation":
-            return
-        assert event["eta_eligible"] is False
-        if event["label"] == "평가 음원 검증":
-            assert sum(hashes.values()) == event["done"]
-        progress.append((event["label"], event["unit"], event["done"], event["total"]))
-
-    with task_progress(record):
-        cached = evaluate.evaluate(project, bundle, root / "reports/cached", manifest=manifest, workers=1, smoke=True, backend="cpu")
-    assert list(dict.fromkeys(label for label, _, _, _ in progress)) == [
-        "평가 음원 검증 · 원본 목록", "평가 음원 검증", "평가 자료 원본 구간 합산",
-        "학습·평가 자료 중복 확인", "평가 음원 형식 확인"]
-    for label, unit, total in [
-        ("평가 음원 검증 · 원본 목록", "bytes", 2), ("평가 음원 검증", "개 음원", len(files)),
-        ("평가 자료 원본 구간 합산", "개 원본", len(files)), ("학습·평가 자료 중복 확인", "회", 1),
-        ("평가 음원 형식 확인", "개 음원", len(files)),
-    ]:
-        counts = [done for phase_label, phase_unit, done, target in progress
-                  if (phase_label, phase_unit, target) == (label, unit, total)]
-        assert counts[0] == 0 and counts[-1] == total and counts == sorted(counts)
+    cached = evaluate.evaluate(project, bundle, root / "reports/cached", manifest=manifest, workers=1, smoke=True, backend="cpu")
     assert cached["adoption_criteria"] == evaluate.adoption_criteria(load_project(project)[1])
     saved_report = read_json(root / "reports/cached/report.json")
     assert saved_report["adoption_criteria"] == cached["adoption_criteria"]

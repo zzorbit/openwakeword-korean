@@ -61,6 +61,37 @@ def test_worker_preserves_saved_acquisition_policy(tmp_path, monkeypatch, policy
     assert ("material_acquisition_policy" in captured[0]) is (policy is not None)
 
 
+def test_download_stage_writes_yodas2_batch_and_preparation_progress(tmp_path, monkeypatch):
+    from korean_openwakeword.material_downloads import MaterialDownloads
+
+    settings = steps.preset_settings("trial")
+    project = create_project(tmp_path / "bora", "보라야", "bora", positive_originals=settings["originals"],
+                             augmentation_rounds=settings["rounds"], updates=settings["updates"],
+                             generic_hours=settings["generic_hours"], korean_hours=settings["korean_hours"])
+    progress_path = project.parent / ".studio" / "progress.json"
+    snapshots = []
+    batch = {"completed": 1, "total": 2, "done_bytes": 40, "total_bytes": 100}
+
+    def prepare(project, workspace, *, progress, **kwargs):
+        owner = MaterialDownloads(workspace, progress)
+        owner.files["automatic:yodas2"] = {"id": "automatic:yodas2", "target_hours": 500}
+        owner.report({"phase": "automatic_archive_batch", "automatic_component": "yodas2", "archive_batch": batch})
+        snapshots.append(read_json(progress_path))
+        owner.report({"phase": "automatic_archive_batch", "automatic_component": "yodas2", "archive_batch": None,
+                      "batch_acquired_bytes": batch["total_bytes"]})
+        snapshots.append(read_json(progress_path))
+        return {"review_queues": []}
+
+    monkeypatch.setattr(data, "prepare_materials", prepare)
+    assert steps.run_stage(project, tmp_path, settings, "data_download")["state"] == "completed"
+    downloading, preparing = snapshots
+    assert downloading["stage"] == preparing["stage"] == "data_download"
+    assert downloading["files"][0]["archive_batch"] == batch
+    assert preparing["files"][0]["archive_batch"] is None
+    assert preparing["files"][0]["archive_preparation_status"] == "checking_archive"
+    assert preparing["files"][0]["batch_acquired_bytes"] == batch["total_bytes"]
+
+
 def test_trial_lowered_budget_preserves_original_frozen_request(tmp_path):
     from korean_openwakeword.automatic_sources import (_freeze_source_request, _space_plan,
                                                        automatic_source_policy)

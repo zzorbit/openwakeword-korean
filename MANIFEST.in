@@ -1,4 +1,4 @@
-include README.md LICENSE THIRD_PARTY_NOTICES.md plan.md CHANGELOG.md pytest.ini
+include README.md FEATURES.md PLANS.md LICENSE THIRD_PARTY_NOTICES.md plan.md CHANGELOG.md pytest.ini
 include docs/LIBRARY_GUIDE.md docs/DATASETS.md docs/DATA_FORMAT.md docs/VALIDATION.md docs/TRAINING_RESULTS_SITE.md docs/STORAGE_POLICY.md docs/WEB_GUIDE.md docs/WEB_LAYOUT.md docs/CODE_IMPROVEMENTS.md
 include korean_openwakeword/*.py
 include korean_openwakeword/resources/*.json korean_openwakeword/resources/*.html korean_openwakeword/resources/*.js

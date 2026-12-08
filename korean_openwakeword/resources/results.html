@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ko">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>호출어 성능 시험 결과</title><link rel="stylesheet" href="results.css"><link rel="stylesheet" href="audio_listening.css"></head>
-<body><main class="results-dashboard">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>호출어 성능 시험 결과</title><link rel="stylesheet" href="desktop_layout.css"><script src="desktop_layout.js"></script><link rel="stylesheet" href="results.css"><link rel="stylesheet" href="audio_listening.css"></head>
+<body><p class="pc-access-notice">PC에서 접속해 주세요</p><main class="pc-dashboard results-dashboard">
 <header class="dashboard-heading"><h1 id="title">호출어 성능 시험 결과</h1></header>
 <nav class="dashboard-tabs" role="tablist" aria-label="결과 확인">
 <button id="results-tab-models" type="button" role="tab" aria-controls="results-panel-models" aria-selected="true">모델 비교</button>
@@ -12,7 +12,6 @@
 <section id="results-panel-models" class="workspace-panel models-panel" role="tabpanel" aria-labelledby="results-tab-models">
 <div class="overview-controls">
 <button type="button" id="overview-criteria" class="overview-criteria-button" data-overview-help="criteria" aria-haspopup="dialog" aria-controls="overview-help" aria-expanded="false">평가 기준</button>
-<label for="overview-model" class="sr-only">비교할 모델</label><select id="overview-model"></select>
 <label for="overview-source" class="sr-only">비교할 감지 기준</label><select id="overview-source"></select>
 </div>
 <div class="scroll model-comparison" role="region" aria-label="모델 비교 결과" tabindex="0">
@@ -29,7 +28,6 @@
 </tr></thead>
 <tbody></tbody>
 </table>
-<dl id="storySummaryMetrics" class="story-summary-metrics"></dl>
 </div>
 <div id="overview-help" popover="auto" role="dialog" aria-labelledby="overview-help-title">
 <div class="overview-help-heading">
@@ -40,9 +38,9 @@
 </div>
 </section>
 <section id="results-panel-conditions" class="workspace-panel conditions-panel" role="tabpanel" tabindex="0" aria-labelledby="results-tab-conditions" hidden>
-<div class="panel-heading"><h2 id="conditions-title">소음 크기별 성공률</h2><div class="controls"><label>모델 <select id="condition-model"></select></label><label>공간 울림 <select id="condition-reverb"></select></label><label class="condition-snr-control">소음 크기 <select id="condition-snr"><option value="20">아주 작음</option><option value="15">작음</option><option value="10" selected>중간</option><option value="5">큼</option><option value="0">목소리와 같음</option></select></label></div></div>
+<div class="panel-heading"><div class="controls"><label>모델 <select id="condition-model"></select></label><label>공간 울림 <select id="condition-reverb"></select></label></div></div>
 
-<div class="scroll"><table id="conditions"><thead><tr><th>배경 소리</th><th>아주 작음<small>SNR 20 dB</small></th><th>작음<small>SNR 15 dB</small></th><th>중간<small>SNR 10 dB</small></th><th>큼<small>SNR 5 dB</small></th><th>목소리와 같은 크기<small>SNR 0 dB</small></th></tr></thead><tbody></tbody></table></div><dl id="conditionMetrics" class="condition-metrics"></dl>
+<div class="scroll" role="region" aria-label="소음 크기별 성공률" tabindex="0"><table id="conditions"><thead><tr><th>배경 소리</th><th>아주 작음<small>SNR 20 dB</small></th><th>작음<small>SNR 15 dB</small></th><th>중간<small>SNR 10 dB</small></th><th>큼<small>SNR 5 dB</small></th><th>목소리와 같은 크기<small>SNR 0 dB</small></th></tr></thead><tbody></tbody></table></div>
 
 </section>
 <section id="results-panel-audio" class="workspace-panel audio-panel" data-audio-view="player" role="tabpanel" tabindex="0" aria-labelledby="results-tab-audio" hidden>

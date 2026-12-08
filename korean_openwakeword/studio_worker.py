@@ -19,6 +19,7 @@ from .studio_jobs import STAGE_PAUSE_MESSAGES
 
 
 _TORCH_STAGES = {"references", "pilot", "positives", "positive_review", "hard_pilot", "hard_generation", "training"}
+_TTS_EXECUTION_STAGES = {"pilot", "positives", "positive_review", "hard_pilot", "hard_generation"}
 
 
 def _torch_install_command(backend):
@@ -43,7 +44,7 @@ def _verify_selected_torch(backend):
             raise ValueError("설치된 PyTorch와 TorchAudio가 선택한 장치의 버전과 다릅니다.")
         if backend == "cu128":
             if not torch.cuda.is_available():
-                raise ValueError("NVIDIA GPU를 사용할 수 없습니다. GPU와 드라이버를 확인한 뒤 다시 진행하세요.")
+                raise ValueError("NVIDIA GPU에서 CUDA 12.8을 실행하지 못했습니다. 드라이버와 실행 도구를 확인하세요.")
             torch.ones(1, device="cuda:0").add_(1).item()
     except (ImportError, OSError, RuntimeError) as error:
         raise ValueError("선택한 PyTorch 실행 도구로 연산할 수 없습니다. 설치 로그를 확인하세요.") from error
@@ -77,11 +78,12 @@ def _training_torch_backend(root, config, backend):
     if prior.is_file():
         contract = read_json(prior)
         version = contract.get("versions", {}).get("torch", "")
-        if backend == "cu128" and (not str(contract.get("device", "")).startswith("cuda") or version.endswith("+cpu")):
-            raise ValueError("이 학습 기록은 CPU에서 생성되었습니다. 기록을 보존하려면 GPU로 새 학습을 시작하세요.")
+        cpu_build = version == ("2.8.0" if sys.platform == "darwin" else "2.8.0+cpu")
+        if backend == "cu128" and (str(contract.get("device", "")).partition(":")[0] != "cuda" or cpu_build):
+            raise ValueError("저장된 학습 체크포인트는 CPU 연산에 묶여 있습니다. GPU 학습은 새 작업에서 시작하세요.")
         if version == "2.8.0+cu128":
             return "cu128"
-        if version == ("2.8.0" if sys.platform == "darwin" else "2.8.0+cpu"):
+        if cpu_build:
             return "cpu"
         return None  # The existing training contract will verify its exact build.
     return backend
@@ -119,13 +121,10 @@ def _run_pausable_stage(request, request_path, run_stage):
         "evaluation": (".evaluate", "EvaluationPaused"),
     }
     module, exception = exceptions[stage]
-    implementation = importlib.import_module(module, __package__)
-    paused = getattr(implementation, exception)
-    scope = implementation.feature_preflight() if stage == "features" else nullcontext()
+    paused = getattr(importlib.import_module(module, __package__), exception)
     try:
-        with scope:
-            return run_stage(request["project"], request["workspace"], request["settings"], stage,
-                             request.get("context", {}), pause_requested=pause_requested)
+        return run_stage(request["project"], request["workspace"], request["settings"], stage,
+                         request.get("context", {}), pause_requested=pause_requested)
     except paused:
         return {"state": "paused"}
 
@@ -302,10 +301,8 @@ def _execute_reference_review(request_path, *, load_model=None):
             raise ValueError("다시 생성하기 전에 실행 코드 또는 모델 설정이 바뀌었습니다.")
         _prepare_selected_torch(Path(request["project"]).parent, os.environ.get("KOWW_STUDIO_TORCH_BACKEND"))
         options = {"load_model": load_model} if load_model is not None else {}
-        from .reference_candidates import WINDOW_REQUEST_KIND, generate_candidate_batch
-        if request.get("kind") == WINDOW_REQUEST_KIND:
-            _execute_candidate_window(request_path, request, result, **options)
-        elif request.get("kind") == "reference_candidate_batch_v2":
+        if request.get("kind") == "reference_candidate_batch_v2":
+            from .reference_candidates import generate_candidate_batch
             result["candidates"] = generate_candidate_batch(request["project"], request_path.parent / "audio",
                 request["task_id"], request["plan"], request["all_hashes"], **options)
         else:
@@ -318,51 +315,6 @@ def _execute_reference_review(request_path, *, load_model=None):
         result["error"] = str(error) if isinstance(error, ValueError) else "기준 목소리를 다시 생성하지 못했습니다. 작업 로그를 확인하세요."
     write_json(destination, result)
     return int(bool(result.get("error")))
-
-
-def _execute_candidate_window(request_path, request, result, *, load_model=None):
-    from .reference_candidates import (BATCH_SIZE, DESIGN_WINDOW_SIZE, commit_candidate_window_timings,
-                                       generate_candidate_batch, prepare_candidate_window)
-    from .tts import _load_model
-
-    project = request["project"]
-    root, config = load_project(project)
-    root = Path(root).resolve()
-    directory = request_path.parent
-    plans = request["plans"]
-    if len(plans) != 2 or plans[0]["group_key"] != plans[1]["group_key"]:
-        raise ValueError("추가 후보의 성별·연령 분류 또는 묶음 수가 다릅니다.")
-    model = None
-
-    def resident(*args):
-        nonlocal model
-        if model is None:
-            model = (load_model or _load_model)(*args)
-        return model
-
-    pages = [(directory / f"page_{index}" / "audio", plan) for index, plan in enumerate(plans, 1)]
-    prepared, timings = prepare_candidate_window(root, config, directory / "shared_design", pages, resident)
-    hashes = set(request["all_hashes"])
-    all_rows = []
-    result["pages"] = []
-    for index, (output, plan) in enumerate(pages, 1):
-        rows = generate_candidate_batch(project, output, request["task_id"], plan, hashes,
-            load_model=resident, prepared_design=prepared[plan["batch_id"]])
-        if digest(project) != request["config_sha256"]:
-            raise ValueError("후보를 생성하는 동안 모델 설정이 바뀌었습니다.")
-        page_path = output.parent / "result.json"
-        page = {"task_id": request["task_id"], "request_sha256": result["request_sha256"],
-                "batch_id": plan["batch_id"], "candidates": rows}
-        if page_path.exists():
-            if read_json(page_path) != page:
-                raise ValueError("저장한 후보 묶음의 생성 결과가 다릅니다.")
-        else:
-            write_json(page_path, page)
-        result["pages"].append({"path": page_path.relative_to(root).as_posix(), "sha256": digest(page_path)})
-        hashes.update(value for row in rows for value in (row["sha256"], row["decoded_pcm_sha256"]))
-        all_rows.extend(rows)
-        write_json(directory / "progress.json", {"completed": index * BATCH_SIZE, "total": DESIGN_WINDOW_SIZE})
-    commit_candidate_window_timings(timings, all_rows)
 
 
 def _serve_reference_reviews():
@@ -386,6 +338,31 @@ def _serve_reference_reviews():
     return 0
 
 
+def _prepare_reference_decoder(config, backend, project):
+    from .reference_attempt import ENGINE_DESIGN_BATCH_POLICY, STATIC_DECODER_DISTRIBUTION
+
+    if backend != "cu128" or config["tts"].get("reference_batch_policy") != ENGINE_DESIGN_BATCH_POLICY:
+        return None
+    from .reference_cuda import static_decoder_available
+    if static_decoder_available():
+        return {"package": STATIC_DECODER_DISTRIBUTION, "available": True, "reason": "already_installed"}
+    if sys.prefix == sys.base_prefix:
+        return {"package": STATIC_DECODER_DISTRIBUTION, "available": False, "reason": "virtual_environment_required"}
+
+    # This dependency is optional for CUDA operation. The native route can
+    # still run if the package source is temporarily unavailable.
+    command = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+               "--no-input", "--no-deps", STATIC_DECODER_DISTRIBUTION]
+    try:
+        result = subprocess.run(command, cwd=str(Path(project).parent), timeout=60, check=False)
+        importlib.invalidate_caches()
+        available = result.returncode == 0 and static_decoder_available()
+    except (OSError, subprocess.TimeoutExpired):
+        available = False
+    return {"package": STATIC_DECODER_DISTRIBUTION, "available": available,
+            "reason": "installed" if available else "native_cuda_available"}
+
+
 def _execute(request_path):
     request = read_json(request_path)
     request_hash = digest(request_path)
@@ -399,6 +376,7 @@ def _execute(request_path):
         return 1 if prior.get("error") else 0
     result = {"task_id": request["task_id"], "request_sha256": request_hash,
               "config_sha256": request["config_sha256"], "started_at": now()}
+    tts_reports = None
     try:
         stage = request["stage"]
         before = load_project(request["project"])[1]
@@ -421,7 +399,13 @@ def _execute(request_path):
             preparation = training_progress(report)
         else:
             preparation = nullcontext()
-        with storage_environment(Path(request["project"]).parent), result_audio, preparation, task_progress(report):
+        if stage in _TTS_EXECUTION_STAGES:
+            from .tts_runtime import capture_tts_execution
+            tts_execution = capture_tts_execution()
+        else:
+            tts_execution = nullcontext()
+        with (storage_environment(Path(request["project"]).parent), result_audio, preparation,
+              task_progress(report), tts_execution as tts_reports):
             if stage in _TORCH_STAGES:
                 backend = os.environ.get("KOWW_STUDIO_TORCH_BACKEND")
                 if stage == "training":
@@ -430,13 +414,18 @@ def _execute(request_path):
             context = request.get("context", {})
             settings = request["settings"]
             if stage in ("frontend", "evaluation"):
-                settings = _stage_evaluation_settings(stage, settings, Path(request["project"]).parent)
+                settings = _stage_evaluation_settings(stage, settings, context.get("inputs", {}),
+                                                      Path(request["project"]).parent)
             if stage in STAGE_PAUSE_MESSAGES:
                 result["result"] = _run_pausable_stage(dict(request, settings=settings), request_path, run_stage)
             else:
                 result["result"] = run_stage(request["project"], request["workspace"], settings, stage, context)
                 if stage == "frontend" and result["result"]["state"] == "completed":
-                    _verify_selected_torch(os.environ.get("KOWW_STUDIO_TORCH_BACKEND"))
+                    backend = os.environ.get("KOWW_STUDIO_TORCH_BACKEND")
+                    _verify_selected_torch(backend)
+                    decoder = _prepare_reference_decoder(before, backend, request["project"])
+                    if decoder is not None:
+                        result["result"]["reference_decoder"] = decoder
         after = load_project(request["project"])[1]
         if after != before:
             if request["stage"] not in ("data_connect", "hard_connect"):
@@ -450,18 +439,10 @@ def _execute(request_path):
     except Exception as error:
         traceback.print_exc()
         message = str(error)
-        connection_failed = False
-        if request["stage"] == "data_download":
-            from requests.exceptions import RequestException
-            connection_failed = isinstance(error, RequestException)
-            if connection_failed:
-                message = "다운로드 서버에 연결할 수 없어 자료 다운로드를 일시정지했습니다."
         if message == "Formal Negative requires fixed 2s windows; run koww windows first":
             message = "학습용 비호출 음원의 2초 구간 기록이 없습니다. 준비 자료에서 해당 음원을 확인하세요."
         result["error"] = {"message": message, "type": type(error).__name__,
                            "stage": request["stage"], "resolution": "아래 실행 로그를 확인하세요. 완료한 파일은 보존됩니다."}
-        if connection_failed:
-            result["error"]["connection_failed"] = True
         if request["stage"] in ("data_connect", "hard_connect") and "before" in locals():
             try:
                 after = load_project(request["project"])[1]
@@ -469,14 +450,33 @@ def _execute(request_path):
                     result["result_config_sha256"] = digest(request["project"])
             except (OSError, ValueError, KeyError):
                 pass  # Never accept altered hyperparameters just to resume.
+    if tts_reports:
+        path = request_path.parent / "tts-execution.json"
+        try:
+            write_json(path, {"kind": "studio_tts_execution_v1", "task_id": request["task_id"],
+                "request_sha256": request_hash, "stage": request["stage"],
+                "state": "error" if result.get("error") else result["result"].get("state", "completed"),
+                "runtimes": list(tts_reports.values())})
+            binding = {"path": str(path.resolve()), "sha256": digest(path)}
+            result["tts_execution"] = binding
+            result.setdefault("artifact_bindings", []).append(binding)
+        except OSError as error:
+            # Keep the stage outcome and any primary failure even if this
+            # diagnostic cannot be written. Never link an unverified report.
+            result["tts_execution_error"] = str(error)
     result["completed_at"] = now()
     write_json(request["result_path"], result)
     return 1 if result.get("error") else 0
 
 
-def _stage_evaluation_settings(stage, settings, root):
-    effective = {**settings, "evaluation_backend": "auto"}
-    if stage == "evaluation" and not os.environ.get("KOWW_GPU_RUNTIME_PATH"):
+def _stage_evaluation_settings(stage, settings, inputs, root):
+    from .studio import _studio_evaluation_backend
+
+    backend = _studio_evaluation_backend(settings, inputs)
+    effective = {**settings, "evaluation_backend": backend}
+    if backend == "cpu":
+        effective.pop("gpu_cpu_prefix_import", None)
+    elif stage == "evaluation" and not os.environ.get("KOWW_GPU_RUNTIME_PATH"):
         from .gpu_runtime_install import _managed_reason, gpu_runtime_environment
         from .studio_steps import _prepare_evaluation_runtime
         from .task_progress import emit

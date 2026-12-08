@@ -19,7 +19,7 @@ from .data import validate_hard_negative
 from .hard_phrase_policy import protected_call_terms, validate_noncall_text
 from .project import load_project
 from .storage import project_storage
-from .tts_runtime import MIXED_VOICE_BATCH_SIZE
+from .tts_runtime import CloneRuntime, MIXED_VOICE_BATCH_SIZE
 
 MAX_ORIGINALS = 100_000
 MAX_ATTEMPTS = 3
@@ -209,19 +209,20 @@ def _short_clone_context(root, output, contract, expected, rows, *, create=False
 
 
 def _current_hard_contract(contract, *, pilot):
+    context = tts._pronunciation_writer_context(contract.get("pronunciation_limits"))
     if pilot:
         from . import hard_pilot
-        return {**contract, "implementation_sha256": hard_pilot._implementation_sha256(),
-                "technical_qc_sha256": tts._technical_qc_sha256()}
+        return {**contract, "implementation_sha256": hard_pilot._implementation_sha256(**context),
+                "technical_qc_sha256": tts._technical_qc_sha256(**context)}
     return {**contract,
-            "implementation": {"path": str(Path(__file__).resolve()), "sha256": _implementation_sha256()},
-            "technical_qc_implementation": {"path": str(Path(tts.__file__).resolve()), "sha256": tts._technical_qc_sha256()}}
+            "implementation": {"path": str(Path(__file__).resolve()), "sha256": _implementation_sha256(**context)},
+            "technical_qc_implementation": {"path": str(Path(tts.__file__).resolve()), "sha256": tts._technical_qc_sha256(**context)}}
 
 
-def _implementation_sha256():
+def _implementation_sha256(**context):
     from .studio import _compute_dispatch_compatible_digest
 
-    return _compute_dispatch_compatible_digest("hard_tts.py", digest(__file__))
+    return _compute_dispatch_compatible_digest("hard_tts.py", digest(__file__), **context)
 
 
 def hard_generation_recovery_available(output, *, pilot=False):
@@ -396,8 +397,7 @@ def _validate_saved_candidate(path, row, **limits):
 
 
 def _validate_existing(root, output, rows, contract, config, phrases, references, count, pause_requested, update, boundary, recovery):
-    from .training_context import pronunciation_limits
-    limits = pronunciation_limits(config)
+    limits = contract.get("pronunciation_limits", {})
     passed, hashes, prepared = {}, set(), set()
     batches = {}
     contract_id, settings_id = identity(contract), identity(config["tts"])
@@ -470,9 +470,11 @@ def generate_hard(project, phrases, count=None, model=None, *, samples_per_phras
     CUDA attempt. Each failure retains its existing individual retry seed.
     """
     check_generation_pause(pause_requested)
-    root, config = load_project(project)
     from .training_context import pronunciation_limits
+
+    root, config = load_project(project)
     limits = pronunciation_limits(config)
+    context = tts._pronunciation_writer_context(limits)
     if samples_per_phrase is not None:
         if count is not None:
             raise ValueError("Choose samples_per_phrase or a legacy total count, not both")
@@ -504,15 +506,15 @@ def generate_hard(project, phrases, count=None, model=None, *, samples_per_phras
     output = hard_phrase_scope(root / "data/generated", revision) / "hard"
     dataset_id = "qwen_" + config["project_id"] + "_hard_v1"
     contract = {"kind": "qwen_hard_negative_generation_contract_v1", "word": config["wakeword"],
-        **({"pronunciation_limits": limits} if limits else {}),
         "split": "train", "human_reference_used": False, "method": "clone", "tts": config["tts"],
+        **({"pronunciation_limits": limits} if limits else {}),
         "texts": phrases, "references": references, "original_count": count,
         "max_attempts_per_slot": MAX_ATTEMPTS, "text_profile": "standalone_nonwake_phrase",
         "short_clone_policy": tts.SHORT_CLONE_POLICY,
         "phrase_policy": {"kind": "exclude_complete_call_and_vocative_base_v1",
                           "protected_terms": protected_call_terms(config["wakeword"])},
-        "implementation": {"path": str(Path(__file__).resolve()), "sha256": _implementation_sha256()},
-        "technical_qc_implementation": {"path": str(Path(tts.__file__).resolve()), "sha256": tts._technical_qc_sha256()},
+        "implementation": {"path": str(Path(__file__).resolve()), "sha256": _implementation_sha256(**context)},
+        "technical_qc_implementation": {"path": str(Path(tts.__file__).resolve()), "sha256": tts._technical_qc_sha256(**context)},
         "positive_policy": {"path": "approval.json", "sha256": digest(root / "approval.json")},
         "acceptance": "technical_candidates_only_content_approval_pending"}
     if samples_per_phrase is not None:
@@ -563,6 +565,9 @@ def generate_hard(project, phrases, count=None, model=None, *, samples_per_phras
         batch_available = getattr(model, "mixed_voice_batch_available", None)
         pair_available = getattr(model, "mixed_voice_pair_available", None)
         synthesis_settings = config["tts"]["generation"]
+        full_batch_starts = {slot for slot in pending if callable(generate_batch)
+                             and (slots := _batch_slots(contract, slot))
+                             and not any(attempts[current] for current in slots)}
 
         def prepare_prompt(reference):
             prompt_key = reference["voice_family_id"], reference["sha256"]
@@ -614,16 +619,17 @@ def generate_hard(project, phrases, count=None, model=None, *, samples_per_phras
         def progress():
             print(f"TTS Hard: technical {len(passed)}/{count}; attempts {len(rows)}; content approval pending", flush=True)
 
-        def run_batch(slots, phrase):
+        def run_batch(slots, phrase, expected_batches=None):
             voices = [_combination(slot, phrases, references)[1] for slot in slots]
             prepared = [prepare_prompt(reference) for reference in voices]
             check_generation_pause(pause_requested)
             batch = _batch_identity(contract, contract_id, slots)
             started = time.perf_counter()
+            options = {"expected_batches": expected_batches} if isinstance(model, CloneRuntime) else {}
             with generation_attempt() as timing:
                 result = generate_batch(batch_seed=batch["seed"],
                     voice_clone_prompts=[prompt for prompt, _ in prepared], text=phrase, language="Korean",
-                    **synthesis_settings)
+                    **synthesis_settings, **options)
             if result is None:
                 return False
             wavs, rate, token_limit, endings = _mixed_voice_waveforms(result, len(slots))
@@ -652,8 +658,10 @@ def generate_hard(project, phrases, count=None, model=None, *, samples_per_phras
             check_generation_pause(pause_requested)
             phrase, reference = _combination(slot, phrases, references)
             slots = _batch_slots(contract, slot) if attempt == 0 and callable(generate_batch) else None
+            batches_left = len(full_batch_starts)
+            full_batch_starts.discard(slot)
             if (slots and not any(attempts[current] for current in slots)
-                    and (not callable(batch_available) or batch_available()) and run_batch(slots, phrase)):
+                    and (not callable(batch_available) or batch_available()) and run_batch(slots, phrase, batches_left)):
                 continue
             pair = _batch_slots(contract, slot, 2) if attempt == 0 and callable(pair_available) else None
             if pair and not any(attempts[current] for current in pair) and pair_available() and run_batch(pair, phrase):

@@ -65,3 +65,74 @@ def test_mixed_context_trains_shared_classifier_without_padding_publisher_rows()
     loss.backward()
     assert torch.isfinite(loss)
     assert any(parameter.grad is not None for parameter in model.parameters())
+
+
+def test_extended_context_trains_exports_and_runs_portable_model(tmp_path, monkeypatch):
+    import shutil
+
+    import onnx
+    torch = pytest.importorskip("torch")
+    from korean_openwakeword import train as trainer
+    from korean_openwakeword.bundle import package_run
+    from korean_openwakeword.frontend import PINNED_ASSETS
+    from korean_openwakeword.runtime import WakeWordDetector, sample_bundle
+
+    project = create_project(tmp_path / "project", "보라야보라야", "long", call_duration_s=3,
+        updates=1, training_overrides={"architecture": "cnn64", "seeds": [73], "device": "cpu", "cpu_threads": 1})
+    root, config = load_project(project)
+    run = root / "runs/long"
+    frontend = root / config["frontend_dir"]
+    frontend.mkdir(parents=True, exist_ok=True)
+    for name in PINNED_ASSETS:
+        shutil.copyfile(sample_bundle() / "frontend" / name, frontend / name)
+
+    shapes = {"generic_negative": 16, "korean_negative": 31, "positive": 31, "hard_negative": 31}
+    rng = np.random.default_rng(5)
+    pools = {role: rng.normal(size=(2, frames, 96)).astype(np.float32) for role, frames in shapes.items()}
+    metadata = {role: {"rounds": 1} for role in shapes}
+    monkeypatch.setattr(trainer, "training_batch", lambda _: {role: 2 for role in shapes})
+    threads = torch.get_num_threads()
+    try:
+        receipt = trainer._train_member(config, root, metadata, pools, 73, run / "member1_seed73", True, False)
+    finally:
+        torch.set_num_threads(threads)
+    assert receipt["updates"] == 1 and receipt["step_execution"]["reason"] == "extended_feature_context"
+    network = onnx.load(run / "member1_seed73/model.onnx")
+    assert network.graph.input[0].type.tensor_type.shape.dim[1].dim_value == 31
+    portable = root / "models/extended"
+    assert package_run(project, run, portable)["runtime"]["feature_frames"] == 31
+    detector = WakeWordDetector(portable)
+    scores = [detector.score_members(np.zeros(1280, np.int16)) for _ in range(41)]
+    assert np.asarray(scores).shape == (41, 1) and np.isfinite(scores).all()
+
+
+def test_extended_cuda_scorer_passes_complete_context_to_heads_without_a_gpu():
+    from types import SimpleNamespace
+
+    from korean_openwakeword.gpu_evaluation import _GpuBatchScorer
+
+    class Session:
+        def __init__(self, transform):
+            self.transform = transform
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input")]
+
+        def run(self, _, feeds):
+            return [self.transform(feeds["input"])]
+
+    seen = []
+    def head(values):
+        seen.append(values.shape)
+        return np.full((len(values), 1), .25, np.float32)
+
+    scorer = object.__new__(_GpuBatchScorer)
+    scorer.context_frames = 31
+    scorer.initial_features = np.zeros((25, 96), np.float32)
+    scorer.mel = Session(lambda value: np.zeros((len(value), 1, 8, 32), np.float32))
+    scorer.embedding = Session(lambda value: np.ones((len(value), 96), np.float32))
+    scorer.heads = [Session(head) for _ in range(3)]
+    [scores] = scorer.score_batch([np.zeros(12 * 1280, np.int16)])
+    assert not np.any(scores[:6]) and np.all(scores[6:] == .25)
+    assert seen == [(1, 31, 96)] * 18
+    assert scorer.last_group_dispatch["reason"] == "extended_feature_context"

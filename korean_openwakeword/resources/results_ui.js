@@ -216,11 +216,9 @@
     ];
     return values.map(([label, value]) => ({label, value}));
   }
-  function appendMetric(list, label, value, rowClass) {
+  function appendMetric(list, label, value) {
     const item = document.createElement("div"), term = document.createElement("dt"), description = document.createElement("dd");
-    if (rowClass) item.className = rowClass;
     term.textContent = label; description.textContent = value; item.append(term, description); list.append(item);
-    return description;
   }
   function createOverviewHelp() {
     const popup = $("overview-help"), title = $("overview-help-title");
@@ -307,17 +305,9 @@
       ]}
     };
   }
-  function metricHeading(cell, text, help) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "overview-help-button";
-    button.textContent = text;
-    overviewHelp.bind(button, help);
-    cell.replaceChildren(button);
-  }
   function renderOverview(report) {
-    const table = body("storySummary"), source = $("overview-source"), modelSelect = $("overview-model");
-    if (!table || !source || !modelSelect) return;
+    const table = body("storySummary"), source = $("overview-source");
+    if (!table || !source) return;
     const calibration = report.runtime_recommendations;
     const matchesDisplay = matchesDisplayedConditions(calibration?.search_policy?.hard_conditions);
     const recordedCriteria = recommendationDetails(calibration, matchesDisplay);
@@ -329,18 +319,13 @@
     const sorted = [...models].sort((left, right) => order.indexOf(left.id) - order.indexOf(right.id));
     const byModel = new Map(candidates.map(candidate => [candidate.id, candidate]));
     const hasComparison = models.some(model => measuredSettings(byModel.get(model.id)));
-    const previousSource = source.value, previousModel = modelSelect.value;
-    const deployed = report.deployment_candidate?.id || report.selected_candidate || report.adoption?.candidate;
+    const previousSource = source.value;
     source.replaceChildren();
     if (hasComparison) option(source, "recommended", detectionLabels.recommended);
     option(source, "baseline", detectionLabels.baseline);
     source.value = hasComparison && previousSource !== "baseline" ? "recommended" : "baseline";
     source.disabled = !hasComparison;
-    modelSelect.replaceChildren(); sorted.forEach(model => option(modelSelect, model.id, modelLabel(report, model.id)));
-    modelSelect.value = models.some(model => model.id === previousModel) ? previousModel
-      : models.some(model => model.id === deployed) ? deployed : sorted[0]?.id || "";
-
-    function overviewFor(model, compareSettings, settingsLabel) {
+    function overviewFor(model, compareSettings) {
       const candidate = byModel.get(model.id);
       const tested = measuredSettings(candidate) ? candidate : null;
       const metric = compareSettings ? tested?.metrics : model;
@@ -358,16 +343,15 @@
       const hardValue = conditionValueText(acousticRecall(metric, sameRuntimeMetrics, strongReverbs, strongSnrs));
       const worstValue = conditionValueText(acousticRecall(metric, sameRuntimeMetrics, [worstReverb], [worstSnr]));
       const falseRate = finite(negative?.fa_per_hour) ? `${Number(negative.fa_per_hour.toFixed(3))}회` : "결과 없음";
-      const entries = [
-        {label: "종합 감지율", value: percent(metric?.primary?.recall)},
-        {label: "소음·울림 없음", value: clean?.calls === 0 ? "시험 안 함" : percent(clean?.recall), title: cleanCount},
-        {label: "강한 소음·울림", value: hardValue, help: "hard"},
-        {label: "최악 조건", value: worstValue, help: "worst"},
-        {label: "오호출/시간", value: falseRate, title: rawFalse, help: "fa"},
-        {label: "반응 시간", value: reactionTime(metric?.primary?.latency_p95_s), help: "latency"},
-        {label: settingsLabel, value: settings, help: "settings"}
+      return [
+        {value: percent(metric?.primary?.recall)},
+        {value: clean?.calls === 0 ? "시험 안 함" : percent(clean?.recall), title: cleanCount},
+        {value: hardValue},
+        {value: worstValue},
+        {value: falseRate, title: rawFalse},
+        {value: reactionTime(metric?.primary?.latency_p95_s)},
+        {value: settings}
       ];
-      return entries;
     }
     function draw() {
       overviewHelp?.hide();
@@ -398,10 +382,8 @@
         overviewHelp?.bind(button, explanations[key]);
       }
       table.replaceChildren();
-      const metrics = $("storySummaryMetrics");
-      metrics?.replaceChildren();
       for (const model of sorted) {
-        const entries = overviewFor(model, compareSettings, settingsLabel);
+        const entries = overviewFor(model, compareSettings);
         const label = modelLabel(report, model.id);
         const row = document.createElement("tr");
         if (isEnsemble(report, model.id)) row.className = "ensemble";
@@ -411,18 +393,9 @@
           if (title) cell.title = title;
         }
         table.append(row);
-        if (metrics && model.id === modelSelect.value) {
-          for (const entry of entries) {
-            const description = appendMetric(metrics, entry.label, entry.value);
-            if (entry.title) description.title = entry.title;
-            if (overviewHelp && entry.help) {
-              metricHeading(description.previousElementSibling, entry.label, explanations[entry.help]);
-            }
-          }
-        }
       }
     }
-    source.onchange = draw; modelSelect.onchange = draw; draw();
+    source.onchange = draw; draw();
   }
   function option(select, value, text) {
     const node = document.createElement("option"); node.value = value; node.textContent = text; select.append(node);
@@ -436,7 +409,6 @@
   }
   function renderConditions(report) {
     const modelSelect = $("condition-model"), reverbSelect = $("condition-reverb"), rows = body("conditions");
-    const snrSelect = $("condition-snr"), mobile = $("conditionMetrics");
     if (!modelSelect || !reverbSelect || !rows) return;
     const models = report.models || [];
     const previous = modelSelect.value;
@@ -464,15 +436,8 @@
         for (const level of levels) appendCell(row, statisticText(conditionValue(conditions, category, level)));
         rows.append(row);
       }
-      mobile?.replaceChildren();
-      if (mobile && snrSelect) for (const category of categories) {
-        const item = document.createElement("div"), term = document.createElement("dt"), description = document.createElement("dd");
-        term.textContent = noiseLabel(category); description.textContent = statisticText(conditionValue(conditions, category, Number(snrSelect.value)));
-        item.append(term, description); mobile.append(item);
-      }
       modelSelect.disabled = !models.length; reverbSelect.disabled = !models.length;
     }
-    if (snrSelect) snrSelect.onchange = drawValues;
     modelSelect.onchange = draw; reverbSelect.onchange = drawValues; draw();
   }
   function renderResponses(report, clip) {
