@@ -57,8 +57,9 @@ def test_phrase_guidance_distinguishes_text_count_from_audio_count(manager,prese
     assert described["samples_per_phrase"] == described["voice_count"] == per_phrase
     assert described["description"] == f"문구마다 {per_phrase:,}개의 유사어 음성을 만듭니다."
     assert described["label"] == "유사어 문구" and "한 줄" not in described["hint"]
-    assert view["next_action"] == "유사어 문구를 입력하고 저장하세요."
-    assert "직접 정하세요" in described["hint"] and "1~16자" in described["hint"]
+    assert "비워 둔 채 다음" in view["next_action"]
+    assert "모두 비워 두면 유사어 없이 진행합니다" in described["hint"]
+    assert "1~16자" in described["hint"]
     assert described["suggestions"] == ["보리야"]
     assert path.read_bytes()==before
     assert "title" not in state["results"]["hard_phrases"]
