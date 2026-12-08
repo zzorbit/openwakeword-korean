@@ -9,7 +9,6 @@ from korean_openwakeword.project import (
     BATCH, configure_budget, create_project, default_profile, load_project,
     save_configuration, workload_summary,
 )
-from korean_openwakeword.setup import setup_choices
 from korean_openwakeword.train import validate_training_scale
 
 
@@ -73,49 +72,10 @@ def test_invalid_choices_fail_before_creating_a_project(tmp_path):
         assert not (tmp_path / "never_created").exists()
 
 
-def test_terminal_wizard_basic_only_and_invalid_entry():
-    answers = iter(["0", "20000", "3", "20000", "", "", "", "n"])
-    output = []
-    choices = setup_choices(default_profile(), interactive=True,
-        input_fn=lambda prompt: next(answers), output_fn=output.append)
-    config = configure_budget(default_profile(), **choices)
-    assert config["training"]["architecture"] == "cnn128"
-    assert config["training"]["updates"] == 20000
-    assert choices["training_overrides"] == {}
-    assert any("총 60,000" in line for line in output)
-    assert any("다시 확인" in line for line in output)
-
-
-def test_advanced_wizard_and_cancelled_setup():
-    answers = iter(["50000", "3", "20000", "", "", "", "mlp128", "Adam", "0.0002", "0", "0.2", "2", "constant", "1", "cpu"])
-    choices = setup_choices(default_profile(), interactive=True, advanced=True,
-        input_fn=lambda prompt: next(answers), output_fn=lambda s: None)
-    config = configure_budget(default_profile(), **choices)
-    assert config["training"]["architecture"] == "mlp128"
-    assert config["training"]["optimizer"] == "Adam"
-    assert len(config["training"]["seeds"]) == 1
-    assert workload_summary(config)["total_optimizer_updates"] == 20000
-    def cancelled(prompt):
-        raise EOFError()
-    with pytest.raises(ValueError, match="cancelled"):
-        setup_choices(default_profile(), interactive=True, input_fn=cancelled)
-
-
-def test_script_mode_never_prompts_and_preserves_default():
-    def never_ask(prompt):
-        raise AssertionError("Script mode tried to prompt")
-    choices = setup_choices(default_profile(), interactive=False, input_fn=never_ask)
-    assert configure_budget(default_profile(), **choices) == default_profile()
-    with pytest.raises(ValueError, match="interactive"):
-        setup_choices(default_profile(), interactive=False, advanced=True, input_fn=never_ask)
-
-
 def test_data_hours_selection_reaches_setup_summary_without_changing_learning(tmp_path):
     baseline = default_profile()
-    answers = iter(["", "", "", "1000", "50", "nan", "40", "n"])
-    choices = setup_choices(baseline, interactive=True,
-        input_fn=lambda prompt: next(answers), output_fn=lambda s: None)
-    project = create_project(tmp_path / "word", "보라야", "bora", **choices)
+    project = create_project(tmp_path / "word", "보라야", "bora",
+                             generic_hours=1000, korean_hours=50, noise_hours=40)
     root, config = load_project(project)
     assert config["targets"]["generic_hours"] == 1000
     assert config["targets"]["korean_hours"] == 50

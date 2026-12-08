@@ -201,7 +201,7 @@ print(result["events"])  # 호출어가 감지된 시점 목록
 
 ## 테스트와 빌드
 
-아래는 가상환경을 활성화한 Windows PowerShell 기준입니다. 화면 계약 검사에는 Node.js가 필요합니다. 학습 테스트에서 쓰는 의존성까지 설치한 뒤, 새 검증 폴더에 결과를 저장합니다.
+아래는 검증용 체크아웃에서 가상환경을 활성화한 Windows PowerShell 기준입니다. 화면 계약 검사에는 Node.js가 필요합니다. 학습 테스트 의존성을 설치한 뒤 새 검증 폴더에 결과를 저장합니다. 저장소 작업 규칙은 [AGENTS](AGENTS.md)에 있습니다.
 
 ```powershell
 $checkDir = Join-Path $PWD ('storage/checks/' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))

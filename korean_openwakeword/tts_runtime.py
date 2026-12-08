@@ -529,10 +529,6 @@ class CloneRuntime:
             self._save()
             return (eager_reference[0] if eager_reference else self._run_batch(kwargs, limit, accelerated=False)), False
 
-    def generate_short_clone_wide_batch(self, **kwargs):
-        """Try the qualified eight-row route so callers can fall back by width."""
-        return self.generate_short_clone_batch(batch_size=_WIDE_CLONE_BATCH_SIZE, **kwargs)
-
     def generate_short_clone_batch(self, *, batch_seed, expected_reuses=None, retry=False, allow_eager=False,
                                    batch_size=_CLONE_BATCH_SIZE, **kwargs):
         """Synthesize one prompt, returning EOS evidence for every clip."""

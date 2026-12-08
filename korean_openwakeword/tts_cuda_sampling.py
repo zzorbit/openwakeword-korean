@@ -8,28 +8,6 @@ import torch
 import torch.nn.functional as F
 
 
-def apply_repetition_penalty(
-    logits: torch.Tensor,
-    token_history: torch.Tensor,
-    repetition_penalty: float,
-) -> torch.Tensor:
-    """Apply repetition penalty to logits in-place and return them.
-
-    Args:
-        logits: Tensor shaped [1, 1, vocab] or [1, vocab].
-        token_history: 1-D tensor of previously generated token ids.
-        repetition_penalty: HF-style repetition penalty (>1.0).
-    """
-    if repetition_penalty == 1.0 or token_history.numel() == 0:
-        return logits
-    unique_toks = token_history.unique()
-    tok_logits = logits[..., unique_toks]
-    logits[..., unique_toks] = torch.where(
-        tok_logits > 0, tok_logits / repetition_penalty, tok_logits * repetition_penalty
-    )
-    return logits
-
-
 def sample_logits(
     logits: torch.Tensor,
     *,

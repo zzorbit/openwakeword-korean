@@ -8,7 +8,7 @@ import stat
 
 
 ROOT_FILES = (
-    "pyproject.toml", "MANIFEST.in", "README.md", "FEATURES.md", "PLANS.md", "LICENSE",
+    "pyproject.toml", "MANIFEST.in", "README.md", "AGENTS.md", "FEATURES.md", "PLANS.md", "LICENSE",
     "THIRD_PARTY_NOTICES.md", "plan.md", "CHANGELOG.md", "pytest.ini", ".gitignore",
 )
 GUIDES = (

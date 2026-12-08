@@ -167,7 +167,7 @@ def test_eight_row_oom_allows_the_already_qualified_four_row_fallback(tmp_path, 
         return run(kwargs, limit, accelerated=accelerated)
 
     monkeypatch.setattr(runtime, "_run_batch", fail_wide)
-    assert runtime.generate_short_clone_wide_batch(batch_seed=814, expected_reuses=30, text="보라야",
+    assert runtime.generate_short_clone_batch(batch_size=8, batch_seed=814, expected_reuses=30, text="보라야",
                                                   language="Korean", voice_clone_prompt=prompt) is None
     assert runtime._disabled_batch_sizes == {8} and 4 in runtime._batch_graphs
     assert generate(runtime, prompt)
@@ -179,8 +179,8 @@ def test_eight_row_qualification_preserves_pcm_endings_and_four_row_replay(tmp_p
     before_cpu, before_cuda = torch.get_rng_state(), gpu_rng.get_state()
     fourth = generate(runtime, prompt)
     inputs = {"text": "보라야", "language": "Korean", "voice_clone_prompt": prompt}
-    first = runtime.generate_short_clone_wide_batch(batch_seed=814, expected_reuses=30, **inputs)
-    second = runtime.generate_short_clone_wide_batch(batch_seed=814, expected_reuses=30, **inputs)
+    first = runtime.generate_short_clone_batch(batch_size=8, batch_seed=814, expected_reuses=30, **inputs)
+    second = runtime.generate_short_clone_batch(batch_size=8, batch_seed=814, expected_reuses=30, **inputs)
     assert len(first[0]) == len(first[3]) == 8 and first[1:] == second[1:]
     assert all(np.array_equal(before, after) for before, after in zip(first[0], second[0], strict=True))
     assert set(runtime._batch_graphs) == {4, 8}
@@ -197,7 +197,7 @@ def test_wide_capture_respects_headroom_without_running_a_wide_eager_probe(tmp_p
     gib = 1024**3
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda index: (gib + gib // 2, 24 * gib))
     prompt = [object()]
-    assert runtime.generate_short_clone_wide_batch(batch_seed=814, expected_reuses=30, text="보라야",
+    assert runtime.generate_short_clone_batch(batch_size=8, batch_seed=814, expected_reuses=30, text="보라야",
                                                   language="Korean", voice_clone_prompt=prompt) is None
     assert not timeline
     assert runtime.report["batch_qualifications"][-1]["capture_budget"]["required_headroom_bytes"] == 2 * gib

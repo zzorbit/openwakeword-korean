@@ -1,12 +1,8 @@
 """One complete review queue, automatic keep after listening, server-side saving."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
-import json
 
 from .common import digest, identity, now, read_json, read_rows, resolved, write_json, snapshot_json
 from .project import load_project
-from .web_page import render_page_config
 
 
 PLAY_STARTED_POLICY = "play_started_default_keep_v1"
@@ -195,68 +191,3 @@ def apply_pool_review(project, queue, source_manifest, decisions, policy_approve
         output="review/evidence/pool_admission_" + identity(record) + ".json")
     write_json(root / "review" / "pool_save_receipt.json", result)
     return result
-
-
-def serve_review(project, queue, kind="pilot", port=8790, pool_manifest=None):
-    root, config = load_project(project)
-    queue = Path(queue).resolve()
-    rows = read_rows(queue)
-    if not rows:
-        raise ValueError("Empty review queue")
-    snapshot = digest(queue)
-    if pool_manifest is not None and kind != "content":
-        raise ValueError("Whole-pool policy is only for content review")
-    pool_manifest = Path(pool_manifest).resolve() if pool_manifest is not None else None
-    pool_snapshot = digest(pool_manifest) if pool_manifest is not None else None
-    purpose = "합성 참조 음색이 자연스러운 한국어이며 서로 충분히 다른지 확인합니다." if kind == "references" else f"대량 생성 전에 '{config['wakeword']}' 단독 호출이 명확하고 불필요한 말이 없는지 확인합니다."
-    if kind == "content":
-        purpose = f"비호출·증강 자료의 내용 범주와 사용 적합성을 확인합니다. '{config['wakeword']}' 호출이 들리거나 자료가 깨졌으면 폐기합니다."
-    payload = {"purpose": purpose, "wakeword": config["wakeword"], "queue_sha256": snapshot,
-        "items": [{"id": r["sample_id"], "text": r.get("text", r.get("category", "비호출 자료")),
-                   "instruction": r.get("review_instruction"), "group": r.get("review_group"), "audio": f"/audio/{i}"} for i, r in enumerate(rows)]}
-    if pool_manifest is not None:
-        sources = read_rows(pool_manifest)
-        payload.update(purpose="새 유사어·소음·울림 자료의 대표 음원을 확인합니다. 이미 생성한 호출어를 다시 검수하는 작업이 아닙니다.",
-            policy_review=True, source_count=len(sources),
-            policy_text=f"대표 {len(rows)}개 청취와 출처·기술 검사에 근거해 전체 {len(sources):,}개 자료 묶음을 학습에 사용하는 데 동의합니다. 나머지를 모두 들었다는 뜻은 아닙니다.")
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            path = urlparse(self.path).path
-            if path == "/":
-                from importlib.resources import files
-                template = (files("korean_openwakeword") / "resources" / "review.html").read_text(encoding="utf-8")
-                body = render_page_config(template).encode("utf-8")
-                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers(); self.wfile.write(body)
-            elif path == "/queue":
-                self.send_response(200); self.send_header("Content-Type", "application/json; charset=utf-8"); self.end_headers(); self.wfile.write(json.dumps(payload, ensure_ascii=False).encode())
-            elif path.startswith("/audio/"):
-                try:
-                    index = int(path.split("/")[-1])
-                    if not 0 <= index < len(rows):
-                        raise ValueError("Bad index")
-                    source = resolved(root, rows[index]["path"])
-                    if digest(source) != rows[index]["sha256"]:
-                        raise ValueError("Changed audio")
-                    self.send_response(200); self.send_header("Content-Type", "audio/wav"); self.send_header("Content-Length", str(source.stat().st_size)); self.end_headers()
-                    with source.open("rb") as f:
-                        __import__("shutil").copyfileobj(f, self.wfile)
-                except (ValueError, IndexError):
-                    self.send_error(404)
-            else:
-                self.send_error(404)
-        def do_POST(self):
-            try:
-                if self.headers.get("Origin") not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
-                    raise ValueError("Review saving requires the local review page's Origin")
-                if urlparse(self.path).path != "/save" or digest(queue) != snapshot or (pool_manifest is not None and digest(pool_manifest) != pool_snapshot):
-                    raise ValueError("Queue changed or unsupported route")
-                if int(self.headers.get("Content-Length", "0")) > 1000000:
-                    raise ValueError("Review response too large")
-                submitted = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                result = (apply_pool_review(project, queue, pool_manifest, submitted["decisions"], submitted.get("policy_approved"))
-                          if pool_manifest is not None else apply_review(project, queue, submitted, kind))
-                self.send_response(200); self.send_header("Content-Type", "application/json; charset=utf-8"); self.end_headers(); self.wfile.write(json.dumps(result, ensure_ascii=False).encode())
-            except (ValueError, KeyError) as e:
-                self.send_response(400); self.end_headers(); self.wfile.write(str(e).encode())
-    print(f"Review: http://127.0.0.1:{port}/ · {len(rows)} items · saves directly to {root / 'review'}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

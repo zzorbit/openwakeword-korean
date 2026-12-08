@@ -19,7 +19,7 @@ def render_page_config(template, config=None):
     marker = "<!--KOWW_PAGE_CONFIG-->"
     if template.count(marker) != 1:
         raise ValueError("Page requires one configuration slot")
-    # Standalone review serves a single HTML page with its shared assets inline.
+    # Keep the viewport gate and listening controls with standalone and embedded pages.
     resources = files("korean_openwakeword") / "resources"
     for name in ("desktop_layout.css", "audio_listening.css"):
         tag = f'<link rel="stylesheet" href="/{name}">'

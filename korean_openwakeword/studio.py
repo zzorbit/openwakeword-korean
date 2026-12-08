@@ -270,9 +270,15 @@ def _execution_contract(*, legacy_reference_review=False, legacy_reference_dispa
     paths = [p for p in sorted(root.glob("*.py")) if p.name not in presentation]
     paths += sorted((root / "resources").glob("*.json"))
     bindings = {p.relative_to(root).as_posix(): digest(p) for p in paths}
-    for name, (cleaned, previous) in _UNUSED_CODE_COMPATIBLE_DIGESTS.items():
-        if bindings.get(name) == cleaned:
-            bindings[name] = previous
+    for name, aliases in _UNUSED_CODE_COMPATIBLE_DIGESTS.items():
+        if bindings.get(name) in aliases:
+            bindings[name] = aliases[bindings[name]]
+    # Keep the archived receipt identities of retired modules in the same
+    # newline form as the source checkout. No code is loaded from these entries.
+    crlf = b"\r\n" in (root / "common.py").read_bytes()
+    for name, previous in _RETIRED_CODE_DIGESTS.items():
+        if name not in bindings:
+            bindings[name] = previous[crlf]
     if all(bindings.get(name) == value for name, value in _EVALUATION_TIME_BATCHED_DIGESTS.items()):
         # The audited CUDA subroute keeps frame words, scoring options and
         # checkpoint binding. Only new runs report its dispatch evidence.
@@ -416,24 +422,72 @@ _EVALUATION_RECOVERY_COMPATIBLE_STAGES = {
 # These exact edits remove uncalled code or unused bindings. Restore their
 # input fingerprints before applying the existing stage compatibility rules.
 _UNUSED_CODE_COMPATIBLE_DIGESTS = {
-    "assets.py": ("186159763efbacf6a88f56e2050d20fcf7d1a6d02ba433de43fb563af64e35e8",
-                  "d07b18024bdabab61067da2cabacb9a3852492c6d6b70c8a6271f69a101d0fb4"),
-    "audio.py": ("4891c4974f62ff7f160919990fc0c60160ebc19be186bc8b54d8a787dbbc9aa4",
-                 "fa9aef8dd14860f8bbfb851908d6692453e8fcb49b48bc81daa59feb4d3f28ad"),
-    "calibration.py": ("96bebc18e80b54b578583a3ca756ff014e410f2fedc58f3fd12c395e3fcd6843",
-                       "115b06565ac381ca6a38e8defbcc23274b76e0ad8b80dbbe71146ac730cfe57a"),
-    "evaluate.py": ("b787ea2de595170ca8a889f7bf40a05b468ce70002580bd9e864bd4b9034bee6",
-                    "bea58b3e18cb8a5d392e2879a3137ba87ae8754c2c3f5c74066b16db1c052de3"),
-    "events.py": ("ded1fa9f965fa2d2eb7543227fc429beae126e1ea14c57239726589797bd168e",
-                  "e3b6ffb6934651654fcd8c5cd5fba70e7573819c50269491eac122ada777b3f0"),
-    "project.py": ("5ed9bd97f21de17267749a954cf0f64d8920f466e4f081ed1dee54ffa094d185",
-                   "9137623aaa0d92a58b731329f032b96f48fade4d8bc4666e99b689ec38aa6334"),
-    "reference_candidates.py": ("651021cda4cb1e6addbda92fdd6fa0d85a65d7a738cb4673de9cb025f45f91a3",
-                                "6658a73a718e1decdb9afc655f69cdb90237f3f08d87eb53f9241a35ed855be4"),
-    "storage.py": ("61375d3bf0549238160282e25a05fbd8d7d5eeead4118acfca476d9540205dca",
-                   "f77414af2351dec226fa80a224d7d6a5c26d6e4228371d3ca3e5303213f3620d"),
-    "studio_data.py": ("7b8c28565172b7e4b3cc916ae465af1be95961e9172387cdb37bf3e07a496ac0",
-                       "e599b676b830bf0794338e663eed2543ee10a9a83bbd69926a4fb75f213ece5a"),
+    "assets.py": {
+        "186159763efbacf6a88f56e2050d20fcf7d1a6d02ba433de43fb563af64e35e8":
+            "d07b18024bdabab61067da2cabacb9a3852492c6d6b70c8a6271f69a101d0fb4",
+    },
+    "audio.py": {
+        "4891c4974f62ff7f160919990fc0c60160ebc19be186bc8b54d8a787dbbc9aa4":
+            "fa9aef8dd14860f8bbfb851908d6692453e8fcb49b48bc81daa59feb4d3f28ad",
+    },
+    "calibration.py": {
+        "96bebc18e80b54b578583a3ca756ff014e410f2fedc58f3fd12c395e3fcd6843":
+            "115b06565ac381ca6a38e8defbcc23274b76e0ad8b80dbbe71146ac730cfe57a",
+    },
+    "evaluate.py": {
+        "b787ea2de595170ca8a889f7bf40a05b468ce70002580bd9e864bd4b9034bee6":
+            "bea58b3e18cb8a5d392e2879a3137ba87ae8754c2c3f5c74066b16db1c052de3",
+    },
+    "events.py": {
+        "ded1fa9f965fa2d2eb7543227fc429beae126e1ea14c57239726589797bd168e":
+            "e3b6ffb6934651654fcd8c5cd5fba70e7573819c50269491eac122ada777b3f0",
+    },
+    "project.py": {
+        "5ed9bd97f21de17267749a954cf0f64d8920f466e4f081ed1dee54ffa094d185":
+            "9137623aaa0d92a58b731329f032b96f48fade4d8bc4666e99b689ec38aa6334",
+    },
+    "reference_candidates.py": {
+        "651021cda4cb1e6addbda92fdd6fa0d85a65d7a738cb4673de9cb025f45f91a3":
+            "6658a73a718e1decdb9afc655f69cdb90237f3f08d87eb53f9241a35ed855be4",
+    },
+    "review.py": {
+        "d3520a2a1b617af6fd20e7050e58ec6c3cba8331be871e2a070c1622d9a3453f":
+            "dab2e227af74ba3cbf43c12caa5c937d1756c91bbcfd84932e904d5335eecef3",
+        "8e2cad7717c17c73f33aa8f6d97994e90c9fd7e95d4576d6b9518402c73f37e0":
+            "2c434ccbd2b900458e72dff7bc058ba46e6ae2a63f28f5d050d401550648c8b4",
+    },
+    "storage.py": {
+        "61375d3bf0549238160282e25a05fbd8d7d5eeead4118acfca476d9540205dca":
+            "f77414af2351dec226fa80a224d7d6a5c26d6e4228371d3ca3e5303213f3620d",
+    },
+    "studio_data.py": {
+        "7b8c28565172b7e4b3cc916ae465af1be95961e9172387cdb37bf3e07a496ac0":
+            "e599b676b830bf0794338e663eed2543ee10a9a83bbd69926a4fb75f213ece5a",
+    },
+    "tts_cuda_sampling.py": {
+        "ff656c107c18eb7da8cb76b83482e2ad9bca6f16a23e0dac2015e496c6a71cff":
+            "4184ba015571751bd1769a2252c5e3d67ba9d587e9d180ebc141b31c0ba317f3",
+        "7aea2cc491014fc952b3b6ef7a50e82301a37690272c3f875792f74ef82a83a0":
+            "fb66181a8db91076346adf7b0e6d0f2c06c339365d5c466bf056fcb28ac837ed",
+    },
+    "tts_runtime.py": {
+        "a7df8693a3f6055af951d6bdf89bbbf3926fc3c4e6a7fe50a3629c25735aa685":
+            "efd9735f51b7753a4345d32300ce08f167905f3ac66c0f9fda4ed8c6278fd9b0",
+        "31ad5149bcf8763cf8ca9f617d2d881e1351982038c34607d3b828d9143dfb47":
+            "6056ca01f1d21b0508c6c0026eb3bbb2c11347f441601c87f0296d93c3868fd5",
+    },
+}
+
+# Archive-only identifiers for the uncalled terminal setup and download controller.
+_RETIRED_CODE_DIGESTS = {
+    "download_control.py": (
+        "a4d2e8c06054c4a7d32c7b7f88015b603fb9a30a2617dbfff206dbf8e22cecb7",
+        "b6ef63a0b85b44aabc37b7c16de3da2d9b315cbb327faa6b75d7eb61ead1e981",
+    ),
+    "setup.py": (
+        "6e2e994826f14400d7402d15b9c579c3443bb6877264f0a940abdd445b2b3e5f",
+        "782f7f307b9ebd9fd08a722b6025ecd3959485a000327f15e68a6bfba7982eac",
+    ),
 }
 
 
