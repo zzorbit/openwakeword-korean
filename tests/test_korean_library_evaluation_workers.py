@@ -47,6 +47,9 @@ def test_interrupted_journal_reuses_only_committed_frames_in_original_order(tmp_
     _add(resumed, 32)
     expected.append(_add(resumed, 33))
     resumed.publish_scores()
+    resumed.close()
+    resumed = EvaluationJournal(tmp_path, "same-input-hashes", offsets, ["a", "b"], resume=True)
+    assert resumed.resumed_sessions == 34
     resumed.publish_clips()
     assert (tmp_path / "clips.json").read_text(encoding="utf-8") == json.dumps(resumed.clips, ensure_ascii=False, indent=2) + "\n"
     with np.load(tmp_path / "scores.npz") as cache:
@@ -56,6 +59,31 @@ def test_interrupted_journal_reuses_only_committed_frames_in_original_order(tmp_
     write_json(tmp_path / "receipt.json", {"completed": True})
     resumed.discard_completed_work()
     assert not (tmp_path / "_evaluation_work").exists()
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_publish_scores_preserves_already_committed_cuda_checkpoint(tmp_path, monkeypatch, resume):
+    args = (tmp_path, "cuda-inputs", [0, 2, 4], ["a", "b"])
+    journal = EvaluationJournal(*args, checkpoint_every=None)
+    expected = [_add(journal, index) for index in range(2)]
+    journal.record_gpu_dispatch({"method": "framewise_cuda", "reason": "short_session"})
+    journal.commit()
+    checkpoint_bytes = journal.state_path.read_bytes()
+    clips_bytes = journal.journal_path.read_bytes()
+    if resume:
+        journal.close()
+        journal = EvaluationJournal(*args, resume=True, checkpoint_every=None)
+    try:
+        monkeypatch.setattr(journal, "commit", lambda: pytest.fail("Checkpoint already committed"))
+        journal.publish_scores()
+        assert journal.state_path.read_bytes() == checkpoint_bytes
+        assert journal.journal_path.read_bytes() == clips_bytes
+        with np.load(tmp_path / "scores.npz") as cache:
+            assert np.array_equal(cache["scores"].view(np.uint32), np.concatenate(expected).view(np.uint32))
+            assert cache["offsets"].tolist() == args[2]
+            assert cache["model_ids"].tolist() == args[3]
+    finally:
+        journal.close()
 
 
 def test_resume_rejects_changed_model_or_manifest_binding(tmp_path):

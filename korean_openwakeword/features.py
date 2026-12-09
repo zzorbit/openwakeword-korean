@@ -1,11 +1,12 @@
 """Deterministic N×R cache with explicit counts, journal and exact resume."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from functools import lru_cache
 import hashlib
 import json
 import os
 import time
-from itertools import islice
+from itertools import groupby, islice
 from pathlib import Path
 import numpy as np
 from scipy.signal import fftconvolve
@@ -15,7 +16,7 @@ from .checkpoint_io import write_checkpoint_json
 from .common import (digest, host_memory_headroom, identity, iter_rows, now, read_json, resolved,
                      windows_job_commit_headroom, write_json, writer_lock)
 from .data import audit_project, rows_for, validate_admission, seek_audio, source_key
-from .streaming import VerifiedAudioFiles, manifest_index
+from .streaming import ManifestIndex, VerifiedAudioFiles, manifest_index
 from .project import load_project
 from .storage import project_storage
 from .task_progress import emit as report_task_progress
@@ -27,6 +28,11 @@ MIN_NOISE_RMS = 1e-8
 FEATURE_SCAN_BLOCK_BYTES = 8 * 1024 * 1024
 _POSITIVE_WINDOW_CACHE_SIZE = 16
 _POSITIVE_WINDOW_HEADROOM = 32 * 1024 * 1024
+_AUGMENTATION_MAX_WORKERS = 2
+_AUGMENTATION_HOST_RESERVE = 64 * 1024 * 1024
+_JOURNAL_MEMORY_MAX_ROWS = 4096
+_JOURNAL_MEMORY_MAX_BYTES = 1024 * 1024
+_JOURNAL_MEMORY_HEADROOM = 32 * 1024 * 1024
 # The previous writer used identical augmentation and frontend math.
 _PRIOR_FEATURE_WRITERS = {
     "f86b59f800747b10e0a1b87abfe4f2313a6fccbcc1606937a06e7e396d0322b6",
@@ -95,21 +101,56 @@ def _resume_feature_journal(journal, checkpoint, array, contract_sha, pause_requ
     return rows, offset, hasher
 
 
-def _prepared_feature_batches(items, prepare, batch_size, workers, pause_requested):
+def _augmentation_worker_plan(frontend, remaining, batch_size, rounds, clip_size):
+    from .resource_limits import available_cpu_count, available_host_bytes
+
+    cpus = available_cpu_count()
+    headroom = available_host_bytes()
+    cuda = frontend.get("provider") == "CUDAExecutionProvider"
+    frontend_threads = 1 if cuda else frontend.get("cpu_threads", 2)
+    # The queued batch keeps PCM and row descriptions alive. Each worker may
+    # concurrently decode/resample and hold temporary FFT and mixing arrays.
+    prefetched_bytes = min(batch_size, remaining) * (clip_size * 2 + 4096)
+    bytes_per_worker = clip_size * 8 * 64
+    host_limit = 1 if headroom is None else max(
+        1, (headroom - _AUGMENTATION_HOST_RESERVE - prefetched_bytes) // bytes_per_worker)
+    limits = {"worker_cap": _AUGMENTATION_MAX_WORKERS,
+              "cpu_affinity": max(1, cpus - frontend_threads),
+              "host_headroom": host_limit,
+              "source_groups": max(1, min((remaining + rounds - 1) // rounds, (batch_size + rounds - 1) // rounds))}
+    workers = min(limits.values())
+    return {"workers": workers, "strategy": "ordered_prefetch" if workers > 1 else "serial",
+            "limited_by": [name for name, limit in limits.items() if limit == workers],
+            "available_cpus": cpus, "frontend_threads": frontend_threads,
+            "available_host_bytes": headroom, "host_reserve_bytes": _AUGMENTATION_HOST_RESERVE,
+            "prefetched_batch_bytes": prefetched_bytes if workers > 1 else 0,
+            "allowance_per_worker_bytes": bytes_per_worker}
+
+
+def _prepared_feature_batches(items, prepare, batch_size, workers, pause_requested, *, rounds=1):
     """Keep one bounded batch queued while the current batch is embedded."""
     if workers == 1:
         while (batch := list(islice(items, batch_size))):
             _check_feature_pause(pause_requested)
             yield [prepare(item) for item in batch]
         return
+    def prepare_group(group):
+        return [prepare(item) for item in group]
+
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="feature-audio") as executor:
+        def submit_batch():
+            # One worker handles adjacent rounds of a source so repeated
+            # windows can reuse the same prepared audio without duplicate reads.
+            return [executor.submit(prepare_group, list(group)) for _, group in groupby(
+                islice(items, batch_size), key=lambda item: item[0] // rounds)]
+
         pending = []
         try:
-            pending = [executor.submit(prepare, item) for item in islice(items, batch_size)]
+            pending = submit_batch()
             while pending:
                 _check_feature_pause(pause_requested)
-                ready = [future.result() for future in pending]
-                pending = [executor.submit(prepare, item) for item in islice(items, batch_size)]
+                ready = [item for future in pending for item in future.result()]
+                pending = submit_batch()
                 yield ready
         finally:
             for future in pending:
@@ -472,12 +513,14 @@ def build_features(project, role, output=None, rounds=None, batch_size=32, smoke
                                     materials["noise"], materials["rir"], noise_index, positive_window=positive_window, size=size)
             return samples, {"feature_row": index, **info}
 
-        workers = 2 if frontend.identity.get("provider") == "CUDAExecutionProvider" else 1
+        preparation = _augmentation_worker_plan(frontend.identity, expected - start, batch_size, rounds, size)
+        workers = preparation["workers"]
         timings = dict(audio_wait=0.0, frontend=0.0, checkpoint=0.0)
         ready_at = time.perf_counter()
         committed = start
         with path.open("r+b") as feature_file, journal.open("ab") as journal_file:
-            for batch in _prepared_feature_batches(items_to_prepare(), prepare, batch_size, workers, pause_requested):
+            for batch in _prepared_feature_batches(items_to_prepare(), prepare, batch_size, workers, pause_requested,
+                                                   rounds=rounds):
                 stamp = time.perf_counter()
                 timings["audio_wait"] += stamp - ready_at
                 samples, rows = zip(*batch)
@@ -521,7 +564,8 @@ def build_features(project, role, output=None, rounds=None, batch_size=32, smoke
             "unique_source_hours": audit["pools"][pool]["unique_source_hours"], "smoke_test_only": smoke,
             "source_time_scope": "Union of declared parent coordinates where supplied; caption offsets are not sample-exact original alignment",
             "elapsed_this_invocation_s": time.perf_counter() - started,
-            "extraction_pipeline": {"augmentation_workers": workers, "elapsed_seconds": timings,
+            "extraction_pipeline": {"augmentation_workers": workers, "augmentation_preparation": preparation,
+                                    "elapsed_seconds": timings,
                                     **({"positive_source_reads": source_reads} if source_reads else {})},
             "created_at": now(),
             "quality_review": "accepted" if not smoke else "unapproved_smoke_only"}
@@ -611,12 +655,30 @@ def _round_error(entries, count, rounds):
     return None
 
 
+@contextmanager
+def _feature_journal_index(directory, journal, meta):
+    """Use the same SQLite uniqueness index without a scratch file for small journals."""
+    if (meta.get("journal_layout") == "source_then_round_v1"
+            and meta["feature_rows"] <= _JOURNAL_MEMORY_MAX_ROWS
+            and journal.stat().st_size <= _JOURNAL_MEMORY_MAX_BYTES):
+        from .resource_limits import available_host_bytes
+
+        headroom = available_host_bytes()
+        if headroom is not None and headroom >= _JOURNAL_MEMORY_HEADROOM:
+            index = ManifestIndex(":memory:")
+            with closing(index.db):
+                yield index
+            return
+    with manifest_index(directory) as index:
+        yield index
+
+
 def _verify_journal(directory, meta, pause_requested=None):
     """Check old interleaved journals and new ordered journals without full lists."""
     journal = directory / "augmentation.jsonl"
     count, order_valid, error = 0, True, None
-    rounds = meta["rounds"]
-    with manifest_index(directory) as index:
+    rounds, expected_rows = meta["rounds"], meta["feature_rows"]
+    with _feature_journal_index(directory, journal, meta) as index:
         if meta.get("journal_layout") == "source_then_round_v1":
             current, entries, group_count = None, [], 0
 
@@ -629,6 +691,8 @@ def _verify_journal(directory, meta, pause_requested=None):
             for position, row in enumerate(iter_rows(journal)):
                 if position % 512 == 0:
                     _check_feature_pause(pause_requested)
+                if position >= expected_rows:
+                    raise ValueError("Actual output is not N×rounds")
                 count += 1
                 order_valid = order_valid and row["feature_row"] == position
                 sample = row["sample_id"]
@@ -664,7 +728,7 @@ def _verify_journal(directory, meta, pause_requested=None):
                 error = _round_error(entries, group_count, rounds)
                 if error:
                     break
-    if count != meta["feature_rows"] or meta["feature_rows"] != meta["original_count"] * rounds:
+    if count != expected_rows or expected_rows != meta["original_count"] * rounds:
         raise ValueError("Actual output is not N×rounds")
     if not order_valid:
         raise ValueError("Feature order changed")

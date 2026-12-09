@@ -227,6 +227,18 @@ def _set_torch_worker_backend(environment, state):
     environment["KOWW_STUDIO_TORCH_BACKEND"] = _STUDIO_GPU_BACKEND
 
 
+def _stage_worker_python(environment):
+    """Keep the virtualenv while exposing the Studio process's Windows Job limits."""
+    if sys.platform == "win32" and sys.implementation.name == "cpython" and sys.prefix != sys.base_prefix:
+        base = getattr(sys, "_base_executable", None)
+        if base and base != sys.executable and Path(base).is_file():
+            # CPython's Windows venv redirector adds an inner Job without the
+            # resource limits inherited from Studio. Reuse its venv marker.
+            environment["__PYVENV_LAUNCHER__"] = sys.executable
+            return base
+    return sys.executable
+
+
 def _elapsed(start):
     try:
         return max(0, time.time() - datetime.fromisoformat(start).timestamp())
@@ -270,6 +282,11 @@ def _execution_contract(*, legacy_reference_review=False, legacy_reference_dispa
     paths = [p for p in sorted(root.glob("*.py")) if p.name not in presentation]
     paths += sorted((root / "resources").glob("*.json"))
     bindings = {p.relative_to(root).as_posix(): digest(p) for p in paths}
+    if bindings.get("resource_limits.py") in _RESOURCE_LIMITS_DIGESTS:
+        # The checked host limits change allocation and read order only.
+        bindings.pop("resource_limits.py")
+        for name, aliases in _RESOURCE_DISPATCH_COMPATIBLE_DIGESTS.items():
+            bindings[name] = aliases.get(bindings[name], bindings[name])
     for name, aliases in _UNUSED_CODE_COMPATIBLE_DIGESTS.items():
         if bindings.get(name) in aliases:
             bindings[name] = aliases[bindings[name]]
@@ -925,7 +942,63 @@ _CONTEXT_WRITER_COMPATIBLE_DIGESTS = {
 }
 
 
+_RESOURCE_LIMITS_DIGESTS = {
+    "c044cf351f39651ec001b4c437c221f6127df21782e2e78a192024163308c9dc",
+    "6b176d42ebdf589284a53a4e8646ef753023f99af753039314218d86183b7a82",
+}
+
+# Link reviewed resource dispatch versions to their baseline. Unknown source
+# revisions continue to require an audit before reusing calculation receipts.
+_RESOURCE_DISPATCH_COMPATIBLE_DIGESTS = {
+    "evaluation_workers.py": {
+        "8078ad9ee41aee960c612c9d63c5f3a0c3517bc8cb46b6b685c88292346449a6":
+            "140197b75447538f98c9334d293daa029102f987f1e695566ff6820c769db809",
+        "80f0c9b204cc6acf2b3f62c9103280846249c409d7129247aebb520ae55a8476":
+            "78916d1675b70647809925b1dcae4fada54327e5a2c871321709d348247c3bab",
+    },
+    "features.py": {
+        "d76ccf1aa40022baab0e26b77629f092708efa0e9e747b1aa5d162e55d37d751":
+            "211808571b1fd656d2b8b6a5c2e3069402060f0ce99877191c9b63556a1ba4c9",
+        "82c043b4178cc6180644e15c9a13386d2d66cda7e1696aaf1ae5f68d72fec74e":
+            "2a9cb8afe02032fa0bfc53a13b73febedea342ed4ecee3012be2efbbb92dab20",
+        "dac77d0543dd96635da7f27d18f176dc58869124996585ae0aefc9bd45f16a68":
+            "211808571b1fd656d2b8b6a5c2e3069402060f0ce99877191c9b63556a1ba4c9",
+        "6bb9777a6def84ace0dad7a5f846ae591bba0d7b8a9834a76eebabd90b9bca63":
+            "2a9cb8afe02032fa0bfc53a13b73febedea342ed4ecee3012be2efbbb92dab20",
+    },
+    "gpu_evaluation.py": {
+        "c3095537146c6abb26f147c438cee1d537e95ef11ee6f38e01152411e912b8d9":
+            "107b1c38f7bddb109f6f34b2059050340cfa8d1b7e89417cc518ec1b051f8eb8",
+        "eab9cafd759e21e8b2047c66939368bc667d4ee3b95816c73453e0a21d66a1f6":
+            "ee5d983484963667909108bc5c529441ee27fb52b5998b3e3eb706d87eea9a5f",
+        "3582367c2114a489b013cf4a85cab19241237f7b61e54aee29b8cc44345ea385":
+            "107b1c38f7bddb109f6f34b2059050340cfa8d1b7e89417cc518ec1b051f8eb8",
+        "2f75720acc2accba0ee4c3b9e3d7eae2ac1ee9604a597eb9ad4df08032c59151":
+            "ee5d983484963667909108bc5c529441ee27fb52b5998b3e3eb706d87eea9a5f",
+    },
+    "train.py": {
+        "a4c61d3e176943b9fd7d87801acf240be3d12249b8574460b7244109bc299a4e":
+            "7015eff22d87265cc3c6f0562978bcebab1294832ad548f670206d09f9c2fb1c",
+        "0b2a7ed575ecf0e4b350a4118cfbfb6bb84946f3b7807fc21509b14aebb9e046":
+            "bf886a0e6a9ed12b9da83c0e50c517490dd07d0606d0cd28b1f4d9922369dcd8",
+        "7886526c1a00293d12b1d6d4131fa5f677159968685e700e70f1be1cc3cf6e04":
+            "7015eff22d87265cc3c6f0562978bcebab1294832ad548f670206d09f9c2fb1c",
+        "46a6c63dd6f5588a2510bc0793625dde71beb24da82ca30de2a6005b060c83dc":
+            "bf886a0e6a9ed12b9da83c0e50c517490dd07d0606d0cd28b1f4d9922369dcd8",
+    },
+    "tts_runtime.py": {
+        "3772b22e5dd7d04547b9a430f2c1ee82a13a52b25251815a31b0973791ea5cdd":
+            "31ad5149bcf8763cf8ca9f617d2d881e1351982038c34607d3b828d9143dfb47",
+        "578ab6d0b0bc9e8435dcb7422b9d32ed77289e9104cb940b13b986e8fa0ed883":
+            "a7df8693a3f6055af951d6bdf89bbbf3926fc3c4e6a7fe50a3629c25735aa685",
+    },
+}
+
+
 def _compute_dispatch_compatible_digest(name, sha256, *, context_frames=16):
+    resource_alias = _RESOURCE_DISPATCH_COMPATIBLE_DIGESTS.get(name, {}).get(sha256)
+    if resource_alias and digest(Path(__file__).with_name("resource_limits.py")) in _RESOURCE_LIMITS_DIGESTS:
+        sha256 = resource_alias
     # Preserve exact on-disk writer formats without projecting the workflow
     # execution fingerprint of a release that changes computation elsewhere.
     aliases = _CONTEXT_WRITER_COMPATIBLE_DIGESTS.get(name, {}).get(sha256)
@@ -3072,7 +3145,8 @@ class StudioManager:
         environment["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
         log_path = task_dir / "output.log"
         with log_path.open("ab") as log:
-            child = self._popen([sys.executable, "-m", "korean_openwakeword.studio_worker", "--request", str(task_dir / "request.json")],
+            child = self._popen([_stage_worker_python(environment), "-m", "korean_openwakeword.studio_worker",
+                                 "--request", str(task_dir / "request.json")],
                                 stdout=log, stderr=subprocess.STDOUT, cwd=Path(state["project"]).parent,
                                 env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         creation = process_identity(child.pid)
@@ -4396,7 +4470,8 @@ class StudioManager:
         if worker is None:
             log_path = directory / "output.log"
             with log_path.open("ab") as log:
-                child = self._popen([sys.executable, "-m", "korean_openwakeword.studio_worker", "--reference-review-worker"],
+                child = self._popen([_stage_worker_python(environment), "-m", "korean_openwakeword.studio_worker",
+                                     "--reference-review-worker"],
                                     stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, cwd=root, env=environment,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             worker = self._reference_worker = {"key": key, "child": child, "log": log_path}
@@ -4622,7 +4697,8 @@ class StudioManager:
             _set_torch_worker_backend(environment, state)
             environment["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
             with log_path.open("ab") as log:
-                child = self._popen([sys.executable, "-m", "korean_openwakeword.studio_worker", "--reference-preparation", str(request_path)],
+                child = self._popen([_stage_worker_python(environment), "-m", "korean_openwakeword.studio_worker",
+                                     "--reference-preparation", str(request_path)],
                     stdout=log, stderr=subprocess.STDOUT, cwd=root, env=environment,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self._children[task_id] = child

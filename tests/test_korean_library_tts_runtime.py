@@ -630,9 +630,9 @@ def test_cpu_model_retains_original_path_without_cuda_rng_access(tmp_path, monke
 
 
 def test_cpu_threads_follow_process_and_blas_limits(monkeypatch):
-    monkeypatch.setattr(tts_runtime.os, "process_cpu_count", lambda: 8, raising=False)
-    if hasattr(tts_runtime.os, "sched_getaffinity"):
-        monkeypatch.setattr(tts_runtime.os, "sched_getaffinity", lambda pid: range(4))
+    from korean_openwakeword import resource_limits
+
+    monkeypatch.setattr(resource_limits, "available_cpu_count", lambda: 4)
     monkeypatch.setenv("OMP_NUM_THREADS", "3,2")
     monkeypatch.setenv("MKL_NUM_THREADS", "broken")
     assert tts_runtime._cpu_thread_budget(12) == 3

@@ -4,13 +4,14 @@ The reference verify_cache below is frozen from canonical features.py SHA
 2633af416d421e41bff36874b87a1220b6785008693bcab30664ae01db6c1d8a.
 """
 from pathlib import Path
+import json
 import os
 import struct
 
 import numpy as np
 import pytest
 
-from korean_openwakeword import features
+from korean_openwakeword import features, resource_limits
 from korean_openwakeword.common import digest, read_json, read_rows, resolved, write_json
 
 
@@ -73,6 +74,51 @@ def update_payload_sha(directory, path):
     meta = read_json(directory / "metadata.json")
     meta["feature_sha256"] = digest(path)
     write_json(directory / "metadata.json", meta)
+
+
+@pytest.mark.parametrize("route", ["memory", "legacy", "rows", "bytes", "low_room", "unknown_room"])
+def test_feature_journal_index_respects_storage_and_memory_bounds(tmp_path, monkeypatch, route):
+    directory, _, metadata = cache(tmp_path, np.ones((3, 16, 96), np.float32))
+    if route != "legacy":
+        metadata["journal_layout"] = "source_then_round_v1"
+        write_json(directory / "metadata.json", metadata)
+    if route == "rows":
+        monkeypatch.setattr(features, "_JOURNAL_MEMORY_MAX_ROWS", metadata["feature_rows"] - 1)
+    if route == "bytes":
+        journal_size = (directory / "augmentation.jsonl").stat().st_size
+        monkeypatch.setattr(features, "_JOURNAL_MEMORY_MAX_BYTES", journal_size - 1)
+    headroom = {"low_room": 1, "unknown_room": None}.get(route, features._JOURNAL_MEMORY_HEADROOM)
+    monkeypatch.setattr(resource_limits, "available_host_bytes", lambda: headroom)
+    original_index, opened = features.ManifestIndex, []
+
+    def record_index(path):
+        opened.append(path)
+        return original_index(path)
+
+    monkeypatch.setattr(features, "ManifestIndex", record_index)
+    assert features.verify_cache(directory) == metadata
+    assert opened == ([":memory:"] if route == "memory" else [])
+
+
+@pytest.mark.parametrize("headroom", [0, 64 * 1024 * 1024])
+@pytest.mark.parametrize("count_changed", [False, True])
+def test_rehashed_journal_with_invalid_feature_order_or_count_is_rejected(
+        tmp_path, monkeypatch, headroom, count_changed):
+    directory, _, metadata = cache(tmp_path, np.ones((3, 16, 96), np.float32))
+    journal = directory / "augmentation.jsonl"
+    rows = read_rows(journal)
+    if count_changed:
+        rows.append({**rows[0], "feature_row": len(rows), "sample_id": "extra"})
+        error = "Actual output is not N×rounds"
+    else:
+        rows[0]["feature_row"] = 1
+        error = "Feature order changed"
+    journal.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    metadata.update(journal_layout="source_then_round_v1", journal_sha256=digest(journal))
+    write_json(directory / "metadata.json", metadata)
+    monkeypatch.setattr(resource_limits, "available_host_bytes", lambda: headroom)
+    with pytest.raises(ValueError, match=error):
+        features.verify_cache(directory)
 
 
 @pytest.mark.parametrize("route", ["fused", "verified", "fortran"])

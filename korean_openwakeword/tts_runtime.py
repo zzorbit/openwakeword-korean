@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from functools import lru_cache
-import os
 from pathlib import Path
 import time
 from types import MethodType
@@ -16,6 +15,7 @@ from weakref import WeakMethod
 import numpy as np
 from .common import digest, now, write_json, identity
 from .project import load_project
+from .resource_limits import native_cpu_threads
 from .task_progress import emit
 
 
@@ -134,14 +134,7 @@ def _same_batch_audio(expected, actual, limit):
 
 
 def _cpu_thread_budget(requested):
-    process_cpu_count = getattr(os, "process_cpu_count", os.cpu_count)
-    available = process_cpu_count() or 1
-    if hasattr(os, "sched_getaffinity"):
-        available = min(available, len(os.sched_getaffinity(0)))
-    # A process can have a smaller thread allowance than its visible cores.
-    caps = (os.environ.get(name, "").partition(",")[0].strip()
-            for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"))
-    return min(requested, available, *(int(cap) for cap in caps if cap.isascii() and cap.isdecimal() and int(cap)))
+    return native_cpu_threads(requested)
 
 
 def _cache_tokenization(model):

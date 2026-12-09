@@ -19,6 +19,7 @@ from .common import windows_job_commit_headroom as _windows_job_commit_headroom
 from .checkpoint_io import publish_checkpoint, write_checkpoint_json
 from .features import FeatureGenerationPaused, verify_cache
 from .project import BATCH, LEGACY_BATCH, training_batch, load_project, workload_summary
+from .resource_limits import available_host_bytes, native_cpu_threads
 from .storage import project_storage
 
 
@@ -464,27 +465,37 @@ class InputDelivery:
         ordered = sorted((role for role in pools if role not in self.cached
                           and (role != "generic_negative" or self.generic_prefix is None)),
                          key=lambda r: pools[r].nbytes, reverse=True)
-        remaining, cache_bytes = budget, 0
+        selected = []
+        remaining = budget
         for role in ordered:
             if pools[role].nbytes <= remaining:
-                cache_bytes += pools[role].nbytes
+                selected.append(role)
                 remaining -= pools[role].nbytes
+        cache_bytes = budget - remaining
         copied_bytes = 0
+        allocation_failures = set()
         if cache_bytes:
             _report_training_progress("gpu_cache_loading", "학습 자료를 GPU에 준비", 0, cache_bytes, "bytes")
-        for role in ordered:
+        for role in selected:
             array = pools[role]
-            if array.nbytes <= budget:
-                cached = torch.empty(array.shape, dtype=torch.float16 if array.dtype == np.float16 else torch.float32, device=device)
-                for i in range(0, len(array), 4096):
-                    if pause_requested is not None and pause_requested():
-                        raise TrainingPaused("모델 학습을 일시정지했습니다.")
-                    block = np.array(array[i:i + 4096], copy=True)
-                    cached[i:i + len(block)].copy_(torch.from_numpy(block))
-                    copied_bytes += block.nbytes
-                    _report_training_progress("gpu_cache_loading", "학습 자료를 GPU에 준비", copied_bytes, cache_bytes, "bytes")
-                self.cached[role] = cached
-                budget -= array.nbytes
+            try:
+                cached = torch.empty(array.shape, dtype=torch.float16 if array.dtype == np.float16 else torch.float32,
+                                     device=device)
+            except torch.cuda.OutOfMemoryError:
+                # Another process can claim free VRAM after the admission check.
+                # The original verified array is still available for ordered reads.
+                allocation_failures.add(role)
+                cache_bytes -= array.nbytes
+                _report_training_progress("gpu_cache_loading", "학습 자료를 GPU에 준비", copied_bytes, cache_bytes, "bytes")
+                continue
+            for i in range(0, len(array), 4096):
+                if pause_requested is not None and pause_requested():
+                    raise TrainingPaused("모델 학습을 일시정지했습니다.")
+                block = np.array(array[i:i + 4096], copy=True)
+                cached[i:i + len(block)].copy_(torch.from_numpy(block))
+                copied_bytes += block.nbytes
+                _report_training_progress("gpu_cache_loading", "학습 자료를 GPU에 준비", copied_bytes, cache_bytes, "bytes")
+            self.cached[role] = cached
         self.report = {r: {"mode": "GPU_pool_cache" if r in self.cached else "CPU_mmap_gather",
                           "rows": len(a), "storage_bytes": a.nbytes} for r, a in pools.items()}
         self.ordered_mmap_roles = {
@@ -498,8 +509,22 @@ class InputDelivery:
             self.report["generic_negative"]["cache_preparation"] = "verification_stream"
             if self.generic_prefix is not None:
                 self.report["generic_negative"].update(mode="GPU_prefix_cache_mmap", cached_rows=preloaded_rows)
+        for role in allocation_failures:
+            self.report[role]["cache_fallback"] = "cuda_allocation_failed"
         if self.cache_plan is not None:
-            self.cache_plan["selected_cache_bytes"] = preloaded_bytes + cache_bytes
+            self.cache_plan["selected_cache_bytes"] = preloaded_bytes + copied_bytes
+        self._coalesce_mmap = False
+        self._mmap_labels = None
+        if (device.startswith("cuda") and not self.cached and self.generic_prefix is None and len(pools) > 1
+                and all(isinstance(array, np.memmap) for array in pools.values())
+                and len({array.shape[1:] for array in pools.values()}) == 1):
+            # Allow the assembled batch, role gathers and the one queued next batch.
+            shape = next(iter(pools.values())).shape[1:]
+            staging_bytes = 4 * sum(self.batch_counts.values()) * math.prod(shape) * np.dtype(np.float32).itemsize
+            if staging_bytes <= 128 * 1024**2 and (available_host_bytes() or 0) >= staging_bytes + 64 * 1024**2:
+                self._coalesce_mmap = True
+                for row in self.report.values():
+                    row["transfer"] = "one_copy_per_batch"
 
     @property
     def uses_read_ahead(self):
@@ -515,6 +540,8 @@ class InputDelivery:
         return np.asarray(array[indices], dtype=np.float32)
 
     def read_uncached(self, indices):
+        if self._coalesce_mmap:
+            return np.concatenate([self._read_rows(role, indices[role]) for role in self.batch_counts])
         return {role: self._read_rows(role, self._uncached_indices(role, indices[role]))
                 for role in self.batch_counts if role not in self.cached}
 
@@ -525,6 +552,13 @@ class InputDelivery:
 
     def batch(self, indices, prepared=None):
         import torch
+        if self._coalesce_mmap:
+            if self._mmap_labels is None:
+                labels = np.concatenate([np.full((count, 1), role == "positive", dtype=np.float32)
+                                         for role, count in self.batch_counts.items()])
+                self._mmap_labels = torch.from_numpy(labels).to(self.device)
+            inputs = self.read_uncached(indices) if prepared is None else prepared
+            return torch.from_numpy(inputs).to(self.device), self._mmap_labels
         groups = {}
         for role, count in self.batch_counts.items():
             if role in self.cached:
@@ -693,7 +727,10 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise ValueError("CUDA requested but unavailable; install CUDA PyTorch or explicitly select CPU")
-    torch.set_num_threads(settings["cpu_threads"])
+    cpu_threads = settings["cpu_threads"]
+    if device.startswith("cuda"):
+        cpu_threads = native_cpu_threads(cpu_threads)
+    torch.set_num_threads(cpu_threads)
     apply_backend(settings["backend"])
     torch.manual_seed(seed); random.seed(seed); np.random.seed(seed)
     if torch.cuda.is_available():
@@ -814,6 +851,7 @@ def _train_member(config, root, metadata, pools, seed, output, smoke, resume,
             "input_delivery_reuse": delivery_reuse,
             "input_read_ahead_batches": int(bool(getattr(delivery, "uses_read_ahead", False))),
             "device": device, "compute_precision": "float32 with recorded backend; no AMP",
+            "cpu_threads": cpu_threads,
             "step_execution": update.report,
             "elapsed_this_invocation_s": time.perf_counter() - started,
             "onnx_max_absolute_export_error": float(np.max(np.abs(actual - expected))), "completed_at": now()}

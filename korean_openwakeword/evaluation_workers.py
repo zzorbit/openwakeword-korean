@@ -386,7 +386,8 @@ class EvaluationJournal:
                            "group_count": 1})
 
     def publish_scores(self):
-        self.commit()
+        if self.committed_sessions != len(self.clips):
+            self.commit()
         temporary = self.work / "publishing_scores.npz"
         np.savez_compressed(temporary, scores=self.scores, offsets=np.asarray(self.offsets, dtype=np.int64),
                             model_ids=np.asarray(self.model_ids))

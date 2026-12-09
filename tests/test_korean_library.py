@@ -9,7 +9,7 @@ import soundfile as sf
 from korean_openwakeword.common import digest, identity, read_json, write_json
 from korean_openwakeword.project import create_project, load_project, BATCH
 from korean_openwakeword.runtime import WakeWordDetector, sample_bundle, verify_bundle
-from korean_openwakeword.features import build_features, compare_rounds, verify_cache
+from korean_openwakeword.features import FeatureGenerationPaused, build_features, compare_rounds, verify_cache
 from korean_openwakeword.train import PoolSampler, train, build_classifier
 
 
@@ -80,6 +80,60 @@ def test_round_counts_nested_and_immutable(project):
         build_features(project, "positive", rounds=1, frontend=StubFrontend(), smoke=True)
     meta = build_features(project, "positive", rounds=1, frontend=StubFrontend(), smoke=True, resume=True)
     assert meta["feature_rows"] == 3
+
+
+def test_feature_preparation_dispatch_preserves_batch_order_and_bytes(tmp_path, monkeypatch):
+    from korean_openwakeword import resource_limits
+
+    project = create_project(tmp_path / "newword", "보라야", "bora", positive_originals=3)
+    root, config = load_project(project)
+    config["augmentation"].update(clean_probability=1, moderate_probability=0, rir_probability=0)
+    write_json(project, config)
+    rows = []
+    for index in range(3):
+        path = root / "data" / f"positive_{index}.wav"
+        wave(path, index + 1)
+        rows.append({"sample_id": f"positive_{index}", "source_id": f"qwen:{index}", "split": "train",
+                     "path": path.relative_to(root).as_posix(), "sha256": digest(path), "speech": True,
+                     "provenance": "qwen_tts", "human_reference_used": False, "text": "보라야",
+                     "voice_family_id": f"train_voice_{index}", "call_start_s": 0, "call_end_s": 1})
+    (root / config["manifests"]["positive_train"]).write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+    monkeypatch.setattr(resource_limits, "available_host_bytes", lambda: 2**30)
+    monkeypatch.setattr(resource_limits, "available_cpu_count", lambda: 2)
+    serial_dir = root / "features" / "serial"
+    serial = build_features(project, "positive", output=serial_dir, rounds=5, batch_size=7,
+                            frontend=StubFrontend(), smoke=True)
+    assert serial["extraction_pipeline"]["augmentation_workers"] == 1
+    assert serial["extraction_pipeline"]["augmentation_preparation"]["limited_by"] == ["cpu_affinity"]
+
+    monkeypatch.setattr(resource_limits, "available_cpu_count", lambda: 8)
+    parallel_dir = root / "features" / "parallel"
+    parallel = build_features(project, "positive", output=parallel_dir, rounds=5, batch_size=7,
+                              frontend=StubFrontend(), smoke=True)
+    assert parallel["extraction_pipeline"]["augmentation_workers"] == 2
+    assert parallel["extraction_pipeline"]["augmentation_preparation"]["limited_by"] == ["worker_cap", "source_groups"]
+    for name in ("augmentation.jsonl", "features.npy", "contract.json"):
+        assert (parallel_dir / name).read_bytes() == (serial_dir / name).read_bytes()
+
+    monkeypatch.setattr(resource_limits, "available_host_bytes", lambda: 2**20)
+    limited = build_features(project, "positive", output=root / "features" / "limited", rounds=5, batch_size=7,
+                             frontend=StubFrontend(), smoke=True)
+    assert limited["extraction_pipeline"]["augmentation_preparation"]["limited_by"] == ["host_headroom"]
+    assert limited["journal_sha256"] == serial["journal_sha256"]
+
+    resume_dir = root / "features" / "interrupted"
+    checkpoint = resume_dir / "augmentation_checkpoint.json"
+    with pytest.raises(FeatureGenerationPaused):
+        build_features(project, "positive", output=resume_dir, rounds=5, batch_size=7,
+                       frontend=StubFrontend(), smoke=True, pause_requested=checkpoint.is_file)
+    assert read_json(checkpoint)["rows"] == 7
+    monkeypatch.setattr(resource_limits, "available_host_bytes", lambda: 2**30)
+    resumed = build_features(project, "positive", output=resume_dir, rounds=5, batch_size=7,
+                             frontend=StubFrontend(), smoke=True, resume=True)
+    assert resumed["extraction_pipeline"]["augmentation_workers"] == 2
+    assert resumed["journal_sha256"] == serial["journal_sha256"]
+    assert resumed["feature_sha256"] == serial["feature_sha256"]
 
 
 def test_formal_training_refuses_unreviewed(project):

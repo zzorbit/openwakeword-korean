@@ -4,7 +4,7 @@ The portable bundle and its original frontend remain unchanged. A derived mel
 graph prevents independent sessions from sharing the original global dB floor.
 CUDA FP32 is a separately qualified backend, not bitwise CPU arithmetic.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 import hashlib
 import os
@@ -16,12 +16,13 @@ import time
 import numpy as np
 import soundfile as sf
 
-from .common import bound_file, digest
+from .common import digest
 from .evaluation_backend import CUDA_SCORING_PROTOCOL
 from .evaluation_workers import replay_session_scores
 from .frontend import PINNED_ASSETS
 from .gpu_evaluation_embedding import (EMBEDDING_TILE, MINIMUM_TIMELINE_FRAMES, identical_embeddings,
     qualify_headroom, qualify_runtime, singleton_embeddings)
+from .resource_limits import available_host_bytes
 from .runtime import bundle_candidates, verify_bundle
 from .task_progress import activity as report_activity
 from .training_context import DEFAULT_FEATURE_FRAMES, feature_frames
@@ -29,6 +30,11 @@ from .training_context import DEFAULT_FEATURE_FRAMES, feature_frames
 _RUNTIME_ENVIRONMENT_LOCK = threading.RLock()
 GPU_MAX_PCM_BYTES = 512 * 1024 ** 2
 _PCM_FRAME_BYTES = 1280 * 2
+_HOST_PCM_RESERVE = 2 * 1024 ** 3
+_STREAM_BUFFER_RESERVE = 64 * 1024 ** 2
+_STREAM_BUFFER_LIMIT = 8 * 1024 ** 2
+_STREAM_BUFFER_MAX_FRAMES = 32
+_STREAM_BUFFER_MIN_FRAMES = 4
 
 
 @contextmanager
@@ -216,7 +222,7 @@ class _GpuBatchScorer:
             self.last_group_dispatch["reason"] = "short_session"
         return self._score_framewise(pcms, optimize_tail=True)
 
-    def _score_single_timeline(self, pcm, start, count, mels, features, progress):
+    def _score_single_timeline(self, pcm, start, count, mels, features, scores, progress):
         # Consume the accumulated histories without mutating them. When a
         # preflight or later tile fails, the framewise loop resumes at start.
         if self.embedding_qualification is None:
@@ -228,7 +234,7 @@ class _GpuBatchScorer:
             evidence["resources"] = resources
         self.last_group_dispatch.update(reason=reason, qualification=evidence)
         if reason != "resources_matched":
-            return None
+            return False
 
         mel_name = self.mel.get_inputs()[0].name
         embedding_name = self.embedding.get_inputs()[0].name
@@ -238,7 +244,6 @@ class _GpuBatchScorer:
             return np.asarray(self.embedding.run(None, {embedding_name: windows})[0])
 
         features = features[-16:]
-        scores = np.empty((count - start, 4), dtype=np.float32)
         windows = np.empty((EMBEDDING_TILE, 76, 32, 1), dtype=np.float32)
         for first in range(start, count, EMBEDDING_TILE):
             stop = min(first + EMBEDDING_TILE, count)
@@ -258,11 +263,11 @@ class _GpuBatchScorer:
                     # A larger tile can fail while one-row calls still fit.
                     self.last_group_dispatch.update(method="framewise_cuda", reason="embedding_tile_execution_failed")
                     evidence["error_type"] = type(error).__name__
-                    return None
+                    return False
                 if (embedded.dtype != np.float32 or embedded.ndim < 2 or embedded.shape[0] != EMBEDDING_TILE
                         or embedded.size != EMBEDDING_TILE * 96 or not np.isfinite(embedded).all()):
                     self.last_group_dispatch.update(method="framewise_cuda", reason="embedding_tile_invalid_output")
-                    return None
+                    return False
                 if first == start:
                     reference = singleton_embeddings(embed, tile)
                     agreed = identical_embeddings(reference, embedded)
@@ -270,7 +275,7 @@ class _GpuBatchScorer:
                         "windows_sha256": hashlib.sha256(tile.tobytes()).hexdigest()}
                     if not agreed:
                         self.last_group_dispatch["reason"] = "embedding_tile_bit_mismatch"
-                        return None
+                        return False
                     embedded = reference
             else:
                 # Preserve singleton arithmetic for the unqualified tail size.
@@ -285,14 +290,14 @@ class _GpuBatchScorer:
                     members.fill(0)
                 scores[index - start, 3] = (np.float64(members[0]) + np.float64(members[1]) + np.float64(members[2])) / 3
             progress(stop - start)
-        return scores
+        return True
 
     def _score_framewise(self, pcms, *, optimize_tail=False):
         frames = self.context_frames
         mels = [np.ones((76, 32)) for _ in pcms]
         features = [self.initial_features.copy() for _ in pcms]
-        results = [[] for _ in pcms]
         lengths = [len(pcm) // 1280 for pcm in pcms]
+        results = [np.empty((length, 4), dtype=np.float32) for length in lengths]
         longest = max(lengths, default=0)
         survivor, tail_start = None, None
         if optimize_tail and longest:
@@ -318,16 +323,14 @@ class _GpuBatchScorer:
             if t == tail_start:
                 self.last_group_dispatch.update(tail_start_frame=t, tail_frame_count=longest - t,
                                                 survivor_group_index=survivor)
-                tail = self._score_single_timeline(pcms[survivor], t, longest, mels[survivor], features[survivor],
-                    lambda done: progress(completed_frames + done, "긴 음원 GPU 시간 창 연산 중"))
-                if tail is not None:
+                if self._score_single_timeline(pcms[survivor], t, longest, mels[survivor], features[survivor],
+                        results[survivor][t:],
+                        lambda done: progress(completed_frames + done, "긴 음원 GPU 시간 창 연산 중")):
                     reason = "qualified_single_timeline" if len(pcms) == 1 else "qualified_single_timeline_tail"
                     self.last_group_dispatch.update(method="time_batched_embedding_cuda", reason=reason)
-                    prefix = [np.asarray(values, dtype=np.float32).reshape(-1, 4) for values in results]
-                    prefix[survivor] = np.concatenate((prefix[survivor], tail)) if t else tail
-                    return prefix
+                    return results
             end = (t + 1) * 1280
-            active = [index for index, pcm in enumerate(pcms) if end <= len(pcm)]
+            active = [index for index, length in enumerate(lengths) if t < length]
             raw = np.stack([pcms[index][max(0, end - 1760):end] for index in active]).astype(np.float32)
             mel = self.mel.run(None, {self.mel.get_inputs()[0].name: raw})[0]
             mel = np.asarray(mel).reshape(len(active), -1, 32) / 10 + 2
@@ -351,11 +354,11 @@ class _GpuBatchScorer:
                      + values[:, 2].astype(np.float64)) / 3).astype(np.float32)
             values = np.column_stack((values, mean))
             for slot, index in enumerate(active):
-                results[index].append(values[slot])
+                results[index][t] = values[slot]
             completed_frames += len(active)
             if long_batch and (t % 32 == 31 or completed_frames == total_frames):
                 progress(completed_frames, "긴 음원 GPU 묶음 계산 중")
-        return [np.asarray(values, dtype=np.float32).reshape(-1, 4) for values in results]
+        return results
 
 
 def _fits_group(count, cached_bytes, pcm_bytes, batch_size, max_audio_bytes):
@@ -381,19 +384,71 @@ def gpu_scoring_group_start(offsets, start, batch_size, max_audio_bytes=GPU_MAX_
 
 
 class _StreamPcm:
-    """Read the current GPU frame window from a long file on demand."""
-    def __init__(self, audio, frames):
+    """Serve GPU frame windows from a bounded decoded block of a verified WAV."""
+    def __init__(self, audio, frames, *, buffer_samples=0, stats=None):
         self.audio, self.samples = audio, frames * 1280
+        self.buffer_samples, self.stats = buffer_samples, stats
+        self._block, self._start = None, 0
 
     def __len__(self):
         return self.samples
 
-    def __getitem__(self, span):
-        self.audio.seek(span.start)
-        window = self.audio.read(span.stop - span.start, dtype="int16")
-        if len(window) != span.stop - span.start:
+    def _read(self, start, stop):
+        began = time.perf_counter()
+        self.audio.seek(start)
+        samples = self.audio.read(stop - start, dtype="int16")
+        if len(samples) != stop - start:
             raise ValueError("GPU evaluation audio changed during streaming")
-        return window
+        if self.stats is not None:
+            self.stats["stream_read_calls"] += 1
+            self.stats["stream_read_wall_seconds"] += time.perf_counter() - began
+        return samples
+
+    def __getitem__(self, span):
+        start, stop = span.start, span.stop
+        if not self.buffer_samples or stop - start > self.buffer_samples:
+            return self._read(start, stop)
+        if self._block is None or start < self._start or stop > self._start + len(self._block):
+            self._block = None
+            self._start = start
+            self._block = self._read(start, min(self.samples, start + self.buffer_samples))
+            self._block.flags.writeable = False
+        return self._block[start - self._start:stop - self._start]
+
+
+def _file_identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@contextmanager
+def _open_stream_pcm(path, sha256, samples, *, buffer_samples=0, stats=None):
+    path = Path(path)
+    path_before = _file_identity(path.stat())
+    with path.open("rb") as source:
+        source_before = _file_identity(os.fstat(source.fileno()))
+        if hashlib.file_digest(source, "sha256").hexdigest() != sha256:
+            raise ValueError(f"GPU evaluation streamed input changed before scoring: {path}")
+        source.seek(0)
+        # Read the same opened file that was verified, even if its path is replaced.
+        with sf.SoundFile(source) as audio:
+            if (audio.samplerate, audio.channels, audio.subtype, audio.frames) != (16000, 1, "PCM_16", samples):
+                raise ValueError(f"GPU evaluation streamed input format changed: {path}")
+            yield _StreamPcm(audio, samples // 1280, buffer_samples=buffer_samples, stats=stats)
+        if (_file_identity(os.fstat(source.fileno())) != source_before
+                or _file_identity(path.stat()) != path_before):
+            raise ValueError(f"GPU evaluation streamed input changed during scoring: {path}")
+
+
+def _pcm_storage_budget(group_limit):
+    available = available_host_bytes()
+    # Leave space for the caller and the CUDA runtime's host allocations.
+    budget = min(group_limit, GPU_MAX_PCM_BYTES, max(0, ((available or 0) - _HOST_PCM_RESERVE) // 4))
+    stream_buffer_limit = min(group_limit, _STREAM_BUFFER_LIMIT,
+                              max(0, ((available or 0) - _STREAM_BUFFER_RESERVE) // 4))
+    return {"available_host_bytes": available, "reserved_host_bytes": _HOST_PCM_RESERVE,
+            "cache_limit_bytes": budget, "stream_buffer_limit_bytes": stream_buffer_limit,
+            "reason": ("host_headroom_unavailable" if available is None else
+                       "host_headroom" if budget < min(group_limit, GPU_MAX_PCM_BYTES) else "group_limit")}
 
 
 def score_gpu_sessions(bundle, model_ids, items, *, batch_size=128, qualification=None,
@@ -410,13 +465,34 @@ def score_gpu_sessions(bundle, model_ids, items, *, batch_size=128, qualificatio
     stats.update({"qualification": deepcopy(qualification), "batch_size": batch_size,
         "max_audio_bytes": max_audio_bytes, "gpu_sessions": 0, "gpu_frames": 0,
         "gpu_streamed_sessions": 0, "gpu_batches": 0, "maximum_cached_pcm_bytes": 0,
+        "maximum_stream_buffer_bytes": 0, "stream_read_calls": 0, "stream_read_wall_seconds": 0.0,
         "gpu_scoring_wall_seconds": 0.0, "pcm_read_wall_seconds": 0.0, "metric_replay_wall_seconds": 0.0})
     scorer = _GpuBatchScorer(bundle, model_ids, stats)
+    pcm_storage = _pcm_storage_budget(max_audio_bytes)
+    stats["pcm_storage"] = pcm_storage
 
     def flush(batch):
-        before = time.perf_counter()
-        values = scorer.score_batch([pcm for _, _, _, pcm, _ in batch])
-        stats["gpu_scoring_wall_seconds"] += time.perf_counter() - before
+        streamed = sum(pcm is None for _, _, _, pcm, _ in batch)
+        buffer_frames = min(_STREAM_BUFFER_MAX_FRAMES,
+                            pcm_storage["stream_buffer_limit_bytes"] // (max(1, streamed) * _PCM_FRAME_BYTES))
+        buffer_samples = buffer_frames * 1280 if buffer_frames >= _STREAM_BUFFER_MIN_FRAMES else 0
+        buffered_bytes = sum(min(buffer_samples, samples // 1280 * 1280) * 2
+                             for _, _, _, pcm, samples in batch if pcm is None)
+        stats["maximum_stream_buffer_bytes"] = max(stats["maximum_stream_buffer_bytes"], buffered_bytes)
+        with ExitStack() as stack:
+            pcms = []
+            for _, row, path, pcm, samples in batch:
+                if pcm is None:
+                    before = time.perf_counter()
+                    pcm = stack.enter_context(_open_stream_pcm(path, row["sha256"], samples,
+                                                              buffer_samples=buffer_samples, stats=stats))
+                    stats["pcm_read_wall_seconds"] += time.perf_counter() - before
+                pcms.append(pcm)
+            before = time.perf_counter()
+            values = scorer.score_batch(pcms)
+            stats["gpu_scoring_wall_seconds"] += time.perf_counter() - before
+        # All streamed inputs are checked again before publishing any group score.
+        stats["gpu_streamed_sessions"] += streamed
         if len(values) != len(batch):
             raise ValueError("GPU batch returned a different number of sessions")
         stats["gpu_batches"] += 1
@@ -426,8 +502,8 @@ def score_gpu_sessions(bundle, model_ids, items, *, batch_size=128, qualificatio
         if "survivor_group_index" in decision:
             decision["survivor_session_index"] = batch[decision["survivor_group_index"]][0]
         stats["last_group_dispatch"] = decision
-        for (index, row, path, pcm, audio_samples), scores in zip(batch, values):
-            if (scores.dtype != np.float32 or scores.shape != (len(pcm) // 1280, len(model_ids))
+        for (index, row, path, _, audio_samples), scores in zip(batch, values):
+            if (scores.dtype != np.float32 or scores.shape != (audio_samples // 1280, len(model_ids))
                     or not np.isfinite(scores).all() or (scores < 0).any() or (scores > 1).any()):
                 raise ValueError("GPU evaluation scores have invalid shape, precision or values")
             if index < emit_from:
@@ -446,7 +522,7 @@ def score_gpu_sessions(bundle, model_ids, items, *, batch_size=128, qualificatio
             stats["elapsed_wall_seconds"] = time.perf_counter() - began
             yield index, clip, scores
 
-    batch, cached_bytes = [], 0
+    batch, group_bytes, cached_bytes = [], 0, 0
     previous_index = None
     try:
         for index, row, path in items:
@@ -458,35 +534,27 @@ def score_gpu_sessions(bundle, model_ids, items, *, batch_size=128, qualificatio
                 raise ValueError("GPU evaluation inputs must already be mono16kHz PCM16")
             frames = info.frames // 1280
             pcm_bytes = frames * _PCM_FRAME_BYTES
-            if batch and not _fits_group(len(batch), cached_bytes, pcm_bytes, batch_size, max_audio_bytes):
+            if batch and not _fits_group(len(batch), group_bytes, pcm_bytes, batch_size, max_audio_bytes):
                 yield from flush(batch)
                 if on_group_complete is not None:
                     on_group_complete()
-                batch, cached_bytes = [], 0
+                batch, group_bytes, cached_bytes = [], 0, 0
             if pcm_bytes > max_audio_bytes:
-                # Check a streamed input again before its scores can be committed.
-                path = Path(path).resolve()
-                before_stat = path.stat()
-                file_identity = lambda value: (value.st_dev, value.st_ino, value.st_size,
-                                               value.st_mtime_ns, value.st_ctime_ns)
-                bound_file(path.parent, {"path": str(path), "sha256": row["sha256"]})
-                with sf.SoundFile(path) as audio:
-                    group_scores = list(flush([(index, row, path, _StreamPcm(audio, frames), audio.frames)]))
-                if file_identity(path.stat()) != file_identity(before_stat):
-                    raise ValueError("GPU evaluation streamed input changed during scoring")
-                stats["gpu_streamed_sessions"] += 1
-                yield from group_scores
+                yield from flush([(index, row, Path(path).resolve(), None, info.frames)])
                 if on_group_complete is not None:
                     on_group_complete()
                 continue
-            before = time.perf_counter()
-            pcm, rate = sf.read(path, frames=frames * 1280, dtype="int16")
-            stats["pcm_read_wall_seconds"] += time.perf_counter() - before
-            if rate != 16000 or pcm.ndim != 1 or len(pcm) != frames * 1280:
-                raise ValueError("GPU evaluation input changed during PCM caching")
+            pcm = None
+            if cached_bytes + pcm_bytes <= pcm_storage["cache_limit_bytes"]:
+                before = time.perf_counter()
+                pcm, rate = sf.read(path, frames=frames * 1280, dtype="int16")
+                stats["pcm_read_wall_seconds"] += time.perf_counter() - before
+                if rate != 16000 or pcm.ndim != 1 or len(pcm) != frames * 1280:
+                    raise ValueError("GPU evaluation input changed during PCM caching")
+                cached_bytes += pcm.nbytes
+                stats["maximum_cached_pcm_bytes"] = max(stats["maximum_cached_pcm_bytes"], cached_bytes)
             batch.append((index, row, path, pcm, info.frames))
-            cached_bytes += pcm.nbytes
-            stats["maximum_cached_pcm_bytes"] = max(stats["maximum_cached_pcm_bytes"], cached_bytes)
+            group_bytes += pcm_bytes
         if batch:
             yield from flush(batch)
             if on_group_complete is not None:

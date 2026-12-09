@@ -206,6 +206,30 @@ def test_cuda_generic_prefix_restores_hit_and_miss_draws_in_original_order(tmp_p
             assert torch.count_nonzero(labels).item() == 0
 
 
+def test_coalesced_mmap_transfer_preserves_order_and_labels(tmp_path, monkeypatch):
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for mmap transfer parity")
+    pools = {}
+    for role, values in (("positive", [[1, 2], [3, 4], [5, 6]]), ("generic_negative", [[7, 8], [9, 10], [11, 12]])):
+        path = tmp_path / f"{role}.npy"
+        np.save(path, np.asarray(values, dtype=np.float16))
+        pools[role] = np.load(path, mmap_mode="r", allow_pickle=False)
+    indices = {"positive": np.array([2, 0, 2]), "generic_negative": np.array([1, 0])}
+    batch = {role: len(rows) for role, rows in indices.items()}
+    monkeypatch.setattr(module, "_ORDERED_MMAP_MIN_BYTES", 1)
+    monkeypatch.setattr(module, "available_host_bytes", lambda: 0)
+    reference = module.InputDelivery(pools, "cuda:0", mode="mmap", batch=batch)
+    monkeypatch.setattr(module, "available_host_bytes", lambda: 1024**3)
+    coalesced = module.InputDelivery(pools, "cuda:0", mode="mmap", batch=batch)
+    original = reference.batch(indices)
+    for prepared in (None, coalesced.read_uncached(indices)):
+        actual = coalesced.batch(indices, prepared)
+        assert all(torch.equal(left, right) for left, right in zip(original, actual, strict=True))
+    assert all(row["transfer"] == "one_copy_per_batch" for row in coalesced.report.values())
+
+
 def test_gpu_mmap_read_restores_sampler_order_duplicates_and_dtype(tmp_path, monkeypatch):
     _fake_torch(monkeypatch, 0)
     monkeypatch.setattr(module, "_ORDERED_MMAP_MIN_BYTES", 1)
@@ -240,6 +264,33 @@ def test_gpu_preparation_reports_only_selected_pool_bytes_and_copies_in_original
     assert all(row["total"] == 73600 and row["unit"] == "bytes" for row in records)
     assert all(row["phase"] == "gpu_cache_loading" for row in records)
     assert delivery.report["middle"]["mode"] == "CPU_mmap_gather"
+
+
+def test_gpu_cache_allocation_race_reuses_verified_mmap_pool(tmp_path, monkeypatch):
+    _fake_torch(monkeypatch, 2 * 1024**3 + 1024**2)
+    torch = sys.modules["torch"]
+    native_empty = torch.empty
+
+    class OutOfMemoryError(RuntimeError):
+        pass
+
+    def allocate(shape, **kwargs):
+        if shape[0] == 3:
+            raise OutOfMemoryError("competing device allocation")
+        return native_empty(shape, **kwargs)
+
+    torch.cuda.OutOfMemoryError = OutOfMemoryError
+    torch.empty = allocate
+    large = np.lib.format.open_memmap(tmp_path / "large.npy", "w+", dtype=np.float16, shape=(3, 2))
+    large[:] = [[1, 2], [3, 4], [5, 6]]
+    small = np.ones((2, 2), dtype=np.float32)
+    delivery = module.InputDelivery({"large": large, "small": small}, "cuda:0",
+                                    batch={"large": 2, "small": 1})
+
+    assert list(delivery.cached) == ["small"]
+    assert delivery.cache_plan["selected_cache_bytes"] == small.nbytes
+    assert delivery.report["large"]["cache_fallback"] == "cuda_allocation_failed"
+    assert np.array_equal(delivery.read_uncached({"large": np.array([2, 0])})["large"], [[5, 6], [1, 2]])
 
 
 def test_gpu_cache_budget_accounts_for_the_process_allocator_limit(monkeypatch):

@@ -1983,7 +1983,8 @@ def test_real_worker_subprocess_records_actual_python_identity_and_error_receipt
     environment = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     source = str(Path(studio.__file__).resolve().parent.parent)
     environment["PYTHONPATH"] = source + os.pathsep + environment.get("PYTHONPATH", "")
-    process = subprocess.Popen([sys.executable, "-m", "korean_openwakeword.studio_worker", "--request", str(path)],
+    executable = studio._stage_worker_python(environment)
+    process = subprocess.Popen([executable, "-m", "korean_openwakeword.studio_worker", "--request", str(path)],
         cwd=tmp_path, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
@@ -1997,6 +1998,8 @@ def test_real_worker_subprocess_records_actual_python_identity_and_error_receipt
     assert owner["task_id"] == request["task_id"] and owner["request_sha256"] == digest(path)
     assert type(owner["pid"]) is int and owner["pid"] != os.getpid()
     assert owner["creation_identity"] and type(owner["parent_pid"]) is int
+    if executable != sys.executable:
+        assert owner["pid"] == process.pid
     if owner["pid"] != process.pid:
         # Windows venv python.exe is a launcher; its real child owns the work.
         assert owner["parent_pid"] == process.pid

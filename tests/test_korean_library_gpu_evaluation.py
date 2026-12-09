@@ -353,6 +353,69 @@ def test_audio_memory_budget_reduces_batch_size_without_changing_inputs(monkeypa
     assert all(np.array_equal(scores, values[int(index * 10 + 10)]) for index, _, scores in result)
 
 
+def test_host_pcm_budget_keeps_group_shapes_results_and_resume_boundaries(monkeypatch, tmp_path):
+    values = {marker: _scores([[.1, .2, .3]] * 8) for marker in (10, 20, 30, 40, 50)}
+    module, batches = _fake_scorer(monkeypatch, values)
+    items = [_wave(tmp_path, marker, index=index) for index, marker in enumerate(values)]
+    group_limit = 3 * 8 * 1280 * 2
+    first_file_bytes = 8 * 1280 * 2
+    variants = [(module._HOST_PCM_RESERVE + 4 * group_limit, group_limit, 0),
+                (module._HOST_PCM_RESERVE + 4 * first_file_bytes, first_file_bytes, 3),
+                (None, 0, 5)]
+    expected = None
+    for headroom, pcm_bytes, streams in variants:
+        monkeypatch.setattr(module, "available_host_bytes", lambda: headroom)
+        stats, committed = {}, []
+        actual = list(module.score_gpu_sessions(tmp_path, MODEL_IDS, items, qualification=QUALIFICATION,
+            max_audio_bytes=group_limit, stats=stats, emit_from=1,
+            on_group_complete=lambda: committed.append(stats["last_group_dispatch"].copy())))
+        comparable = [(index, clip, scores.tobytes()) for index, clip, scores in actual]
+        if expected is None:
+            expected = comparable
+        assert comparable == expected
+        assert stats["maximum_cached_pcm_bytes"] == pcm_bytes
+        assert stats["pcm_storage"]["cache_limit_bytes"] == pcm_bytes
+        assert stats["gpu_streamed_sessions"] == streams
+        assert [(group["scored_group_start"], group["scored_group_end"]) for group in committed] == [(0, 3), (3, 5)]
+    assert batches == [[10, 20, 30], [40, 50]] * 3
+
+
+def test_stream_read_ahead_returns_exact_overlapping_windows_across_blocks_and_rewind(tmp_path):
+    from korean_openwakeword.gpu_evaluation import _open_stream_pcm
+
+    frames, tail = 73, 271
+    values = np.random.default_rng(11).integers(-32768, 32768, frames * 1280 + tail, dtype=np.int16)
+    path = tmp_path / "prefetch.wav"
+    sf.write(path, values, 16000, subtype="PCM_16")
+    stats = {"stream_read_calls": 0, "stream_read_wall_seconds": 0.0}
+    with _open_stream_pcm(path, digest(path), len(values), buffer_samples=8 * 1280, stats=stats) as pcm:
+        assert len(pcm) == frames * 1280
+        # A failed timeline optimization may return to an earlier frame.
+        for frame in [*range(frames), 17, 18, 19]:
+            end = (frame + 1) * 1280
+            span = slice(max(0, end - 1760), end)
+            window = pcm[span]
+            assert np.array_equal(window, values[span])
+            assert not window.flags.writeable
+    assert 8 < stats["stream_read_calls"] < 16
+
+
+def test_stream_buffer_divides_its_byte_budget_across_the_existing_group(monkeypatch, tmp_path):
+    values = {marker: _scores([[.1, .2, .3]] * 8) for marker in (10, 20, 30)}
+    module, batches = _fake_scorer(monkeypatch, values)
+    budget = 3 * 5 * module._PCM_FRAME_BYTES
+    monkeypatch.setattr(module, "_STREAM_BUFFER_LIMIT", budget)
+    monkeypatch.setattr(module, "available_host_bytes", lambda: module._HOST_PCM_RESERVE)
+    items = [_wave(tmp_path, marker, index=index) for index, marker in enumerate(values)]
+    stats = {}
+    output = list(module.score_gpu_sessions(tmp_path, MODEL_IDS, items, qualification=QUALIFICATION, stats=stats))
+    assert [index for index, _, _ in output] == [0, 1, 2]
+    assert batches == [[10, 20, 30]]
+    assert stats["gpu_streamed_sessions"] == 3 and stats["stream_read_calls"] == 3
+    assert stats["maximum_cached_pcm_bytes"] == 0
+    assert stats["maximum_stream_buffer_bytes"] == budget
+
+
 def test_long_single_session_streams_through_cuda_without_exceeding_pcm_budget(monkeypatch, tmp_path):
     values = {10: _scores([[.1, .2, .3]] * 8)}
     module, batches = _fake_scorer(monkeypatch, values)
@@ -367,6 +430,7 @@ def test_long_single_session_streams_through_cuda_without_exceeding_pcm_budget(m
 def test_cached_and_streamed_cuda_accept_call_ending_in_partial_frame(monkeypatch, tmp_path):
     values = _scores([[.9, .8, .7]] * 8)
     module, batches = _fake_scorer(monkeypatch, {10: values})
+    monkeypatch.setattr(module, "available_host_bytes", lambda: module._HOST_PCM_RESERVE + 4 * module.GPU_MAX_PCM_BYTES)
     item = _wave(tmp_path, 10, tail=12, kind="positive")
     item[1]["calls"][0]["end_s"] = (8 * 1280 + 10) / 16000
 
@@ -402,6 +466,29 @@ def test_changed_streamed_cuda_input_never_yields_a_committable_session(monkeypa
                       max_audio_bytes=1024):
             published.append(result)
     assert not published
+
+
+def test_changed_adaptive_stream_rejects_entire_group_before_publication(monkeypatch, tmp_path):
+    values = {marker: _scores([[.1, .2, .3]] * 8) for marker in (10, 20)}
+    module, _ = _fake_scorer(monkeypatch, values)
+    monkeypatch.setattr(module, "available_host_bytes", lambda: module._HOST_PCM_RESERVE)
+    items = [_wave(tmp_path, marker, index=index) for index, marker in enumerate(values)]
+    path = items[1][2]
+    original = module._GpuBatchScorer.score_batch
+
+    def changed(scorer, pcms):
+        result = original(scorer, pcms)
+        before = path.stat()
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1000000000))
+        return result
+
+    monkeypatch.setattr(module._GpuBatchScorer, "score_batch", changed)
+    committed = []
+    scores = module.score_gpu_sessions(tmp_path, MODEL_IDS, items, qualification=QUALIFICATION,
+                                        on_group_complete=lambda: committed.append(True))
+    with pytest.raises(ValueError, match="changed during scoring"):
+        next(scores)
+    assert not committed
 
 
 def test_gpu_requires_explicit_numerical_difference_approval_before_loading(monkeypatch, tmp_path):
@@ -638,8 +725,9 @@ def test_explicit_cpu_evaluation_uses_reference_cpu_without_entering_gpu(monkeyp
 
 
 @pytest.mark.skipif(not os.environ.get("KOWW_GPU_QUALIFICATION_BUNDLE"), reason="Explicit isolated CUDA qualification only")
-def test_real_cuda_batch_and_stream_keep_identical_scores_and_inputs():
+def test_real_cuda_batch_and_stream_keep_identical_scores_and_inputs(monkeypatch):
     module = importlib.import_module("korean_openwakeword.gpu_evaluation")
+    monkeypatch.setattr(module, "available_host_bytes", lambda: module._HOST_PCM_RESERVE + 4 * module.GPU_MAX_PCM_BYTES)
     from korean_openwakeword.runtime import bundle_candidates, verify_bundle
     bundle = Path(os.environ["KOWW_GPU_QUALIFICATION_BUNDLE"])
     if source := os.environ.get("KOWW_GPU_QUALIFICATION_MANIFEST"):
@@ -656,16 +744,25 @@ def test_real_cuda_batch_and_stream_keep_identical_scores_and_inputs():
     path = bundle / row["path"]
     bindings = {bundle / item["path"]: item["sha256"] for item in manifest["members"] + manifest["frontend"]}
     bindings[path] = row["sha256"]
-    cached_stats, streamed_stats = {}, {}
+    cached_stats, streamed_stats, buffered_stats = {}, {}, {}
     item = (19450, row, path)
     [(index, cached, cached_scores)] = list(module.score_gpu_sessions(bundle, ids, [item],
         qualification=QUALIFICATION, stats=cached_stats))
     [(streamed_index, streamed, streamed_scores)] = list(module.score_gpu_sessions(bundle, ids, [item],
         qualification=QUALIFICATION, stats=streamed_stats, max_audio_bytes=1))
+    storage_budget = module._pcm_storage_budget
+    monkeypatch.setattr(module, "_pcm_storage_budget",
+                        lambda limit: {**storage_budget(limit), "cache_limit_bytes": 0})
+    [(buffered_index, buffered, buffered_scores)] = list(module.score_gpu_sessions(bundle, ids, [item],
+        qualification=QUALIFICATION, stats=buffered_stats))
 
-    assert index == streamed_index == 19450
-    assert cached_stats["providers"][0] == streamed_stats["providers"][0] == "CUDAExecutionProvider"
-    assert cached_stats["gpu_streamed_sessions"] == 0 and streamed_stats["gpu_streamed_sessions"] == 1
-    assert cached == streamed and cached["evaluation_compute"] == {"backend": "cuda_batch_fp32"}
+    assert index == streamed_index == buffered_index == 19450
+    assert all(stats["providers"][0] == "CUDAExecutionProvider"
+               for stats in (cached_stats, streamed_stats, buffered_stats))
+    assert cached_stats["gpu_streamed_sessions"] == 0
+    assert streamed_stats["gpu_streamed_sessions"] == buffered_stats["gpu_streamed_sessions"] == 1
+    assert streamed_stats["maximum_stream_buffer_bytes"] == 0 < buffered_stats["maximum_stream_buffer_bytes"]
+    assert cached == streamed == buffered and cached["evaluation_compute"] == {"backend": "cuda_batch_fp32"}
     assert np.array_equal(cached_scores.view("u4"), streamed_scores.view("u4"))
+    assert np.array_equal(cached_scores.view("u4"), buffered_scores.view("u4"))
     assert all(digest(path) == sha for path, sha in bindings.items())
