@@ -417,6 +417,15 @@ _DEVELOPMENT_RESULT_COMPATIBLE_STAGES = {
         "ab33a2df3144d492266bdeb4138b7c878f5b58c50560dcf0be4876b5d7c07b49",
 }
 
+# The new branch writes FLAC only for a preset that recorded that format.
+# The checked predecessor still uses the identical WAV recipe and checkpoint.
+_DEVELOPMENT_LEGACY_WAV_STAGES = {
+    "1a0b87cd7705ab2a6bc258d3a0bb4e1cdcd423c372b14ab4b035ba486bb57e66":
+        "0a999d6a940e779d33b6e5c49c2ee6fdedaabb242298f55c49152890389b522e",
+    "35f9a4f734c7e4e7ffcf714e819dc7cdf77b20e3cd05fbe3d782d8e15c559490":
+        "03e631510bf7c82e9986598f2d0c7ce14172008f409209c37127f7ffbbdf6761",
+}
+
 # A corrupt evaluation attempt is preserved and skipped on Studio retry.
 # Valid attempts retain the same scoring and checkpoint binding in every policy.
 _EVALUATION_RECOVERY_COMPATIBLE_STAGES = {
@@ -2482,6 +2491,10 @@ class StudioManager:
                     or previous.get("plan_sha256") != identity(state["plan"])):
                 return blocked("저장된 설정 또는 단계 계약이 달라 자동으로 이관할 수 없습니다. 기존 자료는 보존됩니다.")
             remaining = [entry["id"] for entry in state["plan"][state["index"]:]]
+            legacy_wav = _DEVELOPMENT_LEGACY_WAV_STAGES.get(self._execution_contract["stages"].get("development"))
+            if (legacy_wav and previous.get("stages", {}).get("development") == legacy_wav
+                    and state["settings"].get("development_audio_format", "wav") == "wav"):
+                remaining = [stage for stage in remaining if stage != "development"]
             changed = [stage for stage in remaining if not previous.get("stages", {}).get(stage)
                        or previous["stages"][stage] != self._execution_contract["stages"].get(stage)]
             if changed:
@@ -5344,7 +5357,7 @@ class StudioManager:
             if (not isinstance(storage, dict) or storage.get("mode") != "studio_reference_v1"
                     or provenance_sha is None or not site.is_relative_to(root)):
                 raise ValueError("Unbound Studio result reference metadata")
-            match = re.fullmatch(r"audio/([0-9a-f]{64})\.wav", name)
+            match = re.fullmatch(r"audio/([0-9a-f]{64})(\.wav|\.flac)", name)
             if match is None or query:
                 raise ValueError("Invalid result audio name")
             references = storage.get("references")
@@ -5381,8 +5394,8 @@ class StudioManager:
                 raise ValueError("Result audio is not registered")
             audio = Path(reference["path"]).resolve()
             allowed = (root, self.workspace, Path(state.get("storage_workspace", self.workspace)).resolve())
-            if audio.suffix.lower() != ".wav" or not any(audio.is_relative_to(path) for path in allowed):
-                raise ValueError("Result audio escaped the selected workspace")
+            if audio.suffix.lower() != match[2] or not any(audio.is_relative_to(path) for path in allowed):
+                raise ValueError("Result audio format or selected workspace changed")
             before = audio.stat()
             if not audio.is_file() or digest(audio) != match[1]:
                 raise ValueError("Result audio changed")
@@ -6940,7 +6953,8 @@ def make_studio_server(manager, port=8793):
                 return self.respond({"error": "파일이 없습니다."}, 404)
             # Stream long evaluation WAVs; do not retain them in server RAM.
             self.send_response(200)
-            self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+            kind = "audio/flac" if path.suffix.lower() == ".flac" else mimetypes.guess_type(path.name)[0]
+            self.send_header("Content-Type", kind or "application/octet-stream")
             self.send_header("Content-Length", str(path.stat().st_size))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()

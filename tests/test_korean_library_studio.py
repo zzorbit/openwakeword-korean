@@ -784,6 +784,36 @@ def test_compatibility_blocks_changed_future_computation_but_ignores_completed_s
     assert manager._path(view["id"]).read_bytes() == original
 
 
+@pytest.mark.parametrize("saved_format", [None, "flac"])
+def test_development_format_update_only_rebinds_legacy_wav_projects(manager, monkeypatch, saved_format):
+    from korean_openwakeword import studio
+
+    view = _paused_after_first_stage(manager)
+    project_id = view["id"]
+    state = manager._load(project_id)
+    current = manager._execution_contract["stages"]["development"]
+    monkeypatch.setattr(studio, "_DEVELOPMENT_LEGACY_WAV_STAGES", {current: "verified-wav-predecessor"})
+    state["implementation_id"] = "wav-predecessor"
+    if saved_format is None:
+        state["settings"].pop("development_audio_format")
+    else:
+        state["settings"]["development_audio_format"] = saved_format
+    state["execution_contract"]["settings_sha256"] = identity(state["settings"])
+    state["execution_contract"]["stages"]["development"] = "verified-wav-predecessor"
+    write_json(manager._path(project_id), state)
+    expected = state["settings"].copy()
+
+    if saved_format is None:
+        assert manager.describe(manager._load(project_id))["migration"]["state"] == "available"
+        manager.migrate(project_id)
+        migrated = manager._load(project_id)
+        assert migrated["settings"] == expected
+        assert migrated["history"] == state["history"]
+        assert migrated["execution_contract"]["stages"]["development"] == current
+    else:
+        assert manager.describe(manager._load(project_id))["migration"]["state"] == "blocked"
+
+
 @pytest.mark.parametrize("tamper", ["settings", "plan", "history", "project"])
 def test_compatibility_migration_rejects_changed_inputs_or_history(manager, tamper):
     view = _paused_after_first_stage(manager)

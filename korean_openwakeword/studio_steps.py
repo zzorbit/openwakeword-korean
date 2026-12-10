@@ -117,6 +117,7 @@ def preset_settings(name="check"):
             **{key: policy[key] for key in ("validation_references", "validation_originals", "noise_sections")},
             "evaluation_policy": policy, "batch": dict(BATCH),
             "evaluation_backend": "auto", "gpu_batch_size": 128,
+            "development_audio_format": "flac",
             "gpu_numerical_differences_approved": True,
             "material_acquisition_policy": "automatic_v3",
             "material_review_policy": "library_fixed_sources_v1",
@@ -1302,7 +1303,8 @@ def run_stage(project, workspace, settings, stage_id, context=None, *, pause_req
                 raise ValueError(f"공통 평가용 호출어 {settings['validation_originals']:,}개가 준비되지 않았습니다. 적은 표본으로 공통 평가 완료를 기록하지 않습니다.")
         selection = "balanced_sources"
         pair_settings = {"originals": settings["validation_originals"],
-                         "noise_sections": settings["noise_sections"], "noise_selection": selection}
+                         "noise_sections": settings["noise_sections"], "noise_selection": selection,
+                         "audio_format": settings.get("development_audio_format", "wav")}
         if settings.get("evaluation_policy"):
             pair_settings["snrs"] = tuple(settings["evaluation_policy"]["snrs"])
             if settings["evaluation_policy"].get("reverb_originals"):

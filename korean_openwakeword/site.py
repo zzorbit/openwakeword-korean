@@ -45,16 +45,17 @@ def _copy_verified_audio(source, destination, expected, sources, destinations):
     again. Failed temporary copies remain for diagnosis and are not published.
     """
     source_key, destination_key = str(source), str(destination)
+    codec = "FLAC" if destination.suffix == ".flac" else "WAV"
     before = _file_identity(source)
     if destination.exists():
         if sources.get((source_key, expected)) != before:
             if digest(source) != expected or _file_identity(source) != before:
-                raise ValueError("Scored WAV changed; cannot attach old scores to new audio")
+                raise ValueError(f"Scored {codec} changed; cannot attach old scores to new audio")
             sources[source_key, expected] = before
         copied_before = _file_identity(destination)
         if destinations.get((destination_key, expected)) != copied_before:
             if digest(destination) != expected or _file_identity(destination) != copied_before:
-                raise ValueError("Copied WAV changed")
+                raise ValueError(f"Copied {codec} changed")
             destinations[destination_key, expected] = copied_before
         return
     temporary = destination.with_name(destination.name + "." + uuid.uuid4().hex + ".tmp")
@@ -64,20 +65,20 @@ def _copy_verified_audio(source, destination, expected, sources, destinations):
             checksum.update(block)
             outgoing.write(block)
     if checksum.hexdigest() != expected or _file_identity(source) != before:
-        raise ValueError("Scored WAV changed; cannot attach old scores to new audio")
+        raise ValueError(f"Scored {codec} changed; cannot attach old scores to new audio")
     copied_before = _file_identity(temporary)
     if digest(temporary) != expected or _file_identity(temporary) != copied_before:
-        raise ValueError("Copied WAV changed")
+        raise ValueError(f"Copied {codec} changed")
     os.replace(temporary, destination)
     sources[source_key, expected] = before
     destinations[destination_key, expected] = _file_identity(destination)
 
 
 def export_site(evaluation, output, runtime_recommendations=None, *, audio_mode=None):
-    """Copy scored WAVs by default; Studio can explicitly bind lazy references.
+    """Copy scored audio by default; Studio can explicitly bind lazy references.
 
     Reference exports are served only by Studio, which verifies the selected
-    scored WAV's hash before playback. They are not portable static exports.
+    scored file's hash before playback. They are not portable static exports.
     """
     project = _STUDIO_RESULT_AUDIO.get()
     audio_mode = ("studio_reference_v1" if project is not None else "copy") if audio_mode is None else audio_mode
@@ -115,15 +116,29 @@ def export_site(evaluation, output, runtime_recommendations=None, *, audio_mode=
     clips = None if (evaluation / "clips.json").stat().st_size > 4 * 1024 ** 2 else read_json(evaluation / "clips.json")
     (output / "audio" if not reference_audio else output).mkdir(parents=True, exist_ok=True)
     references = {}
+    verified_sources, verified_destinations = {}, {}
+    audio_suffixes = set()
 
-    def reference_path(row):
+    def display_audio_path(row):
         expected, source = row["sha256"], Path(row["path"])
-        if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{64}", expected) is None or not source.is_absolute():
-            raise ValueError("Studio audio reference needs an absolute scored WAV and SHA256")
-        # Keep publication metadata-only: do not open, stat, or resolve every
-        # WAV. The server checks the bound source at the moment it is played.
-        references.setdefault(expected, {"path": os.path.abspath(source), "sha256": expected})
-        return "audio/" + expected + ".wav"
+        if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+            raise ValueError("Scored audio requires a SHA256")
+        suffix = ".flac" if source.suffix.lower() == ".flac" else ".wav"
+        audio_suffixes.add(suffix)
+        name = expected + suffix
+        if reference_audio:
+            if not source.is_absolute():
+                raise ValueError("Studio audio reference needs an absolute scored audio path")
+            # Keep publication metadata-only. Studio checks the bound audio at playback.
+            references.setdefault(expected, {"path": os.path.abspath(source), "sha256": expected})
+        else:
+            _copy_verified_audio(source, output / "audio" / name, expected, verified_sources, verified_destinations)
+        return "audio/" + name
+
+    def scored_audio_provenance():
+        if ".flac" in audio_suffixes:
+            return {"same_scored_audio": True, "same_scored_WAVs": False}
+        return {"same_scored_WAVs": True}
 
     def provenance_audio_storage():
         if not reference_audio:
@@ -143,18 +158,10 @@ def export_site(evaluation, output, runtime_recommendations=None, *, audio_mode=
     if reference_audio or clips is None or len(clips) > 1000:
         from .paged_site import iter_clip_array, write_paged_viewer
         audio = {}
-        verified_sources, verified_destinations = {}, {}
         def display_rows():
             rows = iter_clip_array(evaluation / "clips.json") if clips is None else clips
             for row in rows:
-                if reference_audio:
-                    path = reference_path(row)
-                else:
-                    source = Path(row["path"])
-                    name = row["sha256"] + ".wav"
-                    _copy_verified_audio(source, output / "audio" / name, row["sha256"],
-                                         verified_sources, verified_destinations)
-                    path = "audio/" + name
+                path = display_audio_path(row)
                 audio[row["sample_id"]] = row["sha256"]
                 yield {**row, "path": path}
         viewer = write_paged_viewer(report, display_rows(), output)
@@ -164,16 +171,11 @@ def export_site(evaluation, output, runtime_recommendations=None, *, audio_mode=
             (output / name).write_bytes((resources / name).read_bytes())
         write_json(output / "provenance.json", {"evaluation_receipt_sha256": digest(evaluation / "receipt.json"),
             "audio": audio, "models": report["models"], "stage": report["stage"],
-            "same_scored_WAVs": True, "new_inference_or_training": False,
+            **scored_audio_provenance(), "new_inference_or_training": False,
             "viewer": {"schema_version": 1, **viewer}, **provenance_audio_storage()})
         return {"site": str(output / "index.html"), "audio_files": viewer["audio_files"], "stage": report["stage"]}
-    verified_sources, verified_destinations = {}, {}
     for row in clips:
-        source = Path(row["path"])
-        name = row["sha256"] + ".wav"
-        dest = output / "audio" / name
-        _copy_verified_audio(source, dest, row["sha256"], verified_sources, verified_destinations)
-        row["path"] = "audio/" + name
+        row["path"] = display_audio_path(row)
     root = files("korean_openwakeword") / "resources"
     (output / "index.html").write_bytes(render_results_page(root))
     for name in (*RESULTS_VIEW_ASSETS, "results.js"):
@@ -190,6 +192,5 @@ def export_site(evaluation, output, runtime_recommendations=None, *, audio_mode=
         stream.write("]};\n")
     write_json(output / "provenance.json", {"evaluation_receipt_sha256": digest(evaluation / "receipt.json"),
         "audio": {r["sample_id"]: r["sha256"] for r in clips}, "models": report["models"],
-        "stage": report["stage"], "same_scored_WAVs": True, "new_inference_or_training": False,
-        **provenance_audio_storage()})
+        "stage": report["stage"], **scored_audio_provenance(), "new_inference_or_training": False})
     return {"site": str(output / "index.html"), "audio_files": len(clips), "stage": report["stage"]}

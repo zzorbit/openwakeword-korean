@@ -468,7 +468,9 @@ def test_old_completed_output_with_different_recipe_is_retained_as_separate_vers
 
 @pytest.mark.parametrize("preset", ["check", "trial", "production"])
 @pytest.mark.parametrize("policy_version", [2, 3, 4, 5])
-def test_studio_development_selects_balanced_policy_and_preserves_old_pair_outputs(project, monkeypatch, preset, policy_version):
+@pytest.mark.parametrize("audio_format", ["flac", "wav"])
+def test_studio_development_selects_balanced_policy_and_preserves_old_pair_outputs(
+        project, monkeypatch, preset, policy_version, audio_format):
     from korean_openwakeword import paired
     from korean_openwakeword import evaluation_materials
     material_calls = []
@@ -477,6 +479,9 @@ def test_studio_development_selects_balanced_policy_and_preserves_old_pair_outpu
         return {"target_met": True, "shortages": []}
     monkeypatch.setattr(evaluation_materials, "evaluation_material_coverage", coverage)
     settings = steps.preset_settings(preset)
+    assert settings["development_audio_format"] == "flac"
+    if audio_format == "wav":
+        settings.pop("development_audio_format")
     policy = steps.common_evaluation_policy(policy_version)
     settings.update(evaluation_policy=policy, **{key: policy[key] for key in
                     ("validation_references", "validation_originals", "noise_sections")})
@@ -515,7 +520,10 @@ def test_studio_development_selects_balanced_policy_and_preserves_old_pair_outpu
     else:
         assert "reverb_selection" not in calls[0]
     assert (old / "manifest.jsonl").read_text() == "old completed pair evidence\n"
-    assert (root / "reports/studio_paired_attempt2/recipe.json").is_file()
+    recipe = read_json(root / "reports/studio_paired_attempt2/recipe.json")
+    assert calls[0]["audio_format"] == audio_format
+    assert recipe.get("audio_format", "wav") == audio_format
+    assert ("audio_format" in recipe) is (audio_format == "flac")
     assert result["result"]["noise_coverage"]
     assert result["result"]["evaluation_policy_sha256"] == identity(settings["evaluation_policy"])
     paired_manifest = root / "reports/studio_paired_attempt2/manifest.jsonl"

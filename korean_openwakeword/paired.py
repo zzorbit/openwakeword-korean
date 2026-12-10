@@ -18,10 +18,18 @@ from .storage import project_storage
 from .source_identity import component_lineage
 
 
+def _validate_audio_format(split, audio_format):
+    if audio_format not in ("wav", "flac"):
+        raise ValueError("Audio format must be wav or flac")
+    if split == "final" and audio_format != "wav":
+        raise ValueError("Final paired evaluation uses WAV")
+
+
 def evaluation_recipe(project, split="validation", originals=100, noise_sections=5,
                       snrs=(20, 15, 10, 5, 0), noise_selection="legacy", reverb_originals=0,
-                      reverb_selection="legacy"):
+                      reverb_selection="legacy", *, audio_format="wav"):
     """Hash-bound construction inputs; old outputs never acquire a new policy."""
+    _validate_audio_format(split, audio_format)
     if noise_selection not in ("legacy", "balanced_sources"):
         raise ValueError("Noise selection must be legacy or balanced_sources")
     if reverb_selection not in ("legacy", "metadata_axes"):
@@ -36,6 +44,8 @@ def evaluation_recipe(project, split="validation", originals=100, noise_sections
             "seed": config["augmentation"]["seed"],
             "positive_manifest_sha256": digest(resolved(root, config["manifests"]["positive_" + split])),
             "noise_manifest_sha256": digest(resolved(root, config["manifests"]["noise_" + split]))}
+    if audio_format == "flac":
+        result["audio_format"] = audio_format
     if config["runtime"].get("feature_frames", 16) != 16:
         result["extended_context_lead_s"] = max(2.4, config["runtime"]["warmup_s"] + .4)
     if reverb_originals:
@@ -437,13 +447,13 @@ def _paired_headroom(speech, variants, snrs):
     return common_headroom_gain(speech, [variant[5] for variant in variants if variant[2] == strongest])
 
 
-def _write_paired_wav(path, samples):
-    """Write the exact PCM WAV encoded for the manifest's hash in one pass."""
+def _write_paired_audio(path, samples, options):
+    """Encode quantized PCM once and hash the bytes written to disk."""
     with BytesIO() as stream:
-        sf.write(stream, pcm16(samples), 16000, format="WAV", subtype="PCM_16")
+        sf.write(stream, pcm16(samples), 16000, **options)
         payload = stream.getvalue()
     if path.write_bytes(payload) != len(payload):
-        raise OSError(f"Incomplete paired WAV write: {path}")
+        raise OSError(f"Incomplete paired audio write: {path}")
     return sha256(payload).hexdigest()
 
 
@@ -458,7 +468,7 @@ def paired_preparation_pending(directory, recipe):
             and read_json(checkpoint) == {"schema_version": 1, "recipe_sha256": identity(recipe)})
 
 
-def _restore_original(checkpoint, output, original_id, order, count):
+def _restore_original(checkpoint, audio_dir, suffix, original_id, order, count):
     saved = read_json(checkpoint)
     if saved.pop("checksum", None) != identity(saved):
         raise ValueError("Resumable evaluation audio group checksum changed")
@@ -467,27 +477,29 @@ def _restore_original(checkpoint, output, original_id, order, count):
             or len({entry["sample_id"] for entry in entries}) != count):
         raise ValueError("Resumable evaluation audio group does not match the planned original")
     for entry in entries:
-        path = output / "audio" / (entry["sample_id"] + ".wav")
+        path = audio_dir / (entry["sample_id"] + suffix)
         if (entry["original_id"] != original_id or entry["original_order"] != order
                 or not entry["sample_id"].startswith(f"original_{order:04d}_")
-                or path.parent != output / "audio" or Path(entry["path"]) != path
-                or digest(path) != entry["sha256"]):
-            raise ValueError("Checkpoint evaluation WAV or lineage changed: " + str(path))
+                or path.parent != audio_dir or Path(entry["path"]) != path
+                or not path.is_file() or digest(path) != entry["sha256"]):
+            raise ValueError("Checkpoint evaluation audio or lineage changed: " + str(path))
     return entries, saved["noise_selections"], saved["rir_selections"]
 
 
 @project_storage
 def prepare_evaluation(project, output, split="validation", originals=100, noise_sections=5, snrs=(20, 15, 10, 5, 0),
-                       noise_selection="legacy", reverb_originals=0, reverb_selection="legacy", *, progress=None,
+                       noise_selection="legacy", reverb_originals=0, reverb_selection="legacy", *, audio_format="wav", progress=None,
                        resume=False, pause_requested=None):
+    """Prepare paired evaluation audio as WAV or lossless PCM16 FLAC."""
+    _validate_audio_format(split, audio_format)
     output = Path(output).resolve()
     with ExitStack() as resources:
         return _prepare_evaluation(project, output, split, originals, noise_sections, snrs, noise_selection,
-                                   reverb_originals, reverb_selection, progress, resume, pause_requested, resources)
+                                   reverb_originals, reverb_selection, audio_format, progress, resume, pause_requested, resources)
 
 
 def _prepare_evaluation(project, output, split, originals, noise_sections, snrs, noise_selection,
-                        reverb_originals, reverb_selection, progress, resume, pause_requested, resources):
+                        reverb_originals, reverb_selection, audio_format, progress, resume, pause_requested, resources):
     from .task_progress import emit
     if progress is not None and not callable(progress):
         raise ValueError("Evaluation preparation progress must be callable or None")
@@ -534,7 +546,8 @@ def _prepare_evaluation(project, output, split, originals, noise_sections, snrs,
             raise ValueError("Independent Final source audit failed: " + str(final_audit["errors"][:3]))
     if type(reverb_originals) is not int or not 0 <= reverb_originals <= min(originals, len(positives)):
         raise ValueError("Reverberation subset must fit the selected original calls")
-    recipe = evaluation_recipe(project, split, originals, noise_sections, snrs, noise_selection, reverb_originals, reverb_selection)
+    recipe = evaluation_recipe(project, split, originals, noise_sections, snrs, noise_selection,
+                               reverb_originals, reverb_selection, audio_format=audio_format)
     pools = _balanced_pool(noises) if noise_selection == "balanced_sources" else None
     selection_order = {}
     if pools is not None:
@@ -547,13 +560,21 @@ def _prepare_evaluation(project, output, split, originals, noise_sections, snrs,
     reverb_pools = _reverb_pool(root, read_rows(resolved(root, config["manifests"]["rir_" + split])), split) if reverb_originals else None
     resources.enter_context(writer_lock(output))
     checkpoint = output / "_preparation"
+    audio_dir = output / "audio"
+    suffix = "." + audio_format
+    audio_options = {"format": audio_format.upper(), "subtype": "PCM_16"}
+    if audio_format == "flac":
+        audio_options["compression_level"] = 0.3
     if resume:
         if not paired_preparation_pending(output, recipe) or read_json(output / "recipe.json") != recipe:
             raise ValueError("Evaluation preparation checkpoint does not match the current recipe")
+        if (audio_dir.resolve() != audio_dir or not audio_dir.is_dir()
+                or any(path.is_symlink() for path in audio_dir.iterdir())):
+            raise ValueError("Resumable evaluation audio must stay inside its output directory")
     elif any(path.name != ".writer.lock" for path in output.iterdir()):
         raise ValueError("Evaluation audio versions are immutable")
     else:
-        (output / "audio").mkdir(parents=True, exist_ok=True)
+        audio_dir.mkdir(parents=True, exist_ok=True)
         write_json(output / "recipe.json", recipe)
         write_json(checkpoint / "binding.json", {"schema_version": 1, "recipe_sha256": identity(recipe)})
     entries, selections, peak_cache, rir_cache, rir_selections = [], [], {}, {}, []
@@ -565,7 +586,8 @@ def _prepare_evaluation(project, output, split, originals, noise_sections, snrs,
         raise ValueError("Resumable evaluation audio requires a contiguous original prefix")
     for order, (row, saved) in enumerate(zip(positives, completed_groups), 1):
         count = condition_count * (3 if row["sample_id"] in reverb_order else 1)
-        saved_entries, saved_noise, saved_rirs = _restore_original(saved, output, row["sample_id"], order, count)
+        saved_entries, saved_noise, saved_rirs = _restore_original(
+            saved, audio_dir, suffix, row["sample_id"], order, count)
         entries.extend(saved_entries)
         selections.extend(saved_noise)
         rir_selections.extend(saved_rirs)
@@ -645,15 +667,15 @@ def _prepare_evaluation(project, output, split, originals, noise_sections, snrs,
                     "common_headroom_gain": headroom, "construction": culprit[7], "recipe": recipe,
                     "source_dropped": False, "SNR_changed": False, "policy_lowered": False})
             raise ValueError("Paired word becomes too quiet after common headroom; choose another noise section, do not add playback-only gain")
-        base = output / "audio" / f"original_{order+1:04d}_clean.wav"
-        checksum = _write_paired_wav(base, speech * headroom)
+        base = audio_dir / f"original_{order+1:04d}_clean{suffix}"
+        checksum = _write_paired_audio(base, speech * headroom, audio_options)
         entries.append({**common, "sample_id": f"original_{order+1:04d}_clean", "category": "clean", "snr_db": None,
             "path": str(base), "sha256": checksum, "common_headroom_gain": headroom,
             "component_source_ids": [source_key(row)], "components": [call_lineage]})
         for category, section, snr, noise, offset, scaled, source_group, construction in variants:
             name = f"original_{order+1:04d}_{category}_section{section+1}_snr{snr}"
-            path = output / "audio" / (name + ".wav")
-            checksum = _write_paired_wav(path, (speech + scaled) * headroom)
+            path = audio_dir / (name + suffix)
+            checksum = _write_paired_audio(path, (speech + scaled) * headroom, audio_options)
             entries.append({**common, "sample_id": name, "category": category, "snr_db": snr,
                 "noise_section": section + 1, "noise_source_id": source_key(noise), "noise_offset_s": offset,
                 "measured_snr_db": measured_snr(speech, scaled, mask), "common_headroom_gain": headroom,
@@ -696,15 +718,15 @@ def _prepare_evaluation(project, output, split, originals, noise_sections, snrs,
                     "snr_basis": "reverberated_call_active_region", **details}
                 rir_lineage = component_lineage(rir, "rir")
                 name = f"original_{order+1:04d}_reverb_{group}_clean"
-                path = output / "audio" / (name + ".wav")
-                checksum = _write_paired_wav(path, wet * wet_headroom)
+                path = audio_dir / (name + suffix)
+                checksum = _write_paired_audio(path, wet * wet_headroom, audio_options)
                 entries.append({**common_wet, "sample_id": name, "category": "clean", "snr_db": None,
                     "path": str(path), "sha256": checksum, "common_headroom_gain": wet_headroom,
                     "component_source_ids": [source_key(row), source_key(rir)], "components": [call_lineage, rir_lineage]})
                 for category, section, snr, noise, offset, scaled, source_group, construction in wet_variants:
                     name = f"original_{order+1:04d}_reverb_{group}_{category}_section{section+1}_snr{snr}"
-                    path = output / "audio" / (name + ".wav")
-                    checksum = _write_paired_wav(path, (wet + scaled) * wet_headroom)
+                    path = audio_dir / (name + suffix)
+                    checksum = _write_paired_audio(path, (wet + scaled) * wet_headroom, audio_options)
                     entry = {**common_wet, "sample_id": name, "category": category, "snr_db": snr,
                         "noise_section": section + 1, "noise_source_id": source_key(noise), "noise_offset_s": offset,
                         "measured_snr_db": measured_snr(wet, scaled, wet_mask), "common_headroom_gain": wet_headroom,
@@ -731,7 +753,8 @@ def _prepare_evaluation(project, output, split, originals, noise_sections, snrs,
     result = {"originals": min(originals, len(positives)), "audio_files": len(entries), "manifest": str(manifest),
               "manifest_sha256": digest(manifest), "recipe": {"path": str(output / "recipe.json"), "sha256": digest(output / "recipe.json")},
               "noise_selection_policy": recipe["noise_selection"],
-              "next": "Combine these positive entries with intact held-out Negative recordings and evaluate the exact WAVs."}
+              "next": ("Combine these positive entries with intact held-out Negative recordings and "
+                       f"evaluate the exact {audio_format.upper()}s.")}
     if pools is not None:
         coverage = _coverage(pools, selections, entries, recipe, manifest)
         if reverb_originals:
